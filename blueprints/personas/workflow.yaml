@@ -1,0 +1,26 @@
+# Runtime configuration for the Phoenix factory engine.
+#
+# This file is read by code and nothing else. Every key is `defaults.<key>`, resolved by
+# `modules/core/src/app/core/config_loader.py`. Seven keys are read. Six raise a `ValueError` when
+# missing (no hardcoded fallback, no environment-variable override); `claude_effort` is optional.
+# A key added here does nothing unless a reader is added in the same change.
+#
+# Agent personas are not configured here. They are `.md` files in this directory, loaded by
+# hardcoded filename. The factory runs one LLM agent, the planner (`LSEAgent` in
+# `agents/engineering.py`); its provider is fixed in code and `gemini_model` chooses its model.
+
+defaults:
+  claude_model: "claude-sonnet-5-5"
+  claude_effort: "high"
+  # claude_effort is optional: low | medium | high | xhigh | max. `foreman.py --effort` and
+  # `--phase1-effort` override it. Unset passes no `--effort`, so the Claude CLI uses its own
+  # default for the model.
+  gemini_model: "gemini-3.8-flash"
+  foreman_timeout: 2700  # seconds allowed for each Claude Code invocation; a liveness guard
+
+  # Build recovery. Transient API errors (5xx, overloaded, connection) are retried with
+  # exponential backoff. A usage or rate limit waits and resumes when its reset is within the cap;
+  # otherwise the Foreman checkpoints at the cursor and exits with code 2, resumable.
+  api_retry_max: 3               # retries for a transient API error before it is treated as fatal
+  api_retry_base_delay_seconds: 10  # backoff base; attempt N sleeps base * 3**N (10, 30, 90 seconds)
+  usage_limit_wait_cap_minutes: 60  # wait and resume only if the parsed reset is within this cap

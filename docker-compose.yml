@@ -1,0 +1,30 @@
+name: "phoenix-factory"
+
+services:
+  delta:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - ${HOST_PROJECT_ROOT}/modules:/app/modules
+      - ${HOST_PROJECT_ROOT}/pytest.ini:/app/pytest.ini
+      - ${HOST_PROJECT_ROOT}/CLAUDE.md:/app/CLAUDE.md:ro
+      - ${HOST_PROJECT_ROOT}/.ai:/app/.ai
+      - ${HOST_PROJECT_ROOT}/blueprints:/app/blueprints
+      - ${HOST_PROJECT_ROOT}/scaffold:/app/scaffold
+      - ${HOST_PROJECT_ROOT}/data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    env_file:
+      - .env
+    environment:
+      - PYTHONPATH=/app/modules/core/src:/app/modules/orchestrator/src:/app/modules/orchestrator
+      - DELTA_BLUEPRINTS_DIR=/app/blueprints
+      - PYTHONUNBUFFERED=1
+    command: tail -f /dev/null
+    init: true
+    networks:
+      - phoenix_network
+
+networks:
+  phoenix_network:
+    driver: bridge

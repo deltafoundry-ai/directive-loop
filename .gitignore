@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Runtime / telemetry
+.claude/claude_code_events.jsonl
+
+# Target build data (managed by framework, not committed to parent)
+data/
+
+# Environment
+.env
+
+# Standalone onboarding-demo repos (their own git history + tags)
+examples/
+.venv-operator/
+.delta/

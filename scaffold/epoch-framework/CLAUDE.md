@@ -1,0 +1,69 @@
+# Project Instructions — Phoenix Factory
+
+This file is read by **every** Claude Code session started in this directory. It gives shared
+facts only and assigns **no role**. The repository is a Phoenix Factory tree. It is either the
+framework itself, which rebuilds itself from its directives, or a target project built by it
+(`data/<name>`). The framework is called the *parent*. It is one repository: each build planned
+from it is promoted back into it in place, and each promotion starts a new generation. The
+generation number `G` is 50 plus the number of commits on `main` that carry a `Promoted-Build`
+trailer, and a build is named `<project>-<G>-<n>`: `pf-51-1` is generation 51's first framework
+build, and `console-51-1` its first console build.
+
+## Roles are given explicitly, never by this file
+
+Each Claude-run role receives its persona as an appended system prompt from
+`blueprints/personas/`. That directory is canonical in the parent and replicated byte-identical
+into every target. The operator starts a role with the console command in the table, or, without
+the console, by running `claude` from the directory named below with the persona appended:
+`claude --append-system-prompt "$(cat blueprints/personas/<PERSONA>.md)"`.
+
+> `delta` is the operator console: a separate tool, not part of this repository. Where it is
+> installed, its commands work as written.
+
+| role | persona | console command | where it runs |
+|---|---|---|---|
+| Coding Agent (milestone Phase 1 / Phase 2) | `CLAUDE_CODING_AGENT.md` | `delta session coding [--project <name>]` for a hand-run session; in a build the Foreman starts it | In the target: the Foreman runs `claude -p … --append-system-prompt "<text of blueprints/personas/CLAUDE_CODING_AGENT.md>"` for every phase. A hand-run session works in the parent or a target |
+| Phoenix Architect | `PHOENIX_ARCHITECT.md` | `delta session architect`; `--build <name>` for a build's next step | The parent root |
+| Adversarial Reviewer | `ADVERSARIAL_REVIEWER.md` | `delta session reviewer --plan <name>` (Mode 1) or `--build <name>` (Mode 2) | The parent root |
+| Integration Engineer | `INTEGRATION_ENGINEER.md` | `delta session integration --project <name>` | Inside the target it verifies (`data/<name>`) |
+| Lead Systems Engineer | `LEAD_SYSTEMS_ENGINEER.md` | none | Not a Claude session: the planning engine loads it for its own LLM |
+
+`delta next --project <name>` names a build's next step, whose it is, and the command that starts it.
+
+**If no persona was given, you have no role.** Act as a general assistant in this repository.
+Do not take on a role's duties, such as committing milestones, writing retrospectives,
+amending directives or reviewing builds, unless the operator asks.
+
+## Execution rules for every session
+
+- **Three worlds.** You edit files on the host, and the application runs in a container. Run
+  Python, tests and tools INSIDE the container. Never run `python` directly on the host. (This rule
+  is for agent sessions. The operator runs the three entry-point scripts, `init.py`, `plan.py` and
+  `foreman.py`, on the host through Poetry, as the README shows.)
+- **The container command** always takes `-T` and `< /dev/null`:
+  `docker compose exec -T delta pytest /app/modules --timeout=20 < /dev/null`
+- **Run it from the directory that holds this file.** The framework root and each target root
+  both define a `delta` service with the same module layout. A command run from the wrong root
+  returns plausible green output for the wrong tree.
+- **Do not export `HOST_PROJECT_ROOT` into a shell you run `docker compose up` or `build` from.**
+  The shell environment overrides this directory's `.env`, and the container would mount another
+  tree. `docker compose exec` is unaffected.
+- **Networking inside the container:** use `127.0.0.1`, never `localhost`; use Docker service
+  names between containers; always set explicit timeouts.
+- **The shell guard.** `.claude/guard_shell.py` blocks host Python and shell writes into this
+  tree. It is off only for a session started with `DELTA_SHELL_GUARD=off` in its environment.
+  `delta session` sets it for the parent roles (architect, reviewer).
+  Without the console, start a parent role as `DELTA_SHELL_GUARD=off claude …`. The coding agent
+  and the Integration Engineer run guarded, and neither the console nor the Foreman passes the
+  variable to a coding agent it starts.
+
+## Where things are
+
+- `modules/`: the application (`core/`, `orchestrator/`). In the parent this is the fixed point
+  the directives must reproduce. In a target it is what the build wrote.
+- `.ai/_directives/`: the parent's strategic directives. Each is a front-door `.md` plus
+  `.contract.md` (prescription) and `.golden.md` (milestone structure). An `.architect.md`, when
+  one exists, holds a directive's history; no code reads it.
+- `.ai/milestones/`: a target's synthesized milestone specs. `.ai/RETROSPECTIVE.md` is its build
+  log.
+- `blueprints/`: personas, contracts and meta-discipline; replicated into targets.

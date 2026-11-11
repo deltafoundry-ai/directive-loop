@@ -1,0 +1,64 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+venv/
+ENV/
+env/
+.venv
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+*.cover
+
+# Claude Code
+**/.claude/claude_code_events.jsonl
+**/.claude/transcripts/
+
+# Session data
+data/.session.json
+data/threads.db
+
+# Gate inputs the §7.2 gate scripts stage from blueprints/fixtures/
+data/test-directive.md
+data/SD_90_Gate_Golden*.md
+
+# Generated change directives
+.ai/directives/
+
+# Generated target projects
+data/*/

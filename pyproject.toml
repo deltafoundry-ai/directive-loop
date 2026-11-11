@@ -1,0 +1,30 @@
+[project]
+name = "phoenix-factory"
+version = "1.0.0"
+description = "Generated project from Epoch Framework"
+authors = [{ name = "Framework Architect" }]
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "pydantic (>=2.13,<3.0.0)",
+    "google-genai (>=2.27,<3.0.0)",
+    "httpx (>=0.28,<1.0.0)",
+    "aiosqlite (>=0.22,<0.23.0)",
+    "pyyaml (>=6.0,<7.0.0)",
+    "python-dotenv (>=1.2,<2.0.0)",
+    "rich (>=15.0,<16.0.0)",
+]
+
+[tool.poetry]
+packages = [
+    {include = "app", from = "modules/core/src"},
+    {include = "app", from = "modules/orchestrator/src"}
+]
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^9.1"
+pytest-asyncio = "^1.4"
+pytest-timeout = "^2.4"
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
