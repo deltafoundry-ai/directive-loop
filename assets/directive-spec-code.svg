@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 460" role="img" aria-labelledby="t d">
+  <title id="t">Directive, Spec, Code</title>
+  <desc id="d">Three concentric layers. The outer layer, Directives, is an open loop whose arrow returns to where it started. Inside it a dashed ring, the Spec, bounds a cross-hatched core, the Code. Each build refines the directives.</desc>
+  <defs>
+    <pattern id="v5-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <path class="hatch" d="M 0 0 V 8 M 0 0 H 8" />
+    </pattern>
+    <marker id="v5-loop-arrow" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+      <path class="accent-fill" d="M 1 1.5 L 11 6 L 1 10.5 L 3.5 6 z" />
+    </marker>
+    <!-- Curved path for the bottom generation label -->
+    <path id="v5-loop-text" d="M 131.0,385.6 A 190 190 0 0 0 349.0,385.6" />
+  </defs>
+  <style>
+    .ring { fill: none; stroke: #334155; stroke-width: 1.75; }
+    .spec { stroke-dasharray: 8 6; }
+    .core-bg { fill: #f8fafc; }
+    .hatch { fill: none; stroke: #334155; stroke-width: 1; stroke-opacity: .45; }
+    .loop { fill: none; stroke: #2563eb; stroke-width: 2.75; stroke-linecap: round; }
+    .accent-fill { fill: #2563eb; }
+    .loop-label { font: 600 12.5px system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #2563eb; letter-spacing: .03em; }
+    .leader { fill: none; stroke: #94a3b8; stroke-width: 1.1; stroke-linecap: round; }
+    .dot { fill: #334155; }
+    .title { font: 650 18px system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; letter-spacing: -0.01em; }
+    .art { font: 500 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #2563eb; }
+    .sub { font: 400 13px system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    @media (prefers-color-scheme: dark) {
+      .ring, .hatch { stroke: #cbd5e1; }
+      .core-bg { fill: #0f172a; }
+      .loop { stroke: #60a5fa; }
+      .accent-fill { fill: #60a5fa; }
+      .loop-label { fill: #93c5fd; }
+      .leader { stroke: #64748b; }
+      .dot { fill: #cbd5e1; }
+      .title { fill: #f8fafc; }
+      .art { fill: #93c5fd; }
+      .sub { fill: #94a3b8; }
+    }
+  </style>
+
+  <!-- Concentric Rings: Center cx=240, cy=230 -->
+  <g id="rings">
+    <path class="loop" d="M 197.3,70.6 A 165 165 0 1 0 282.7,70.6" marker-end="url(#v5-loop-arrow)" />
+    <circle class="ring spec" cx="240" cy="230" r="105" />
+    <circle class="core-bg" cx="240" cy="230" r="50" />
+    <circle cx="240" cy="230" r="50" fill="url(#v5-hatch)" />
+    <circle class="ring" cx="240" cy="230" r="50" />
+    <text class="loop-label"><textPath href="#v5-loop-text" startOffset="50%" text-anchor="middle">generation n → n+1</textPath></text>
+  </g>
+
+  <!-- Callouts: Right-aligned at x=470 guide -->
+  <g id="callouts">
+    <!-- Directive -->
+    <polyline class="leader" points="356.7,113.3 410,60 470,60" />
+    <circle class="dot" cx="356.7" cy="113.3" r="3.5" />
+    <circle class="dot" cx="470" cy="60" r="2.2" />
+    <text class="title" x="485" y="54">Directive</text>
+    <text class="art" x="485" y="74">directive.md</text>
+    <text class="sub" x="485" y="92">Source of truth. You and the Architect maintain it.</text>
+
+    <!-- Spec -->
+    <polyline class="leader" points="338.7,194.1 390,150 470,150" />
+    <circle class="dot" cx="338.7" cy="194.1" r="3.5" />
+    <circle class="dot" cx="470" cy="150" r="2.2" />
+    <text class="title" x="485" y="144">Spec</text>
+    <text class="art" x="485" y="164">MILESTONE_&lt;N&gt;.md</text>
+    <text class="sub" x="485" y="182">The bounding box, planned by plan.py (Gemini)</text>
+
+    <!-- Code -->
+    <polyline class="leader" points="289.0,240.0 470,240.0" />
+    <circle class="dot" cx="289.0" cy="240.0" r="3.5" />
+    <circle class="dot" cx="470" cy="240.0" r="2.2" />
+    <text class="title" x="485" y="234">Code</text>
+    <text class="art" x="485" y="254">feat: MILESTONE_&lt;N&gt; commits</text>
+    <text class="sub" x="485" y="272">Built and tested in a container by foreman.py</text>
+  </g>
+</svg>

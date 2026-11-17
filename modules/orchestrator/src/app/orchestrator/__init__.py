@@ -3,7 +3,7 @@
 import importlib
 from typing import Any
 
-_LAZY_IMPORTS: dict[str, str] = {
+_LAZY_IMPORTS = {
     "init_project": "app.orchestrator.bootstrap",
     "start_target_runtime": "app.orchestrator.bootstrap",
     "BlueprintValidationError": "app.orchestrator.bootstrap",
@@ -18,8 +18,8 @@ _LAZY_IMPORTS: dict[str, str] = {
 
 def __getattr__(name: str) -> Any:
     if name in _LAZY_IMPORTS:
-        target = _LAZY_IMPORTS[name]
-        return getattr(importlib.import_module(target), name)
+        module = importlib.import_module(_LAZY_IMPORTS[name])
+        return getattr(module, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

@@ -22,13 +22,13 @@ the console, by running `claude` from the directory named below with the persona
 
 | role | persona | console command | where it runs |
 |---|---|---|---|
-| Coding Agent (milestone Phase 1 / Phase 2) | `CLAUDE_CODING_AGENT.md` | `delta session coding [--project <name>]` for a hand-run session; in a build the Foreman starts it | In the target: the Foreman runs `claude -p … --append-system-prompt "<text of blueprints/personas/CLAUDE_CODING_AGENT.md>"` for every phase. A hand-run session works in the parent or a target |
+| Coding Agent (milestone Phase 1 / Phase 2) | `CLAUDE_CODING_AGENT.md` | `delta session coding [--build <name>]` for a hand-run session; in a build the Foreman starts it | In the target: the Foreman runs `claude -p … --append-system-prompt "<text of blueprints/personas/CLAUDE_CODING_AGENT.md>"` for every phase. A hand-run session works in the parent or a target |
 | Phoenix Architect | `PHOENIX_ARCHITECT.md` | `delta session architect`; `--build <name>` for a build's next step | The parent root |
 | Adversarial Reviewer | `ADVERSARIAL_REVIEWER.md` | `delta session reviewer --plan <name>` (Mode 1) or `--build <name>` (Mode 2) | The parent root |
-| Integration Engineer | `INTEGRATION_ENGINEER.md` | `delta session integration --project <name>` | Inside the target it verifies (`data/<name>`) |
+| Integration Engineer | `INTEGRATION_ENGINEER.md` | `delta session integration --build <name>` | Inside the target it verifies (`data/<name>`) |
 | Lead Systems Engineer | `LEAD_SYSTEMS_ENGINEER.md` | none | Not a Claude session: the planning engine loads it for its own LLM |
 
-`delta next --project <name>` names a build's next step, whose it is, and the command that starts it.
+`delta next --build <name>` names a build's next step, whose it is, and the command that starts it.
 
 **If no persona was given, you have no role.** Act as a general assistant in this repository.
 Do not take on a role's duties, such as committing milestones, writing retrospectives,

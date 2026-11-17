@@ -1,6 +1,10 @@
 # Phoenix Factory
 
-Spec-driven development with an outer loop: directives generate the specs, AI coding agents build the code, and what each build reveals is reclaimed into the directives.
+A reference implementation of **Directive-Driven Architecture (DDA)**: spec-driven development with an outer loop. Directives generate the specs, AI agents build the code, and each build refines the directives.
+
+<p align="center">
+  <img src="assets/directive-spec-code.svg" alt="Directives, Specs, Code Loop" width="640" />
+</p>
 
 ## Quickstart
 
@@ -63,7 +67,7 @@ docker compose exec -T delta pytest /app/modules --timeout=20 < /dev/null
    The planner prints a thread ID and writes milestone files to `data/my-app/.ai/milestones/`:
 
    ```bash
-   poetry run python3 modules/orchestrator/scripts/plan.py --directive data/my-directive.md --project my-app
+   poetry run python3 modules/orchestrator/scripts/plan.py --directive data/my-directive.md --build my-app
    ```
 
 4. Review the milestones before you build them. Read any warnings the planner printed (for a directive like this one, each names the milestone it concerns), then read each `data/my-app/.ai/milestones/MILESTONE_<N>.md` against your directive. Look for a requirement that is missing, a test the directive asked for that the milestone dropped, or a value the directive never stated. Fix a loss by editing the milestone file: the build hands the coding agent the file as it is on disk. If the same loss keeps coming back, add the missing detail to the directive so the next plan carries it.
@@ -73,7 +77,7 @@ docker compose exec -T delta pytest /app/modules --timeout=20 < /dev/null
 5. Build the milestones, using the thread ID from step 3. Add `--dry-run` to preview the order without building anything:
 
    ```bash
-   poetry run python3 modules/orchestrator/scripts/foreman.py --thread <thread-id> --project my-app
+   poetry run python3 modules/orchestrator/scripts/foreman.py --thread <thread-id> --build my-app
    ```
 
 Each finished milestone appears as a commit in `data/my-app` with the subject `feat: MILESTONE_<N> - <title>`.
@@ -97,10 +101,49 @@ Each finished milestone appears as a commit in `data/my-app` with the subject `f
 
 ## Architecture
 
+```mermaid
+flowchart TB
+    subgraph OuterRing ["OUTER LAYER: Intent & Looping Directives"]
+        direction TB
+        Operator["Human Operator<br/>(Director / Governance)"]
+        PA["Phoenix Architect<br/>(Claude Opus — edits directives)"]
+        Directive["Directives (.md)<br/>Source of Truth"]
+
+        Operator -->|"directs"| PA
+        PA -->|"maintains"| Directive
+
+        subgraph MiddleRing ["MIDDLE LAYER: The Bounding Box"]
+            direction TB
+            LSE["Lead Systems Engineer<br/>(Stateless Gemini — plans specs)"]
+            Spec["The Spec / Milestones<br/>(Prescriptions & Proscriptions)"]
+
+            LSE -->|"synthesizes"| Spec
+
+            subgraph InnerCore ["INNER CORE: Isolated Execution"]
+                direction TB
+                CodingAgent["Coding Agent<br/>(Claude Sonnet — isolated)"]
+                Code["Code & Tests<br/>(Containerized Target App)"]
+
+                CodingAgent -->|"builds inside box"| Code
+            end
+
+            Spec -->|"bounds"| InnerCore
+        end
+
+        Directive -->|"input"| LSE
+    end
+
+    Code -.->|"evidence & discoveries refine"| Directive
+```
+
 ```
 directive ──► plan.py ──► .ai/milestones/MILESTONE_<N>.md ──► foreman.py ──► commits + retrospective
               (Gemini)                                          (Claude Code, two passes per milestone)
 ```
+
+The system separates construction into two distinct loops:
+- **The Inner Loop (Spec-Driven Execution):** The Foreman and planner automate milestone generation and containerized implementation. Claude Code builds and tests inside an isolated container, and the engine commits clean checkpoints. Code and specs are disposable execution leaves.
+- **The Outer Loop (Directive-Driven Governance & The Flywheel):** The human director and the Phoenix Architect curate the directives (the trunk) and reconcile build retrospectives. Discoveries, inferred behaviors, and edge cases compound back into the source of truth, turning generative LLMs into a self-refining architectural flywheel across generations.
 
 | Path | Role |
 |---|---|
@@ -110,7 +153,13 @@ directive ──► plan.py ──► .ai/milestones/MILESTONE_<N>.md ──► 
 | `blueprints/personas/` | The agents' instructions as Markdown, plus `workflow.yaml` for runtime settings. |
 | `scaffold/` | The template a new target project is copied from. |
 
-**Planning.** A directive can have two files beside it: `<directive-name>.golden.md`, which gives the structure of the milestones, and `<directive-name>.contract.md`, which gives the exact requirements. `plan.py` gives every milestone the whole `.golden.md`, and, when the golden maps contract sections to milestones and names the sections every milestone shares, the sections that milestone covers plus the shared ones. Without that map, the contract reaches no milestone, and the planner logs a warning. Without a `.golden.md` file, the planner uses an outline embedded in the directive or drafts one itself. It then writes every milestone in parallel, making up to three attempts at each. A response cut off at the output limit is not retried. Planning is all-or-nothing: if any milestone fails, none of the milestone files are kept (the plan file and the archived prompts stay). New milestones are numbered after any that already exist. The planner logs a warning for each loss it can detect, some before the milestones are written and the rest after. On every directive it scans the milestone text, for example for a placeholder body pinned to `NotImplementedError`, which the milestone that fills it in would break. With a `.golden.md`, it also warns when a milestone drops a test its golden entry names; when the golden also maps the contract's sections to milestones, it warns about any `.contract.md` section that no milestone receives.
+**Planning.** A directive can have two files beside it: `<directive-name>.golden.md`, which gives the structure of the milestones, and `<directive-name>.contract.md`, which gives the exact requirements. `plan.py` gives every milestone the whole `.golden.md`. When the golden maps contract sections to milestones and names the sections every milestone shares, each milestone also receives the sections it covers plus the shared ones. Without that map, the contract reaches no milestone, and the planner logs a warning. Without a `.golden.md` file, the planner uses an outline embedded in the directive or drafts one itself.
+
+Milestones are written in parallel, with up to three attempts at each. A response cut off at the output limit is not retried. Planning is all-or-nothing: if any milestone fails, none of the milestone files are kept (the plan file and the archived prompts stay). New milestones are numbered after any that already exist.
+
+The planner logs a warning for each loss it can detect, some before the milestones are written and the rest after:
+- **Universal checks:** It scans all milestones for fragile assertions, such as tests that pin a placeholder method to `NotImplementedError`, which break as soon as a later milestone implements the real method.
+- **Golden and contract checks:** When a `.golden.md` is provided, it warns if a milestone drops a test its golden entry names. When the golden also maps the contract's sections to milestones, it warns about any `.contract.md` section that no milestone receives.
 
 **Building.** For each unprocessed milestone, `foreman.py`:
 
@@ -144,19 +193,19 @@ poetry run python3 modules/orchestrator/scripts/init.py --name my-app --no-runti
 ### `plan.py` — turn a directive into milestones
 
 ```
-plan.py --directive PATH --project NAME [--dry-run]
+plan.py --directive PATH --build NAME [--dry-run]
 ```
 
-Writes `MILESTONE_<N>.md` files and `MILESTONE_PLAN_<directive>.md` to `data/<name>/.ai/milestones/`, archives the prompts it used under `.ai/synthesis/`, and prints `Thread: <uuid>`. `--dry-run` validates the inputs and creates the milestones directory without calling any model. A directive whose file name starts with `SD_` and a number must have a `.golden.md` file beside it.
+Writes `MILESTONE_<N>.md` files and `MILESTONE_PLAN_<directive>.md` to `data/<name>/.ai/milestones/`, archives the prompts it used under `.ai/synthesis/`, and prints `Thread: <uuid>`. `--dry-run` validates the inputs and creates the milestones directory without calling any model. A directive whose file name starts with `SD_` and a number must have a `.golden.md` file beside it. Both `plan.py` and `foreman.py` refuse `--project`, the flag before version 2.0.0: it exits `2` with `did you mean --build <name>?`.
 
 ```bash
-poetry run python3 modules/orchestrator/scripts/plan.py --directive data/my-directive.md --project my-app
+poetry run python3 modules/orchestrator/scripts/plan.py --directive data/my-directive.md --build my-app
 ```
 
 ### `foreman.py` — build the milestones
 
 ```
-foreman.py --thread UUID --project NAME [options]
+foreman.py --thread UUID --build NAME [options]
 ```
 
 Runs every milestone after the checkpoint, in order, and stops at the first problem.
@@ -164,8 +213,8 @@ Runs every milestone after the checkpoint, in order, and stops at the first prob
 | Option | Default | Meaning |
 |---|---|---|
 | `--thread`, `--thread-id` | required | Thread UUID. An unknown UUID is added to the thread store. |
-| `--project` | required | Target project name. |
-| `--container` | `<project>-delta-1` | Container name recorded in the event log. It does not choose where tests run. |
+| `--build` | required | The target project's name: its directory under `data/`. |
+| `--container` | `<build>-delta-1` | Container name recorded in the event log. It does not choose where tests run. |
 | `--model` | `claude_model` in `workflow.yaml` | Claude model for both phases. |
 | `--phase1-model` | the `--model` value | Model for Phase 1 only. |
 | `--phase1-model-map` | none | JSON file mapping milestone numbers (or `"default"`) to Phase 1 models. |
@@ -178,10 +227,10 @@ Runs every milestone after the checkpoint, in order, and stops at the first prob
 |---|---|
 | `0` | All milestones are complete, or none were left to run. |
 | `1` | A phase failed, the commit check failed, or an invocation timed out. The checkpoint stays on the last good milestone. |
-| `2` | Paused, not failed: a usage limit, or an operator review the agent requested. Re-run the same command to resume. |
+| `2` | Paused, not failed: a usage limit, or an operator review the agent requested. Re-run the same command to resume. A command-line error, such as `--project`, also exits `2`, before anything runs. |
 
 ```bash
-poetry run python3 modules/orchestrator/scripts/foreman.py --thread 123e4567-e89b-12d3-a456-426614174000 --project my-app
+poetry run python3 modules/orchestrator/scripts/foreman.py --thread 123e4567-e89b-12d3-a456-426614174000 --build my-app
 ```
 
 Add `--dry-run` to list the milestones that would run.

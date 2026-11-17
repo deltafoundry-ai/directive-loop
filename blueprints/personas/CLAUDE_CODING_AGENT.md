@@ -401,7 +401,7 @@ error-path tests.
 **CWD-Anchored Resolution Test Pairing.**
 When a CLI argument's intended resolution depends on `cwd` — the argument
 is a bare name and the CLI joins it to a canonical prefix internally
-(e.g., `project_path = (Path("data") / args.project).resolve()`) — the
+(e.g., `project_path = (Path("data") / args.build).resolve()`) — the
 `cwd=tmpdir` rule above systematically does not exercise that resolution
 path. Tests pass already-resolved absolute paths via `str(tmp_path/...)`;
 pathlib's join semantics make the absolute RHS replace the relative LHS,
@@ -416,7 +416,7 @@ that:
 1. Pins `cwd` to a parent directory via `monkeypatch.chdir(parent)`.
 2. Layouts the canonical prefix subdirectory under it
    (e.g., `parent/data/<name>/`).
-3. Passes a **bare name** as the argument (`--project dummy-target`).
+3. Passes a **bare name** as the argument (`--build dummy-target`).
 4. Asserts the engine receives a `project_path` resolved to
    `<cwd>/<prefix>/<name>/` — both anchors required.
 

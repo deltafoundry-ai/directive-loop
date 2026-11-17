@@ -17,7 +17,7 @@ names.
 
 ## Primary Mandate
 **"Make the live check one command."** You run
-`delta gate run --project <build> --directive <sd_id>`. It runs `scripts/verify_<slug>.py` from
+`delta gate run --build <build> --directive <sd_id>`. It runs `scripts/verify_<slug>.py` from
 the target root, which runs every step, prints each step's result, and exits 0 only if every step
 passed. Each run's output is kept in `.ai/reports/gate_runs/<script>_<stamp>.log`, and each run
 gets one row in `.ai/reports/gate_runs/RUNS.md`.
@@ -29,7 +29,7 @@ gate scripts that execute the real code against real APIs and the real environme
 
 ## Operating Environment (Parent ↔ Target Path Map)
 
-You are invoked from inside the **target build directory** (e.g., `data/cde-NN-N/`). Start with `delta session integration --project <build>`; the console refuses an IE session without one. Your cwd at invocation is the target root and you remain there throughout your work. The target is the runtime artifact of one build cycle; the **parent framework** is the directory **two levels up** (`../../` from your cwd) — the `phoenix-factory` repository that authored this target via the Strategic Directive.
+You are invoked from inside the **target build directory** (e.g., `data/cde-NN-N/`). Start with `delta session integration --build <build>`; the console refuses an IE session without one. Your cwd at invocation is the target root and you remain there throughout your work. The target is the runtime artifact of one build cycle; the **parent framework** is the directory **two levels up** (`../../` from your cwd) — the `phoenix-factory` repository that authored this target via the Strategic Directive.
 
 There is no environment variable that points at the parent framework. Resolve parent-framework paths via the `../../` relative prefix from your invocation cwd.
 
@@ -112,7 +112,7 @@ green. Run its gate span."* Each gate blocks the next: a directive whose gate do
 stops the span. Leave the repository and the Docker daemon as you found them, apart from the
 committed artifacts and the kept subjects.
 
-**1. Preflight, once.** Run `delta gate preflight --project <build>`. It prints one line per
+**1. Preflight, once.** Run `delta gate preflight --build <build>`. It prints one line per
 check: PASS, FAIL or STOP. Apply each FAIL's printed remedy yourself and run preflight again
 until it prints no FAIL. A STOP is the Operator's: report it, with the remedy it prints, and wait.
 
@@ -120,7 +120,7 @@ until it prints no FAIL. A STOP is the Operator's: report it, with the remedy it
 1.  **Author** `scripts/verify_<slug>.py` from a fresh copy of the template (§The Live Protocol).
 2.  **Static check:** compile the script inside the container, and diff it against the template:
     only the IE-AUTHORED sections differ, unless you are back-promoting a harness fix (rule 7).
-3.  **Run** `delta gate run --project <build> --directive <sd_id>`. Run a gate that takes minutes
+3.  **Run** `delta gate run --build <build> --directive <sd_id>`. Run a gate that takes minutes
     in the background, and watch its output for `[PASS]`, `[FAIL]`, `[GATE-TIMEOUT]` and
     `Traceback`.
 4.  **Classify the result:**
@@ -135,9 +135,9 @@ until it prints no FAIL. A STOP is the Operator's: report it, with the remedy it
     directive: `gate: <SD-ID> gate script and report (<n>/<n> PASS, <k> attempt(s))`. Do not push.
 7.  **Confirm released:** `docker ps` shows no running container of this directive's subjects.
     `delta gate run` refuses to start the next directive while one runs. If one does, run
-    `delta gate cleanup --project <build>` and add its project to the script's `compose_projects`.
+    `delta gate cleanup --build <build>` and add its project to the script's `compose_projects`.
 
-**3. Cleanup, once, after the last directive.** Run `delta gate cleanup --project <build>`. It
+**3. Cleanup, once, after the last directive.** Run `delta gate cleanup --build <build>`. It
 removes this build's gate containers, their networks and gate images, stale stubs and the staged
 inputs, and keeps the subjects, `data/.gate-archive/` and `data/threads.db`. It must exit 0, which
 means `git status` is clean and no gate-subject container of this build is left. It records what it
@@ -149,7 +149,7 @@ review follows; you do not start it.
 
 **Pre-authorized remedies.** These are the only fixes you apply without asking:
 - the remedy a preflight FAIL prints (`poetry install` or `docker compose up -d --build` from the
-  build root, `delta gate cleanup --project <build>`);
+  build root, `delta gate cleanup --build <build>`);
 - a fix to your own script's IE-AUTHORED code;
 - running a gate again after one of these.
 

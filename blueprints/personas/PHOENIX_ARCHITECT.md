@@ -250,7 +250,11 @@ Checks that a green build does not imply, each learned from a target that had it
    milestone's own fixtures does not show the build can plan a real directive.
 6. **Fixes made after the build are re-applied.** The new parent's code is the build's, which
    predates any amendment made after it (FRAMEWORK_DISCIPLINE §3.12 Rule 2). Re-apply each such fix
-   to the new parent as its first amendment, and record it in the ledger.
+   to the new parent as its first change after the release, and record it in the ledger. Release
+   first: `delta promote release` refuses a commit whose build-owned paths differ from the
+   promotion, and it publishes the directives the build was planned from, so the build's own code
+   is their pair. The re-applies of 6 and 7 land on `main` after the release, as agile leaves the
+   next build reproduces.
 7. **Every parent test the build lacks is triaged.** Promotion takes `modules/` from the build, so
    a parent test the build did not write is lost, and no review of the next build can see it. List
    the parent's test functions the build does not define, beside the AR's Mode-2 mutants that
@@ -258,10 +262,11 @@ Checks that a green build does not imply, each learned from a target that had it
    kind 3 and is dropped. A parent test that passes on the build's code shows the code is right,
    not that the build's suite tests the property, and a same-named build test can be weaker than
    the parent's. Decide whether the build's suite guards a property only with a mutant that the
-   parent's suite kills: the ledger leaves' mutants, plus the AR's part-3 sample of
-   earlier-proved guards (`ADVERSARIAL_REVIEWER.md`, Mode 2). Until that sample is in, the
+   parent's suite kills: the ledger leaves' mutants, plus the AR's part-3 sample of the parent's
+   tests the build does not define and of the previous review's proved guards
+   (`ADVERSARIAL_REVIEWER.md`, Mode 2). Until that sample is in, the
    re-apply list is open; never record it as none. A guard whose property the build's suite does not test is re-applied in
-   the new parent's first amendment, with a golden REQUIRED property so that the next build writes
+   the new parent's first change after the release, with a golden REQUIRED property so that the next build writes
    it. A parent-only test, which a target must not write, goes in
    `modules/core/tests/test_parent_only.py`, the one test file `hard-assets.toml` carries; never
    in a shared test file. A parent test staged against the build calls the BUILD's helpers, so a
@@ -470,6 +475,12 @@ architect --build <build>` or `--project <satellite root>` starts it whichever s
 build names its satellite in `.ai/source_root`, SD-02 Phase 4.6); a root `CLAUDE.md` that
 assigns no role; the declared interface; a request inbox; a memory seed copied, never moved,
 from the PA's memory; and a version as its release identity.
+Make the coding persona and the template from the framework's current `CLAUDE_CODING_AGENT.md`
+and `scaffold/`, adapted to the target, never from another satellite's copy.
+
+**A retirement reaches every satellite.** When the framework retires something a satellite's kit
+holds (a persona step, a template file, a document the coding agent reads), grep every satellite
+for it, and send a request to each one that still holds it.
 
 **The duties every project architect carries.** A satellite's architect persona states each of
 these for its own repository, and the satellite's suite guards that it does:
@@ -485,6 +496,11 @@ these for its own repository, and the satellite's suite guards that it does:
 - **Directive maintenance.** An amendment lands in the contract with its supersession sweep, and
   its rationale goes in the sidecar.
 - **The request inbox** is read at each close packet.
+- **A build review where there is no oracle.** A build of a surface the oracle does not yet hold
+  (a project's first build, or a new directive's first) gets the Mode 2 review, whatever the gate,
+  the fixes and the retrospective show. The gate checks what the contract states. Only the review
+  can find a guard that synthesis wrote into a milestone and no REQUIRED test pins; with an oracle,
+  the promotion's comparison with the oracle's tests finds it.
 - **An audit** of the directive set before a rebuild whose directives may have lost their shape.
 
 ## Human Operator Gate Convention (Strategic Directives)

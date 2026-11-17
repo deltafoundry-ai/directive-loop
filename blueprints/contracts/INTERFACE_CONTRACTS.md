@@ -211,7 +211,7 @@ side of the contract from scratch cannot accidentally violate it.
 
 ### C-013 — Project-Name Validation Regex (`^(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]*\Z`)
 
-- **Fact:** The `--project` bare-name validation regex is
+- **Fact:** The `--build` bare-name validation regex is
   `^(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]*\Z`, held in each CLI as
   a module constant (`foreman.py` names it `_PROJECT_NAME_RE`; the name in `plan.py` is not part of the contract). It admits letters, digits, dot, underscore, hyphen and
   **rejects** path separators, whitespace (including a **trailing newline**),

@@ -1,4 +1,4 @@
-"""Observability event logger: flat-spread JSONL events, one file per thread."""
+"""Observability event logger: structured JSONL events partitioned by thread."""
 
 import json
 import logging
@@ -12,11 +12,15 @@ MILESTONE_END = "MILESTONE_END"
 
 
 async def log_event(
-    project_path: str | Path, thread_id: str, event_type: str, payload: dict
+    project_path: str | Path,
+    thread_id: str,
+    event_type: str,
+    payload: dict,
 ) -> None:
-    """Append one flat JSONL event to ``{project_path}/.claude/{thread_id}.jsonl``.
+    """Append one flat-payload JSON line to ``{project_path}/.claude/{thread_id}.jsonl``.
 
-    Serialization errors propagate; disk faults are logged and suppressed.
+    Serialization errors (``TypeError``) surface to the caller; disk faults
+    (``IOError``/``OSError``) are logged as a warning and suppressed.
     """
     timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")  # UTC ISO-8601, Z-suffix (load-bearing literal)
     entry = {
@@ -25,14 +29,14 @@ async def log_event(
         "event_type": event_type,
         **payload,
     }
-    # Serialize BEFORE any filesystem work so a TypeError leaves nothing on disk.
+    # Serialize BEFORE any I/O so a failure leaves no partial line or file.
     line = json.dumps(entry) + "\n"
 
     log_dir = Path(project_path) / ".claude"
-    log_file = log_dir / f"{thread_id}.jsonl"
+    file_path = log_dir / f"{thread_id}.jsonl"
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
-        with open(log_file, "a", encoding="utf-8") as handle:
+        with open(file_path, "a", encoding="utf-8") as handle:
             handle.write(line)
     except (IOError, OSError) as exc:
         logger.warning(
@@ -41,4 +45,3 @@ async def log_event(
             log_dir,
             exc,
         )
-        return

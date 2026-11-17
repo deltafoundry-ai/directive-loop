@@ -1,9 +1,10 @@
-"""Tests for the observability event logger and its lazy facade exports."""
+"""Tests for ``app.orchestrator.observability`` and its lazy facade exports (§4.7, §4.10)."""
 
 import asyncio
+import inspect
 import json
 import logging
-from datetime import datetime, timedelta
+import re
 from pathlib import Path
 
 import pytest
@@ -12,148 +13,126 @@ import app.orchestrator as orchestrator
 from app.orchestrator import observability
 from app.orchestrator.observability import MILESTONE_END, MILESTONE_START, log_event
 
-THREAD = "11111111-2222-3333-4444-555555555555"
-
-PRIOR_EXPORTS = {
-    "init_project": "app.orchestrator.bootstrap",
-    "start_target_runtime": "app.orchestrator.bootstrap",
-    "BlueprintValidationError": "app.orchestrator.bootstrap",
-    "BootstrapError": "app.orchestrator.bootstrap",
-}
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
+PAYLOAD = {"milestone_index": 7, "milestone_name": "MILESTONE_7", "container": "box"}
 
 
-def _read_lines(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+def _read_lines(path: Path) -> list[str]:
+    return path.read_text(encoding="utf-8").splitlines()
 
 
-def test_flat_spread_payload(tmp_path):
-    asyncio.run(
-        log_event(
-            tmp_path,
-            THREAD,
-            "TEST_EVENT",
-            {"milestone_index": 1, "custom_field": "val"},
-        )
-    )
-    (entry,) = _read_lines(tmp_path / ".claude" / f"{THREAD}.jsonl")
-    for key in ("milestone_index", "custom_field", "timestamp", "thread_id", "event_type"):
-        assert key in entry
-    assert entry["milestone_index"] == 1
-    assert entry["custom_field"] == "val"
-    assert entry["thread_id"] == THREAD
-    assert entry["event_type"] == "TEST_EVENT"
+def test_signature_has_exactly_four_parameters():
+    params = list(inspect.signature(log_event).parameters)
+    assert params == ["project_path", "thread_id", "event_type", "payload"]
+    assert inspect.iscoroutinefunction(log_event)
+
+
+def test_flat_payload_spread(tmp_path):
+    asyncio.run(log_event(tmp_path, "t1", MILESTONE_START, PAYLOAD))
+    (line,) = _read_lines(tmp_path / ".claude" / "t1.jsonl")
+    entry = json.loads(line)
+    assert entry["milestone_index"] == 7
+    assert entry["milestone_name"] == "MILESTONE_7"
+    assert entry["container"] == "box"
+    assert entry["thread_id"] == "t1"
+    assert entry["event_type"] == "MILESTONE_START"
     assert "payload" not in entry
 
 
 def test_timestamp_is_utc_z_suffixed(tmp_path):
-    asyncio.run(log_event(tmp_path, THREAD, "E", {}))
-    (entry,) = _read_lines(tmp_path / ".claude" / f"{THREAD}.jsonl")
-    stamp = entry["timestamp"]
-    assert stamp.endswith("Z")
-    assert "+00:00" not in stamp
-    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    assert parsed.utcoffset() == timedelta(0)
+    asyncio.run(log_event(tmp_path, "t1", MILESTONE_END, {}))
+    entry = json.loads(_read_lines(tmp_path / ".claude" / "t1.jsonl")[0])
+    assert TS_RE.match(entry["timestamp"])
+    assert "+00:00" not in entry["timestamp"]
+    # A non-Z timestamp must not satisfy the regex (the check can fail).
+    assert not TS_RE.match("2026-01-01T00:00:00+00:00")
 
 
 def test_partition_path_and_directory_creation(tmp_path):
     project = tmp_path / "proj"
     project.mkdir()
     assert not (project / ".claude").exists()
-    asyncio.run(log_event(str(project), THREAD, "E", {"a": 1}))
-    expected = project / ".claude" / f"{THREAD}.jsonl"
-    assert expected.is_file()
-    assert [p.name for p in (project / ".claude").iterdir()] == [f"{THREAD}.jsonl"]
+    asyncio.run(log_event(str(project), "thread-abc", MILESTONE_START, {"a": 1}))
+    assert (project / ".claude").is_dir()
+    assert (project / ".claude" / "thread-abc.jsonl").is_file()
+    assert not (project / ".ai").exists()
+    assert not (project / "thread-abc.jsonl").exists()
 
 
-def test_nested_missing_project_path_is_created(tmp_path):
-    project = tmp_path / "a" / "b"
-    asyncio.run(log_event(project, THREAD, "E", {}))
-    assert (project / ".claude" / f"{THREAD}.jsonl").is_file()
+def test_append_mode_preserves_first_line(tmp_path):
+    asyncio.run(log_event(tmp_path, "t1", MILESTONE_START, {"n": 1}))
+    asyncio.run(log_event(tmp_path, "t1", MILESTONE_END, {"n": 2}))
+    lines = _read_lines(tmp_path / ".claude" / "t1.jsonl")
+    assert len(lines) == 2
+    first, second = (json.loads(x) for x in lines)
+    assert first["n"] == 1 and first["event_type"] == "MILESTONE_START"
+    assert second["n"] == 2 and second["event_type"] == "MILESTONE_END"
 
 
-def test_append_mode_keeps_earlier_lines(tmp_path):
-    async def go():
-        await log_event(tmp_path, THREAD, MILESTONE_START, {"milestone_index": 1})
-        await log_event(tmp_path, THREAD, MILESTONE_END, {"milestone_index": 1})
-        await log_event(tmp_path, THREAD, MILESTONE_START, {"milestone_index": 2})
-
-    asyncio.run(go())
-    entries = _read_lines(tmp_path / ".claude" / f"{THREAD}.jsonl")
-    assert [e["event_type"] for e in entries] == [
-        "MILESTONE_START",
-        "MILESTONE_END",
-        "MILESTONE_START",
-    ]
-    assert [e["milestone_index"] for e in entries] == [1, 1, 2]
+def test_per_thread_isolation(tmp_path):
+    asyncio.run(log_event(tmp_path, "a", MILESTONE_START, {}))
+    asyncio.run(log_event(tmp_path, "b", MILESTONE_START, {}))
+    assert len(_read_lines(tmp_path / ".claude" / "a.jsonl")) == 1
+    assert len(_read_lines(tmp_path / ".claude" / "b.jsonl")) == 1
 
 
-def test_separate_threads_use_separate_files(tmp_path):
-    async def go():
-        await log_event(tmp_path, "t-a", "E", {})
-        await log_event(tmp_path, "t-b", "E", {})
-
-    asyncio.run(go())
-    assert (tmp_path / ".claude" / "t-a.jsonl").is_file()
-    assert (tmp_path / ".claude" / "t-b.jsonl").is_file()
-
-
-def test_disk_fault_is_suppressed_and_warned(tmp_path, caplog):
-    # A regular file where the partition directory should be: mkdir fails.
-    (tmp_path / ".claude").write_text("not a directory", encoding="utf-8")
+def test_io_failure_is_suppressed_with_warning(tmp_path, caplog):
+    (tmp_path / ".claude").write_text("i am a file, not a directory")
     with caplog.at_level(logging.WARNING, logger="app.orchestrator.observability"):
-        asyncio.run(log_event(tmp_path, THREAD, "TEST_EVENT", {"x": 1}))
+        result = asyncio.run(log_event(tmp_path, "t1", MILESTONE_START, {"x": 1}))
+    assert result is None
     records = [r for r in caplog.records if r.name == "app.orchestrator.observability"]
     assert len(records) == 1
     record = records[0]
     assert record.levelno == logging.WARNING
     assert record.msg == "observability: could not append %s to %s (%s) — event dropped"
-    assert record.args[0] == "TEST_EVENT"
+    assert record.args[0] == "MILESTONE_START"
     assert record.args[1] == tmp_path / ".claude"
-    assert isinstance(record.args[2], OSError)
-    assert (tmp_path / ".claude").read_text(encoding="utf-8") == "not a directory"
+    message = record.getMessage()
+    assert message.startswith(f"observability: could not append MILESTONE_START to {tmp_path / '.claude'} (")
+    assert message.endswith(") — event dropped")
+    # The partition directory, not the file path, is reported.
+    assert "t1.jsonl" not in message
+    # The pre-existing file is untouched.
+    assert (tmp_path / ".claude").read_text() == "i am a file, not a directory"
 
 
-def test_serialization_failure_propagates_and_writes_nothing(tmp_path):
+def test_non_serializable_payload_raises_and_creates_nothing(tmp_path):
     with pytest.raises(TypeError):
-        asyncio.run(log_event(tmp_path, THREAD, "E", {"bad": Path("/some/path")}))
-    assert not (tmp_path / ".claude" / f"{THREAD}.jsonl").exists()
+        asyncio.run(log_event(tmp_path, "t1", MILESTONE_START, {"p": Path("/tmp/foo")}))
+    assert not (tmp_path / ".claude" / "t1.jsonl").exists()
     assert not (tmp_path / ".claude").exists()
-    assert list(tmp_path.rglob("*.jsonl")) == []
 
 
-def test_serialization_failure_not_suppressed_even_when_disk_faulty(tmp_path, caplog):
-    (tmp_path / ".claude").write_text("x", encoding="utf-8")
-    with caplog.at_level(logging.WARNING, logger="app.orchestrator.observability"):
-        with pytest.raises(TypeError):
-            asyncio.run(log_event(tmp_path, THREAD, "E", {"bad": object()}))
-    assert caplog.records == []
+def test_serialization_failure_does_not_touch_existing_file(tmp_path):
+    asyncio.run(log_event(tmp_path, "t1", MILESTONE_START, {"n": 1}))
+    before = (tmp_path / ".claude" / "t1.jsonl").read_text()
+    with pytest.raises(TypeError):
+        asyncio.run(log_event(tmp_path, "t1", MILESTONE_END, {"p": Path("/tmp/foo")}))
+    assert (tmp_path / ".claude" / "t1.jsonl").read_text() == before
 
 
-def test_constants_value_and_type():
+def test_constants_are_name_equals_value():
     assert MILESTONE_START == "MILESTONE_START"
-    assert isinstance(MILESTONE_START, str)
     assert MILESTONE_END == "MILESTONE_END"
-    assert isinstance(MILESTONE_END, str)
 
 
-def test_module_logger_bound():
+def test_module_logger_is_bound_to_module_name():
     assert observability.logger.name == "app.orchestrator.observability"
 
 
-def test_facade_lazy_exports_resolve():
-    from app.orchestrator import MILESTONE_END as end
-    from app.orchestrator import MILESTONE_START as start
-    from app.orchestrator import log_event as facade_log_event
+class TestLazyFacade:
+    def test_lazy_exports_resolve_to_observability_objects(self):
+        assert orchestrator.log_event is observability.log_event
+        assert orchestrator.MILESTONE_START == observability.MILESTONE_START
+        assert orchestrator.MILESTONE_END == observability.MILESTONE_END
 
-    assert facade_log_event is log_event
-    assert start == "MILESTONE_START"
-    assert end == "MILESTONE_END"
+    def test_lazy_paths_are_absolute(self):
+        for name in ("log_event", "MILESTONE_START", "MILESTONE_END"):
+            assert orchestrator._LAZY_IMPORTS[name] == "app.orchestrator.observability"
 
-
-def test_facade_registers_absolute_paths_and_keeps_prior_entries():
-    lazy = orchestrator._LAZY_IMPORTS
-    for name in ("log_event", "MILESTONE_START", "MILESTONE_END"):
-        assert lazy[name] == "app.orchestrator.observability"
-    for name, module in PRIOR_EXPORTS.items():
-        assert lazy[name] == module
-    assert all(not module.startswith(".") for module in lazy.values())
+    def test_prior_keys_remain(self):
+        prior = {"init_project", "start_target_runtime", "BlueprintValidationError", "BootstrapError"}
+        assert prior <= set(orchestrator._LAZY_IMPORTS)
+        for name in prior:
+            assert orchestrator._LAZY_IMPORTS[name] == "app.orchestrator.bootstrap"

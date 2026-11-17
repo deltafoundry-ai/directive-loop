@@ -1,4 +1,3 @@
-"""Async SQLite persistence for threads."""
 import uuid as uuid_lib
 from datetime import datetime, timezone
 
@@ -46,8 +45,8 @@ class ThreadRepository:
         )
 
     async def create(self, uuid: str | None = None) -> Thread:
-        conn = await self._get_connection()
         thread = Thread() if uuid is None else Thread(UUID=uuid)
+        conn = await self._get_connection()
         await conn.execute(
             "INSERT INTO threads (uuid, status, created_at, updated_at) VALUES (?, ?, ?, ?)",
             (
@@ -67,11 +66,13 @@ class ThreadRepository:
             (uuid,),
         ) as cursor:
             row = await cursor.fetchone()
-        return None if row is None else self._row_to_thread(row)
+        if row is None:
+            return None
+        return self._row_to_thread(row)
 
     async def update(self, thread: Thread) -> Thread:
-        conn = await self._get_connection()
         thread.updated_at = datetime.now(timezone.utc)
+        conn = await self._get_connection()
         await conn.execute(
             "UPDATE threads SET status = ?, updated_at = ? WHERE uuid = ?",
             (thread.status, thread.updated_at.isoformat(), thread.UUID),

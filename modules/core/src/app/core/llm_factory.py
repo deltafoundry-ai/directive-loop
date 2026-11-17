@@ -1,20 +1,24 @@
-"""Provider-based LLM client factory and the streaming Google Gemini client."""
+"""LLM factory: provider-based client creation and the Google GenAI streaming client."""
+
 import logging
 import os
 import sys
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from google import genai
 from google.genai import types
 
 logger = logging.getLogger(__name__)
 
-_HTTP_ATTEMPTS = 6
+_HTTP_ATTEMPTS: int = 6
 
 
 @dataclass(frozen=True)
 class LLMResult:
+    """Immutable result of one LLM generation call."""
+
     text: str
     finish_reason: str
     output_tokens: int
@@ -22,25 +26,18 @@ class LLMResult:
 
 
 def _require_env(key: str, provider: str) -> str:
-    """Return the environment variable ``key``; raise ``ValueError`` when missing or empty."""
+    """Return the environment variable's value; raise ValueError if missing or empty."""
     value = os.environ.get(key)
     if not value:
-        raise ValueError(f"Missing {key} environment variable for provider {provider!r}")
+        raise ValueError(
+            f"Missing {key} environment variable for provider {provider!r}"
+        )
     return value
 
 
-def log_calls_to_stderr() -> None:
-    """Attach one stderr stream handler to this module's logger and set it to INFO (idempotent)."""
-    if any(getattr(h, "_llm_stderr_switch", False) for h in logger.handlers):
-        return
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    handler._llm_stderr_switch = True  # type: ignore[attr-defined]
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-
-
 class GeminiClient:
+    """Google GenAI client wrapper that always streams."""
+
     def __init__(
         self,
         model: str,
@@ -70,25 +67,31 @@ class GeminiClient:
                     system_instruction=system or None,
                     max_output_tokens=self._max_output_tokens,
                     temperature=self._temperature,
-                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                        disable=True
+                    ),
                     thinking_config=types.ThinkingConfig(include_thoughts=True),
                 ),
             )
-            texts: list[str] = []
+            fragments: list[str] = []
             finish_reason = ""
-            usage = None
+            output_tokens = 0
+            reasoning_tokens = 0
             async for chunk in stream:
                 candidates = chunk.candidates
                 if candidates:
                     candidate = candidates[0]
                     content = candidate.content
-                    for part in (content.parts if content and content.parts else None) or []:
+                    for part in (content.parts if content else None) or []:
                         if part.text and not part.thought:
-                            texts.append(part.text)
-                    if candidate.finish_reason:
+                            fragments.append(part.text)
+                    if candidate.finish_reason is not None:
                         finish_reason = candidate.finish_reason.name
-                if chunk.usage_metadata is not None:
-                    usage = chunk.usage_metadata
+                usage = chunk.usage_metadata
+                if usage is not None:
+                    thoughts = usage.thoughts_token_count or 0
+                    output_tokens = (usage.candidates_token_count or 0) + thoughts
+                    reasoning_tokens = thoughts
         except Exception as exc:
             logger.info(
                 "LLM call failed: model=%s duration=%.1fs error=%s",
@@ -98,29 +101,39 @@ class GeminiClient:
             )
             raise
 
-        thoughts = (usage.thoughts_token_count if usage else None) or 0
-        candidates_count = (usage.candidates_token_count if usage else None) or 0
-        result = LLMResult(
-            text="".join(texts),
-            finish_reason=finish_reason,
-            output_tokens=candidates_count + thoughts,
-            reasoning_tokens=thoughts,
-        )
         logger.info(
-            "LLM call: model=%s duration=%.1fs finish_reason=%s output_tokens=%d reasoning_tokens=%d",
+            "LLM call: model=%s duration=%.1fs finish_reason=%s "
+            "output_tokens=%d reasoning_tokens=%d",
             self._model,
             time.monotonic() - start,
-            result.finish_reason,
-            result.output_tokens,
-            result.reasoning_tokens,
+            finish_reason,
+            output_tokens,
+            reasoning_tokens,
         )
-        return result
+        return LLMResult(
+            text="".join(fragments),
+            finish_reason=finish_reason,
+            output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+        )
 
 
-def create_llm_client(provider: str, model: str, **kwargs) -> GeminiClient:
-    """Return the client for ``provider`` (``google`` / ``gemini``, case-insensitive)."""
+def create_llm_client(provider: str, model: str, **kwargs: Any) -> GeminiClient:
+    """Create the client for ``provider`` (case-insensitive: 'google' or 'gemini')."""
     if provider.lower() in {"google", "gemini"}:
-        return GeminiClient(
-            model=model, api_key=_require_env("GOOGLE_API_KEY", "google"), **kwargs
-        )
-    raise ValueError(f"Unknown provider {provider!r}. Supported providers: 'google', 'gemini'.")
+        api_key = _require_env("GOOGLE_API_KEY", "google")
+        return GeminiClient(model=model, api_key=api_key, **kwargs)
+    raise ValueError(
+        f"Unknown provider {provider!r}. Supported providers: 'google', 'gemini'."
+    )
+
+
+def log_calls_to_stderr() -> None:
+    """Route this module's call log lines to stderr; idempotent."""
+    if any(getattr(h, "_llm_factory_stderr", False) for h in logger.handlers):
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    handler._llm_factory_stderr = True  # type: ignore[attr-defined]
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)

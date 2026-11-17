@@ -1,8 +1,9 @@
-"""Execution tools: async subprocess wrappers for container commands and the Claude CLI."""
+"""Execution tools: async subprocess wrappers with process-group kill discipline."""
+
 import asyncio
 import os
-import signal
 from pathlib import Path
+import signal
 from typing import Tuple
 
 from app.core.config_loader import get_foreman_timeout
@@ -31,7 +32,6 @@ _FOREMAN_SESSION_VAR: str = "DELTA_FOREMAN_SESSION"
 
 
 def _is_calling_session_var(name: str) -> bool:
-    """True for a variable that identifies the calling Claude/Delta session."""
     return (
         name == _SHELL_GUARD_VAR
         or name in _CLAUDE_SESSION_VARS
@@ -42,7 +42,6 @@ def _is_calling_session_var(name: str) -> bool:
 async def _communicate_or_kill_group(
     process: asyncio.subprocess.Process, timeout: int | float | None
 ) -> Tuple[bytes, bytes]:
-    """Read the child's output; on timeout or cancellation kill its process group and reap."""
     try:
         return await asyncio.wait_for(process.communicate(), timeout=timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError):
@@ -63,7 +62,6 @@ async def execute_command_in_container(
     workdir: str | None = None,
     timeout: int = 300,
 ) -> Tuple[int, str, str]:
-    """Run `command` via `sh -c` inside a container; return (exit_code, stdout, stderr)."""
     cmd = ["docker", "exec"]
     if workdir is not None:
         cmd += ["-w", workdir]
@@ -77,7 +75,8 @@ async def execute_command_in_container(
         start_new_session=True,
     )
     stdout_bytes, stderr_bytes = await _communicate_or_kill_group(process, timeout=timeout)
-    return process.returncode, stdout_bytes.decode(), stderr_bytes.decode()
+    returncode = process.returncode if process.returncode is not None else 0
+    return (returncode, stdout_bytes.decode(), stderr_bytes.decode())
 
 
 async def invoke_claude_cli(
@@ -89,41 +88,44 @@ async def invoke_claude_cli(
     effort: str | None = None,
     persona_file: str | None = None,
 ) -> Tuple[int, str, str]:
-    """Run the Claude CLI headlessly in `project_path`; return (exit_code, stdout, stderr)."""
-    if persona_file is not None and not Path(persona_file).is_file():
-        raise FileNotFoundError(f"coding-agent persona not found: {persona_file}")
+    persona_content: str | None = None
+    if persona_file is not None:
+        if not Path(persona_file).is_file():
+            raise FileNotFoundError(f"coding-agent persona not found: {persona_file}")
+        persona_content = Path(persona_file).read_text(encoding="utf-8")
 
     if timeout is None:
         timeout = get_foreman_timeout()
 
-    cmd = [claude_cli_path, "-p", prompt, "--dangerously-skip-permissions"]
+    args = [claude_cli_path, "-p", prompt, "--dangerously-skip-permissions"]
     if model is not None:
-        cmd += ["--model", model]
+        args += ["--model", model]
     if effort is not None:
-        cmd += ["--effort", effort]
-    if persona_file is not None:
-        cmd += ["--append-system-prompt", Path(persona_file).read_text(encoding="utf-8")]
+        args += ["--effort", effort]
+    if persona_content is not None:
+        args += ["--append-system-prompt", persona_content]
 
-    clean_env = os.environ.copy()
-    clean_env.pop("ANTHROPIC_API_KEY", None)
-    clean_env.pop("HOST_PROJECT_ROOT", None)
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)
+    env.pop("HOST_PROJECT_ROOT", None)
     for dead_var in _DEAD_OTEL_VARS:
-        clean_env.pop(dead_var, None)
-    for key in list(clean_env.keys()):
-        if _is_calling_session_var(key):
-            clean_env.pop(key, None)
+        env.pop(dead_var, None)
+    for k in list(env.keys()):
+        if _is_calling_session_var(k):
+            env.pop(k, None)
     for tracing_var in _TRACING_VARS:
-        clean_env.pop(tracing_var, None)
-    clean_env[_FOREMAN_SESSION_VAR] = "1"
+        env.pop(tracing_var, None)
+    env[_FOREMAN_SESSION_VAR] = "1"
 
     process = await asyncio.create_subprocess_exec(
-        *cmd,
+        *args,
         cwd=project_path,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=env,
         start_new_session=True,
-        env=clean_env,
     )
     stdout_bytes, stderr_bytes = await _communicate_or_kill_group(process, timeout=timeout)
-    return process.returncode, stdout_bytes.decode(), stderr_bytes.decode()
+    returncode = process.returncode if process.returncode is not None else 0
+    return (returncode, stdout_bytes.decode(), stderr_bytes.decode())
