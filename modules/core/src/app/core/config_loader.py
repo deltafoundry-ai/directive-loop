@@ -1,8 +1,9 @@
-"""Workflow configuration loader (Contract §4.5).
+"""Workflow configuration: ``blueprints/personas/workflow.yaml`` and its fail-loud accessors.
 
-Workflow accessors only; persona loading belongs to the planner.
+Every accessor reads ``defaults.<key>`` through ``load_workflow_config()``. There is no
+hardcoded fallback and no environment-variable override: a missing required key raises
+``ValueError`` naming it.
 """
-
 import logging
 from collections import namedtuple
 from typing import Any
@@ -20,7 +21,11 @@ RecoveryConfig = namedtuple(
 
 
 def load_workflow_config() -> dict:
-    """Return the parsed workflow.yaml mapping, or {} when absent/empty/non-mapping."""
+    """Return the parsed ``workflow.yaml`` mapping whole, or ``{}``.
+
+    ``{}`` when PyYAML is unavailable, the file is missing or empty, or it parses to a
+    non-mapping (the last case logs a warning). A ``yaml.YAMLError`` propagates.
+    """
     try:
         import yaml
     except ImportError:
@@ -37,7 +42,7 @@ def load_workflow_config() -> dict:
     if not isinstance(parsed, dict):
         logger.warning(
             "workflow.yaml at %s parsed to %s, not a mapping; treating it as empty.",
-            workflow_path,
+            str(workflow_path),
             type(parsed).__name__,
         )
         return {}
@@ -45,12 +50,7 @@ def load_workflow_config() -> dict:
 
 
 def _require_workflow_key(key: str) -> Any:
-    """Read `defaults.<key>` from workflow.yaml; raise ValueError if missing or empty.
-
-    Mirrors `_require_env` (§4.6) — fail-loud-by-default; zero silent-false-PASS
-    exposure on workflow configuration. Per cde-38-12 SD-01 PA-1-SD01 (fourth-
-    generation cde-31-10 SD-01 incident class).
-    """
+    """Return ``defaults.<key>``; raise ``ValueError`` when it is missing, ``None`` or ``""``."""
     defaults = load_workflow_config().get("defaults") or {}
     if key not in defaults or defaults[key] is None or defaults[key] == "":
         raise ValueError(
@@ -61,25 +61,26 @@ def _require_workflow_key(key: str) -> Any:
 
 
 def _require_workflow_int(key: str) -> int:
-    """Read `defaults.<key>` as an int; raise ValueError naming `defaults.<key>` otherwise."""
+    """Return ``defaults.<key>`` as an ``int``; raise ``ValueError`` naming the key otherwise."""
     value = _require_workflow_key(key)
     if isinstance(value, bool):
-        raise ValueError(
-            f"workflow.yaml key 'defaults.{key}' must be an integer, got boolean {value!r}."
-        )
+        raise ValueError(f"Expected int for defaults.{key}, got bool: {value}")
     try:
         return int(value)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(
-            f"workflow.yaml key 'defaults.{key}' must be an integer, got {value!r}."
-        ) from exc
+    except (ValueError, TypeError):
+        raise ValueError(f"Invalid integer for defaults.{key}: {value}") from None
 
 
 def get_default_claude_model() -> str:
+    """Return ``defaults.claude_model``; raise ``ValueError`` when missing or empty."""
     return _require_workflow_key("claude_model")
 
 
 def get_default_claude_effort() -> str | None:
+    """Return ``defaults.claude_effort``, or ``None`` when it is unset.
+
+    Raise ``ValueError`` when it is set to a level outside ``CLAUDE_EFFORT_LEVELS``.
+    """
     value = (load_workflow_config().get("defaults") or {}).get("claude_effort")
     if value is None or value == "":
         return None
@@ -91,24 +92,23 @@ def get_default_claude_effort() -> str | None:
 
 
 def get_default_gemini_model() -> str:
+    """Return ``defaults.gemini_model``; raise ``ValueError`` when missing or empty."""
     return _require_workflow_key("gemini_model")
 
 
 def get_foreman_timeout() -> int:
+    """Return ``defaults.foreman_timeout`` as an ``int``; raise ``ValueError`` otherwise."""
     value = _require_workflow_key("foreman_timeout")
     if isinstance(value, bool):
-        raise ValueError(
-            f"workflow.yaml key 'defaults.foreman_timeout' must be an integer, got boolean {value!r}."
-        )
+        raise ValueError(f"Expected int for defaults.foreman_timeout, got bool: {value}")
     try:
         return int(value)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(
-            f"workflow.yaml key 'defaults.foreman_timeout' must be an integer, got {value!r}."
-        ) from exc
+    except (ValueError, TypeError):
+        raise ValueError(f"Invalid integer for defaults.foreman_timeout: {value}") from None
 
 
 def get_recovery_config() -> RecoveryConfig:
+    """Return the build-recovery settings; each key is required and must be an integer."""
     return RecoveryConfig(
         api_retry_max=_require_workflow_int("api_retry_max"),
         api_retry_base_delay_seconds=_require_workflow_int("api_retry_base_delay_seconds"),

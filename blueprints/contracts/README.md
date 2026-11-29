@@ -45,7 +45,7 @@ Typical contract shapes:
    two components disagreeing on a fact neither owns alone, AND the fix in
    code/directives would still leave the fact implicit (i.e., no single file
    would document it canonically); **OR**
-2. The Phoenix Architect **authors** a cross-directive reference — one
+2. The Framework Architect **authors** a cross-directive reference — one
    directive's prescription naming a symbol, key or literal another directive
    owns. A declared cross-reference is a concrete fact, not a prediction, and
    it is admissible before it has bitten. This is a widening of *timing*, not
@@ -74,7 +74,7 @@ loads exactly one `blueprints/` file, the LSE persona — so a `C-NNN` fact
 reaches a milestone **only if its directive restates it**. Two checks close
 that gap, and without them an entry is documentation rather than a layer:
 
-- **The Restatement Walk**, by the Phoenix Architect at a directive's Stable
+- **The Restatement Walk**, by the Framework Architect at a directive's Stable
   transition. For each `C-NNN` whose Producer or Consumer is that directive:
   find every directive that restates the fact, and confirm each restatement
   agrees with the entry in the exact literal, key or shape, not the gist. On
@@ -95,7 +95,7 @@ yet built. Until it exists, treat the walk as a discipline, not a detector.
 
 Three channels, and the LSE is not one of them:
 
-1.  **The Phoenix Architect, at authoring.** Reads the entry and **restates** the
+1.  **The Framework Architect, at authoring.** Reads the entry and **restates** the
     fact into the owning directive's `§4`. This is how a `C-NNN` fact reaches
     synthesis at all — indirectly, as directive prose the LSE then carries into a
     milestone. The Restatement Walk exists because this copy can drift.
@@ -117,7 +117,7 @@ entry nobody restated and nobody read changes nothing about what gets built.
 
 Interface contracts are used at three points in the build cycle:
 
-1. **Directive authoring (Phoenix Architect close packet).** When writing or revising
+1. **Directive authoring (Framework Architect close packet).** When writing or revising
    a directive's `.contract.md` sidecar, check
    `INTERFACE_CONTRACTS.md` for any contract whose Producer or Consumer
    matches the directive's scope. Restate each relevant fact in the directive
@@ -129,7 +129,7 @@ Interface contracts are used at three points in the build cycle:
    another process reads), consult `INTERFACE_CONTRACTS.md` for the
    contract governing that boundary. This is the coding persona's
    Cross-Module Interface Verification.
-3. **Gate close (Phoenix Architect close packet).** When closing a gate, if the gate
+3. **Gate close (Framework Architect close packet).** When closing a gate, if the gate
    incident involved a cross-component bug, determine whether the fix needs
    a new contract entry or an update to an existing one. Add or revise the
    entry as part of the gate close, not as deferred follow-up.

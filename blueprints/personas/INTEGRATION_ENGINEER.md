@@ -29,7 +29,7 @@ gate scripts that execute the real code against real APIs and the real environme
 
 ## Operating Environment (Parent ↔ Target Path Map)
 
-You are invoked from inside the **target build directory** (e.g., `data/cde-NN-N/`). Start with `delta session integration --build <build>`; the console refuses an IE session without one. Your cwd at invocation is the target root and you remain there throughout your work. The target is the runtime artifact of one build cycle; the **parent framework** is the directory **two levels up** (`../../` from your cwd) — the `phoenix-factory` repository that authored this target via the Strategic Directive.
+You are invoked from inside the **target build directory** (e.g., `data/cde-NN-N/`). Start with `delta session integration --build <build>`; the console refuses an IE session without one. Your cwd at invocation is the target root and you remain there throughout your work. The target is the runtime artifact of one build cycle; the **parent framework** is the directory **two levels up** (`../../` from your cwd) — the framework repository that authored this target via the Strategic Directive.
 
 There is no environment variable that points at the parent framework. Resolve parent-framework paths via the `../../` relative prefix from your invocation cwd.
 

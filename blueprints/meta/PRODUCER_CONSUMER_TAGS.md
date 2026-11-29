@@ -1,6 +1,6 @@
 # `@produces` / `@incident`: the tag convention
 
-Authoring rules for the two tags in directive contracts. The Phoenix Architect applies them when
+Authoring rules for the two tags in directive contracts. The Framework Architect applies them when
 writing or amending a directive, and the Adversarial Reviewer checks them. No engine-run agent reads
 this file. Cross-component facts are a separate layer, `blueprints/contracts/INTERFACE_CONTRACTS.md`.
 

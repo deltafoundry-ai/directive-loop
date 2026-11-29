@@ -1,4 +1,4 @@
-# Phoenix Factory
+# Directive Loop
 
 A reference implementation of **Directive-Driven Architecture (DDA)**: spec-driven development with an outer loop. Directives generate the specs, AI agents build the code, and each build refines the directives.
 
@@ -106,7 +106,7 @@ flowchart TB
     subgraph OuterRing ["OUTER LAYER: Intent & Looping Directives"]
         direction TB
         Operator["Human Operator<br/>(Director / Governance)"]
-        PA["Phoenix Architect<br/>(Claude Opus — edits directives)"]
+        PA["Framework Architect<br/>(Claude Opus — edits directives)"]
         Directive["Directives (.md)<br/>Source of Truth"]
 
         Operator -->|"directs"| PA
@@ -143,7 +143,7 @@ directive ──► plan.py ──► .ai/milestones/MILESTONE_<N>.md ──► 
 
 The system separates construction into two distinct loops:
 - **The Inner Loop (Spec-Driven Execution):** The Foreman and planner automate milestone generation and containerized implementation. Claude Code builds and tests inside an isolated container, and the engine commits clean checkpoints. Code and specs are disposable execution leaves.
-- **The Outer Loop (Directive-Driven Governance & The Flywheel):** The human director and the Phoenix Architect curate the directives (the trunk) and reconcile build retrospectives. Discoveries, inferred behaviors, and edge cases compound back into the source of truth, turning generative LLMs into a self-refining architectural flywheel across generations.
+- **The Outer Loop (Directive-Driven Governance & The Flywheel):** The human director and the Framework Architect curate the directives (the trunk) and reconcile build retrospectives. Discoveries, inferred behaviors, and edge cases compound back into the source of truth, turning generative LLMs into a self-refining architectural flywheel across generations.
 
 | Path | Role |
 |---|---|
@@ -154,6 +154,8 @@ The system separates construction into two distinct loops:
 | `scaffold/` | The template a new target project is copied from. |
 
 **Planning.** A directive can have two files beside it: `<directive-name>.golden.md`, which gives the structure of the milestones, and `<directive-name>.contract.md`, which gives the exact requirements. `plan.py` gives every milestone the whole `.golden.md`. When the golden maps contract sections to milestones and names the sections every milestone shares, each milestone also receives the sections it covers plus the shared ones. Without that map, the contract reaches no milestone, and the planner logs a warning. Without a `.golden.md` file, the planner uses an outline embedded in the directive or drafts one itself.
+
+**Reading the framework's own directives.** The directives in `.ai/_directives/` are the ones this repository is rebuilt from, and they are written for the agents that build from it rather than for a human reader. The planner reads them, and the coding agent receives parts of them inside each milestone. How long and dense they are is set by what measurably helps those agents carry each requirement into the milestones, not by what reads easily, so they hold the whole architecture as a working specification, not as documentation. They also carry markers from the project's development record: build names such as `cde-42-8`, amendment numbers such as `#251`, and `@incident:` tags point to builds, reviews and notes that are not published. Some of these markers do work for the planner. Its instructions treat an `@incident:` passage as one to keep word for word, and an `@produces:` tag marks a requirement whose arrival in the milestones is measured; the planner removes `@produces:` tags before the model reads the text. The rest stay until a measured comparison shows that removing them doesn't make planning worse.
 
 Milestones are written in parallel, with up to three attempts at each. A response cut off at the output limit is not retried. Planning is all-or-nothing: if any milestone fails, none of the milestone files are kept (the plan file and the archived prompts stay). New milestones are numbered after any that already exist.
 

@@ -1,13 +1,13 @@
-# Project Instructions — Phoenix Factory
+# Project Instructions — Directive Loop
 
 This file is read by **every** Claude Code session started in this directory. It gives shared
-facts only and assigns **no role**. The repository is a Phoenix Factory tree. It is either the
+facts only and assigns **no role**. The repository is a Directive Loop tree. It is either the
 framework itself, which rebuilds itself from its directives, or a target project built by it
 (`data/<name>`). The framework is called the *parent*. It is one repository: each build planned
 from it is promoted back into it in place, and each promotion starts a new generation. The
 generation number `G` is 50 plus the number of commits on `main` that carry a `Promoted-Build`
-trailer, and a build is named `<project>-<G>-<n>`: `pf-51-1` is generation 51's first framework
-build, and `console-51-1` its first console build.
+trailer, and a build is named `<project>-<G>-<n>`: `dl-53-1` is generation 53's first framework
+build, and `console-53-1` its first console build. Earlier framework builds used the prefix `pf-`.
 
 ## Roles are given explicitly, never by this file
 
@@ -23,7 +23,7 @@ the console, by running `claude` from the directory named below with the persona
 | role | persona | console command | where it runs |
 |---|---|---|---|
 | Coding Agent (milestone Phase 1 / Phase 2) | `CLAUDE_CODING_AGENT.md` | `delta session coding [--build <name>]` for a hand-run session; in a build the Foreman starts it | In the target: the Foreman runs `claude -p … --append-system-prompt "<text of blueprints/personas/CLAUDE_CODING_AGENT.md>"` for every phase. A hand-run session works in the parent or a target |
-| Phoenix Architect | `PHOENIX_ARCHITECT.md` | `delta session architect`; `--build <name>` for a build's next step | The parent root |
+| Framework Architect | `FRAMEWORK_ARCHITECT.md` | `delta session architect`; `--build <name>` for a build's next step | The parent root |
 | Adversarial Reviewer | `ADVERSARIAL_REVIEWER.md` | `delta session reviewer --plan <name>` (Mode 1) or `--build <name>` (Mode 2) | The parent root |
 | Integration Engineer | `INTEGRATION_ENGINEER.md` | `delta session integration --build <name>` | Inside the target it verifies (`data/<name>`) |
 | Lead Systems Engineer | `LEAD_SYSTEMS_ENGINEER.md` | none | Not a Claude session: the planning engine loads it for its own LLM |
@@ -56,6 +56,10 @@ amending directives or reviewing builds, unless the operator asks.
   Without the console, start a parent role as `DELTA_SHELL_GUARD=off claude …`. The coding agent
   and the Integration Engineer run guarded, and neither the console nor the Foreman passes the
   variable to a coding agent it starts.
+- **The build fence.** `.claude/fence.py` blocks a coding agent's tool call that reaches outside
+  its build: another build under `data/`, the framework root, or the source checkout
+  `.ai/source_root` names. It is on only in the coding sessions the Foreman starts, which it marks
+  with `DELTA_FOREMAN_SESSION=1`.
 
 ## Where things are
 

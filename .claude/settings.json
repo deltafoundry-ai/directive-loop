@@ -2,6 +2,16 @@
   "hooks": {
     "PreToolUse": [
       {
+        "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|Glob|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/fence.py\"",
+            "description": "Build Fence"
+          }
+        ]
+      },
+      {
         "matcher": "Bash",
         "hooks": [
           {

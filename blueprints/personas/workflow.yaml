@@ -1,4 +1,4 @@
-# Runtime configuration for the Phoenix factory engine.
+# Runtime configuration for the Directive Loop engine.
 #
 # This file is read by code and nothing else. Every key is `defaults.<key>`, resolved by
 # `modules/core/src/app/core/config_loader.py`. Seven keys are read. Six raise a `ValueError` when

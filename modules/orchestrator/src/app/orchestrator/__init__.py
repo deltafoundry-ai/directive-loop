@@ -1,9 +1,14 @@
-"""Delta Orchestrator - Workflow Management"""
+"""Delta Orchestrator - Workflow Management
 
+Public symbols are exported lazily: ``__getattr__`` resolves each name through
+``importlib.import_module`` on every access and never caches the result, so a mock patch on the
+defining module is visible through the package at once. Only the standard library is imported at
+module scope.
+"""
 import importlib
 from typing import Any
 
-_LAZY_IMPORTS = {
+_LAZY_IMPORTS: dict[str, str] = {
     "init_project": "app.orchestrator.bootstrap",
     "start_target_runtime": "app.orchestrator.bootstrap",
     "BlueprintValidationError": "app.orchestrator.bootstrap",
@@ -15,15 +20,13 @@ _LAZY_IMPORTS = {
     "discover_milestones": "app.orchestrator.foreman",
 }
 
+__all__ = sorted(_LAZY_IMPORTS)
+
 
 def __getattr__(name: str) -> Any:
     if name in _LAZY_IMPORTS:
-        module = importlib.import_module(_LAZY_IMPORTS[name])
-        return getattr(module, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-__all__ = sorted(_LAZY_IMPORTS)
+        return getattr(importlib.import_module(_LAZY_IMPORTS[name]), name)
+    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
 
 def __dir__() -> list[str]:

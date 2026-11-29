@@ -9,7 +9,7 @@ components. This file is their canonical home.
 
 Entries are added on **two triggers only**: a gate incident whose root cause is
 two components disagreeing on a fact neither owns, or a cross-directive
-reference the Phoenix Architect has actually **authored** in a directive. A
+reference the Framework Architect has actually **authored** in a directive. A
 declared cross-reference is a concrete fact, not a prediction. Do not
 speculatively enumerate contracts — a failure *imagined* rather than a
 reference *written* does not qualify. The admission test is ownership, not
@@ -80,9 +80,9 @@ side of the contract from scratch cannot accidentally violate it.
 
 ### C-006 — Lazy-Export Cumulative-Enumeration Spec Authoring
 
-- **Fact:** When a milestone spec prescribes additions to a list-shaped surface that is shared across multiple directives (the canonical case is `modules/orchestrator/src/app/orchestrator/__init__.py::_LAZY_IMPORTS` — a dict accumulating exports from every directive that contributes to the orchestrator package), the spec MUST enumerate the cumulative *set* the surface must contain — not just the new entries, and **not** a final count. Required template form: *"This is **additive**; the N new keys below are appended to the existing `_LAZY_IMPORTS` dict. Existing keys preserved verbatim — listed below — additive only; no prior key is removed. The dict MUST contain at least the following keys: [explicit list of M prior + N new entries]."* The template generalizes to any list-shaped additive surface (CLI flag sets, env-var schemas, registered handlers, file/path manifests) where new entries from later directives must coexist with prior-directive entries. **The contract is set-shaped, not count-shaped:** "MUST contain at least" is the assertion; a literal "final dict size: M+N" arithmetic is fragile because upstream additions made within the same directive between plan-authoring and Phase 1 execution can move the floor (cycle-6 vindication, see Incident below).
+- **Fact:** When a milestone spec prescribes additions to a list-shaped surface that more than one directive contributes to (the canonical case is `modules/orchestrator/src/app/orchestrator/__init__.py::_LAZY_IMPORTS`, a dict accumulating exports from every directive that contributes to the orchestrator package), the spec uses the append-only form of the Law of Cumulative Enumeration: it names the NEW entries to append and asserts `MUST contain at least` those, plus a "no prior key removed" regression test that asserts the prior entries as literal names, copied from the file as it stands at the milestone's start, and reads no path outside the package and its tests. The spec does NOT enumerate prior entries and does NOT pin a final count. On a surface a single directive builds, the Law does not fire and no such regression test is asked for.
 - **Producer:** Lead Systems Engineer persona during milestone authoring (`blueprints/personas/LEAD_SYSTEMS_ENGINEER.md` §"The Law of Cumulative Enumeration"). The synthesizer that produces `MILESTONE_NN.md` files from directive §4.x text is the load-bearing surface.
-- **Consumer(s):** Claude Coding Agent (`blueprints/personas/CLAUDE_CODING_AGENT.md`) reading milestone specs at Phase 1 implementation time. The Adversarial Reviewer's pre-review (`blueprints/personas/ADVERSARIAL_REVIEWER.md` Mode 1 — arity drops), which catches cases where the producer omits the cumulative enumeration.
+- **Consumer(s):** Claude Coding Agent (`blueprints/personas/CLAUDE_CODING_AGENT.md`) reading milestone specs at Phase 1 implementation time. The Adversarial Reviewer's pre-review (`blueprints/personas/ADVERSARIAL_REVIEWER.md` Mode 1 — arity drops), which catches cases where the producer enumerates prior entries or pins a count.
 
 ### C-007 — LSE→Foreman Milestone Output Directory
 

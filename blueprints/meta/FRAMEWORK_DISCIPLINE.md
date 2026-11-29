@@ -1,7 +1,7 @@
 # Framework Discipline
 
 Rules whose subject is the framework itself: how directives, code and personas change together.
-Readers are the Phoenix Architect and the Adversarial Reviewer. No code reads this file, and no
+Readers are the Framework Architect and the Adversarial Reviewer. No code reads this file, and no
 build prompt includes it. Section numbers are stable anchors that directives and personas cite;
 gaps are retired sections.
 
@@ -39,7 +39,7 @@ regenerated.
 
 ### 2.2 Retirement Audit
 
-**Rule.** At each promotion, or when a review asks, the PA audits the rule-bearing files (personas,
+**Rule.** At each promotion, or when a review asks, the FA audits the rule-bearing files (personas,
 `CLAUDE.md`, `blueprints/`). For each rule:
 
 1. When did its triggering condition last appear?
@@ -62,9 +62,9 @@ marker, no "formerly X" note.
 ### 3.3 Every SD Directive Ships a Golden
 
 Every `SD_<n>` directive ships with its `.golden.md` (milestone structure and must-carries),
-authored by the PA. `plan.py` refuses an `SD_<n>` directive without one. A directive without one
+authored by the FA. `plan.py` refuses an `SD_<n>` directive without one. A directive without one
 would otherwise fall to the planner's agile tiers, where the model invents the milestone
-structure. That is not a production path. The PA persona carries the golden-authoring mandate.
+structure. That is not a production path. The FA persona carries the golden-authoring mandate.
 
 ### 3.6 Regressions Only a Live Gate Can Catch
 
@@ -127,7 +127,7 @@ retrospective entry per milestone commit; run it before the AR's Mode-2 pass.
 ### 3.13 When a Pre-Review Is Done
 
 The Adversarial Reviewer has no "clean" state: when it exhausts a problem set it climbs a level
-rather than passing. Deciding when a pre-review is done is therefore the Operator's or the PA's
+rather than passing. Deciding when a pre-review is done is therefore the Operator's or the FA's
 call, never the AR's. A plan is ready to build when both hold:
 
 1. **The seam and prescription layers have converged.** The mechanical probes (cross-milestone
@@ -162,7 +162,7 @@ amending; do NOT keep rewording an engine-side one.
 
 **Status:** Provisional (amendment #253, 2026-09-26; operator direction after the cde-42-9 pre-review). Empirical basis: amendments #235–#252, where "pin the parent's form wherever build and parent diverge" became a close-packet habit with no gradation and began pinning wording nobody consumes.
 
-**The invariant.** The child never reads the parent. The planner reads only the directives, and the coding agent only its milestone spec (the bounding box). The parent's code enters at exactly one point: **review** — the AR's Mode-1 and Mode-2 passes and the PA's promotion preconditions 4–5 compare the plan or the build against it. Whatever that comparison finds returns ONLY through the directives (or, for one cycle, a target hand-edit). The one other place the parent touches a child is as the running tool: the parent's planner plans the child, and #250 F-1 showed that tool can damage the child's input.
+**The invariant.** The child never reads the parent. The planner reads only the directives, and the coding agent only its milestone spec (the bounding box). The parent's code enters at exactly one point: **review** — the AR's Mode-1 and Mode-2 passes and the FA's promotion preconditions 4–5 compare the plan or the build against it. Whatever that comparison finds returns ONLY through the directives (or, for one cycle, a target hand-edit). The one other place the parent touches a child is as the running tool: the parent's planner plans the child, and #250 F-1 showed that tool can damage the child's input.
 
 **Why a parent fallback exists at all.** The child's own suite and gates verify the child against its own spec. They cannot see where that spec was silent. The parent comparison is the fallback that shows where the directives failed to transmit something that matters. It is a detector of directive silence, not a demand that the child be a copy.
 
@@ -177,7 +177,7 @@ amending; do NOT keep rewording an engine-side one.
 
 **Before demoting a literal to kind 2 or 3, look for the tools that match on it** (amendment #254 — cde-42-9 AR Mode-2 B-2). A consumer is not always another module: the §7.2 gate harnesses, `scripts/`, stubs and the console match on strings too. `grep` the literal across the directives' §7.2 sections, `scripts/` and the gate reports. #253 demoted the Phase-2 prompt's template to a non-binding reference without that search. The step-17 gate stub matched the template's opening line (`Finalize your work`), cde-42-9 wrote a different opening, and the stub never fired. When a tool matches the string, the string is kind 1 — or, better, repoint the tool at a clause that is already pinned.
 
-**Consequences.** The AR grades kind-3 divergences as observations. The RC bar counts only unresolved kinds 1 and 2. The PA's parent-vs-build diffs (preconditions 4–5) are triage lists, not defect lists. "The parent's test, by name" in a golden is a carry aid (kind 3) unless the name itself is consumed.
+**Consequences.** The AR grades kind-3 divergences as observations. The RC bar counts only unresolved kinds 1 and 2. The FA's parent-vs-build diffs (preconditions 4–5) are triage lists, not defect lists. "The parent's test, by name" in a golden is a carry aid (kind 3) unless the name itself is consumed.
 
 **Evolution.** After promotion the child IS the parent: its suite and gates are its verification, and the drift between generations is exactly what the agile-leaf ledger records. Improvements accumulate as leaves on the parent, and kind 4 is how a child's improvement becomes one.
 

@@ -13,3 +13,7 @@ files that hold the directive:
 Initialize the **`delta-core`** module and implement the full intelligence stack: persistence, state management, LLM instantiation, configuration loading (Claude + Gemini model selection), the agent execution loop, workflow graph, package exports, and integration wiring. This transforms the scaffold into a functioning intelligence engine capable of LLM-powered agent orchestration.
 
 **Epoch 1** — Establish the brain (State) and the nervous system (LLM routing).
+
+## Reading this directive
+
+The contract and golden files are written for the agents that build from them: the planner reads them, and the coding agent receives parts of them in each milestone. They are dense by design. Build names such as `cde-42-8`, amendment numbers such as `#251`, and `@incident:` tags refer to the project's development record, which is not published. The planner's instructions tell it to keep `@incident:` passages word for word, so those markers stay.

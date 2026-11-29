@@ -23,8 +23,8 @@ services:
     command: tail -f /dev/null
     init: true
     networks:
-      - phoenix_network
+      - delta_network
 
 networks:
-  phoenix_network:
+  delta_network:
     driver: bridge
