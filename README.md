@@ -1,6 +1,6 @@
 # Directive Loop
 
-A reference implementation of **Directive-Driven Architecture (DDA)**: spec-driven development with an outer loop. Directives generate the specs, AI agents build the code, and each build refines the directives.
+Spec-driven development with an outer loop. Directives generate the specs, AI agents build the code, and each build's findings refine the directives.
 
 <p align="center">
   <img src="assets/directive-spec-code.svg" alt="Directives, Specs, Code Loop" width="640" />
@@ -11,7 +11,7 @@ A reference implementation of **Directive-Driven Architecture (DDA)**: spec-driv
 **Prerequisites**
 
 - Docker with Docker Compose
-- Python 3.13 and [Poetry](https://python-poetry.org/), on the machine that will run builds
+- Python 3.13 and [Poetry](https://python-poetry.org/) 2.0 or later, on the machine that will run builds
 - A Google API key. The planner always uses Google Gemini to write the milestones.
 - The Claude Code command-line tool, signed in to your Claude subscription (run `claude` once and log in), on the same machine. The coding agent uses that subscription, so usage and limits are the subscription's.
 
@@ -20,11 +20,12 @@ A reference implementation of **Directive-Driven Architecture (DDA)**: spec-driv
 ```bash
 poetry install
 cp .env.example .env        # then set GOOGLE_API_KEY and HOST_PROJECT_ROOT
+mkdir -p data               # the container mounts it; create it as yourself first
 docker compose up -d --build
 docker compose exec -T delta pytest /app/modules --timeout=20 < /dev/null
 ```
 
-`HOST_PROJECT_ROOT` is the absolute path of this checkout on your machine. Set it in `.env`, not by exporting it in your shell. A healthy install ends with every test passing. The three scripts below run on your machine, from this directory. Tests run in the container.
+`HOST_PROJECT_ROOT` is the absolute path of this checkout on your machine. Set it in `.env`, not by exporting it in your shell, and before `docker compose up`: nothing checks it, and if it is empty the container mounts the wrong paths. A healthy install ends with every test passing. The three scripts below run on your machine, from this directory. Tests run in the container.
 
 **Run your first build**
 
@@ -72,7 +73,7 @@ docker compose exec -T delta pytest /app/modules --timeout=20 < /dev/null
 
 4. Review the milestones before you build them. Read any warnings the planner printed (for a directive like this one, each names the milestone it concerns), then read each `data/my-app/.ai/milestones/MILESTONE_<N>.md` against your directive. Look for a requirement that is missing, a test the directive asked for that the milestone dropped, or a value the directive never stated. Fix a loss by editing the milestone file: the build hands the coding agent the file as it is on disk. If the same loss keeps coming back, add the missing detail to the directive so the next plan carries it.
 
-   For a directive written as one file, like this one, the planner works from an outline of the milestones, either one embedded in the directive or one it drafts, and generates each milestone from that outline, not from the directive's full text. It can check only the milestone text, so your review is the main check. The factory's own directives are each split into a contract and a milestone outline, which also lets the planner warn about dropped tests and requirements that reach no milestone (see [Architecture](#architecture)); the one-file form has been tested far less. To see why a milestone came out as it did, `data/my-app/.ai/synthesis/` holds the prompt it was generated from: `MILESTONE_<N>.prompt.md`, with the system prompt every milestone shares in `SYSTEM.md`.
+   For a directive written as one file, like this one, the planner works from an outline of the milestones, either one embedded in the directive or one it drafts, and generates each milestone from that outline, not from the directive's full text. It can check only the milestone text, so your review is the main check. The framework's own directives are each split into a contract and a milestone outline, which also lets the planner warn about dropped tests and requirements that reach no milestone (see [Architecture](#architecture)); the one-file form has been tested far less. To see why a milestone came out as it did, `data/my-app/.ai/synthesis/` holds the prompt it was generated from: `MILESTONE_<N>.prompt.md`, with the system prompt every milestone shares in `SYSTEM.md`.
 
 5. Build the milestones, using the thread ID from step 3. Add `--dry-run` to preview the order without building anything:
 
@@ -91,7 +92,7 @@ Each finished milestone appears as a commit in `data/my-app` with the subject `f
 | **Directive** | The outer layer: the structured document you maintain and the source of truth. It pins down exact interfaces, literals and forbidden approaches, and leaves the rest open on purpose. The milestones are generated from it. |
 | **Milestone** | One in an ordered series, each built, tested and committed in turn. It is a file (`MILESTONE_<N>.md`), the unit of work, and the commit that finishes it. |
 | **Bounding box** | What a milestone draws for the coding agent: what it requires, what it forbids, and the tests that must pass. Inside it, the agent is free to choose, and every choice that could change behavior is recorded. |
-| **Generation** | A kept version of the factory, built from the one before: the code that one complete rebuild from an empty foundation produces, once it is kept. Choices that should have been specified go back into the directives before the next generation. |
+| **Generation** | A kept version of Directive Loop, built from the one before: the code that one complete rebuild from an empty foundation produces, once it is kept. Choices that should have been specified go back into the directives before the next generation. |
 | **Target project** | The software being built: a Git repository under `data/<name>/` with its own container. |
 | **Planner** | The step that turns a directive into milestone files. It uses a Gemini model. |
 | **Foreman** | The build runner. It sends each milestone to Claude Code in two passes, commits the result and keeps a checkpoint. |
@@ -106,7 +107,7 @@ flowchart TB
     subgraph OuterRing ["OUTER LAYER: Intent & Looping Directives"]
         direction TB
         Operator["Human Operator<br/>(Director / Governance)"]
-        PA["Framework Architect<br/>(Claude Opus — edits directives)"]
+        PA["Framework Architect<br/>(Claude Code — edits directives)"]
         Directive["Directives (.md)<br/>Source of Truth"]
 
         Operator -->|"directs"| PA
@@ -121,7 +122,7 @@ flowchart TB
 
             subgraph InnerCore ["INNER CORE: Isolated Execution"]
                 direction TB
-                CodingAgent["Coding Agent<br/>(Claude Sonnet — isolated)"]
+                CodingAgent["Coding Agent<br/>(Claude Code — isolated)"]
                 Code["Code & Tests<br/>(Containerized Target App)"]
 
                 CodingAgent -->|"builds inside box"| Code
@@ -142,8 +143,8 @@ directive ──► plan.py ──► .ai/milestones/MILESTONE_<N>.md ──► 
 ```
 
 The system separates construction into two distinct loops:
-- **The Inner Loop (Spec-Driven Execution):** The Foreman and planner automate milestone generation and containerized implementation. Claude Code builds and tests inside an isolated container, and the engine commits clean checkpoints. Code and specs are disposable execution leaves.
-- **The Outer Loop (Directive-Driven Governance & The Flywheel):** The human director and the Framework Architect curate the directives (the trunk) and reconcile build retrospectives. Discoveries, inferred behaviors, and edge cases compound back into the source of truth, turning generative LLMs into a self-refining architectural flywheel across generations.
+- **The Inner Loop:** The Foreman and planner automate milestone generation and containerized implementation. Claude Code edits the target on the host and runs its tests inside the target's container, and the engine commits clean checkpoints.
+- **The Outer Loop:** The human operator and the Framework Architect maintain the directives and read each build's retrospective. What a build had to infer, and the edge cases it met, are written back into the directives, so the next generation is built from a more complete source.
 
 | Path | Role |
 |---|---|
@@ -153,15 +154,15 @@ The system separates construction into two distinct loops:
 | `blueprints/personas/` | The agents' instructions as Markdown, plus `workflow.yaml` for runtime settings. |
 | `scaffold/` | The template a new target project is copied from. |
 
-**Planning.** A directive can have two files beside it: `<directive-name>.golden.md`, which gives the structure of the milestones, and `<directive-name>.contract.md`, which gives the exact requirements. `plan.py` gives every milestone the whole `.golden.md`. When the golden maps contract sections to milestones and names the sections every milestone shares, each milestone also receives the sections it covers plus the shared ones. Without that map, the contract reaches no milestone, and the planner logs a warning. Without a `.golden.md` file, the planner uses an outline embedded in the directive or drafts one itself.
+**Planning.** A directive can have two files beside it: `<directive-name>.golden.md`, which gives the structure of the milestones, and `<directive-name>.contract.md`, which gives the exact requirements. `plan.py` gives every milestone the whole `.golden.md`. When the golden maps contract sections to milestones and names the sections every milestone shares, each milestone also receives the sections it covers plus the shared ones. The shared sections are required: a golden with coverage maps but no `**Global sections:**` line stops planning with an error. Without that map, no milestone prompt receives a contract excerpt, and the planner logs a warning; contract items that a golden routes with a `*Carry:*` line are still appended to their milestone files. Without a `.golden.md` file, the planner uses an outline embedded in the directive or drafts one itself.
 
-**Reading the framework's own directives.** The directives in `.ai/_directives/` are the ones this repository is rebuilt from, and they are written for the agents that build from it rather than for a human reader. The planner reads them, and the coding agent receives parts of them inside each milestone. How long and dense they are is set by what measurably helps those agents carry each requirement into the milestones, not by what reads easily, so they hold the whole architecture as a working specification, not as documentation. They also carry markers from the project's development record: build names such as `cde-42-8`, amendment numbers such as `#251`, and `@incident:` tags point to builds, reviews and notes that are not published. Some of these markers do work for the planner. Its instructions treat an `@incident:` passage as one to keep word for word, and an `@produces:` tag marks a requirement whose arrival in the milestones is measured; the planner removes `@produces:` tags before the model reads the text. The rest stay until a measured comparison shows that removing them doesn't make planning worse.
+**Reading the framework's own directives.** The directives in `.ai/_directives/` are the ones this repository is rebuilt from, and they are written for the agents that build from it rather than for a human reader. The planner reads them, and the coding agent receives parts of them inside each milestone. How long and dense they are is set by what measurably helps those agents carry each requirement into the milestones, not by what reads easily, so they hold the whole architecture as a working specification, not as documentation. They also carry markers from the project's development record: build names such as `cde-42-8`, amendment numbers such as `#251`, and `@incident:` tags point to builds, reviews and notes that are not published. Some of these markers do work for the planner. Its instructions treat an `@incident:` passage as one to keep word for word, and an `@produces:` tag marks a requirement whose arrival in the milestones is measured by the operator console's `deltactl eval anchors` (a separate tool, not in this repository); the planner removes `@produces:` tags before the model writes each milestone. The rest stay until a measured comparison shows that removing them doesn't make planning worse.
 
 Milestones are written in parallel, with up to three attempts at each. A response cut off at the output limit is not retried. Planning is all-or-nothing: if any milestone fails, none of the milestone files are kept (the plan file and the archived prompts stay). New milestones are numbered after any that already exist.
 
 The planner logs a warning for each loss it can detect, some before the milestones are written and the rest after:
-- **Universal checks:** It scans all milestones for fragile assertions, such as tests that pin a placeholder method to `NotImplementedError`, which break as soon as a later milestone implements the real method.
-- **Golden and contract checks:** When a `.golden.md` is provided, it warns if a milestone drops a test its golden entry names. When the golden also maps the contract's sections to milestones, it warns about any `.contract.md` section that no milestone receives.
+- **Universal checks:** It scans every milestone the run writes for fragile assertions: a test that pins a placeholder method to `NotImplementedError`, which breaks as soon as a later milestone implements the real method; a test that asserts a name is absent, which breaks when a later milestone adds it; and a scoped absence checked by searching the source rather than by behavior, which breaks when a later milestone uses the name for something else.
+- **Golden and contract checks:** When a `.golden.md` is provided, it warns if a milestone drops a test its golden entry names, and if a milestone refers the coding agent to directive text that the milestone file does not include, since the coding agent reads only its milestone. When the golden also maps the contract's sections to milestones, it warns about any `.contract.md` section that no milestone receives, except the sections the golden lists under `**Gate sections:**`. Before any milestone is written, it warns when removing the `@produces:` tags would change a regex literal or a code span in the text the planner reads.
 
 **Building.** For each unprocessed milestone, `foreman.py`:
 
@@ -170,9 +171,9 @@ The planner logs a warning for each loss it can detect, some before the mileston
 3. **Commits.** The engine itself writes the single `feat: MILESTONE_<N> - <title>` commit and checks that it is at `HEAD`. The title comes from the milestone's heading, cut to 60 characters; without a heading the subject is `feat: MILESTONE_<N>`. Neither phase commits.
 4. **Checkpoints.** The engine records the milestone in `.ai/foreman_state.json` and amends the commit to include it, so a re-run starts after it.
 
-Transient API errors are retried up to three times, waiting 10, 30 and 90 seconds by default. The Foreman waits out a usage limit only when Claude Code states a relative reset time, such as "resets in 20 minutes", that falls within 60 minutes, and at most twice for each Claude Code call. Any other usage limit, including a clock time like "resets at 3pm", pauses the build with the checkpoint untouched. Each milestone's start and end are appended to `.claude/<thread-id>.jsonl` in the target.
+Transient API errors are retried up to three times, waiting 10, 30 and 90 seconds by default. The Foreman waits out a usage limit only when Claude Code states a relative reset time, such as "resets in 20 minutes", that falls within 60 minutes by default (`usage_limit_wait_cap_minutes` in `workflow.yaml`), and at most twice for each Claude Code call. Any other usage limit, including a clock time like "resets at 3pm", pauses the build with the checkpoint untouched. Each milestone's start and end are appended to `.claude/<thread-id>.jsonl` in the target.
 
-**Where things run.** The three scripts run on your machine. The Foreman has to, because it launches Claude Code, which the container does not have. The factory's own tests run in the factory container. The coding agent runs the target's tests inside the target's container.
+**Where things run.** The three scripts run on your machine. The Foreman has to, because it launches Claude Code, which the container does not have. The framework's own tests run in the framework container. The coding agent runs the target's tests inside the target's container.
 
 **Model providers.** The planner is tied to Google Gemini in code; `gemini_model` in `workflow.yaml` chooses the model, not the provider. Supporting another planner provider means changing `agents/engineering.py`, which names the provider, and adding a branch to `llm_factory.py`, which raises `Unknown provider` for anything but `google` and `gemini`. The coding agent is always Claude Code.
 
@@ -228,8 +229,8 @@ Runs every milestone after the checkpoint, in order, and stops at the first prob
 | Exit code | Meaning |
 |---|---|
 | `0` | All milestones are complete, or none were left to run. |
-| `1` | A phase failed, the commit check failed, or an invocation timed out. The checkpoint stays on the last good milestone. |
-| `2` | Paused, not failed: a usage limit, or an operator review the agent requested. Re-run the same command to resume. A command-line error, such as `--project`, also exits `2`, before anything runs. |
+| `1` | A phase failed, the commit check failed, or an invocation timed out. The checkpoint stays on the last good milestone. An invalid thread UUID, a build directory that does not exist, an invalid build name or a bad `--phase1-model-map` also exits `1`, before anything runs. |
+| `2` | Paused, not failed: a usage limit, or an operator review the agent requested. Re-run the same command to resume. An option the parser rejects, such as `--project` or a missing `--build`, also exits `2`, before anything runs. |
 
 ```bash
 poetry run python3 modules/orchestrator/scripts/foreman.py --thread 123e4567-e89b-12d3-a456-426614174000 --build my-app
@@ -239,11 +240,11 @@ Add `--dry-run` to list the milestones that would run.
 
 ## Configuration
 
-The factory reads its keys from `.env` at the repository root, and its models, timeouts and retry policy from `blueprints/personas/workflow.yaml`. Only `GOOGLE_API_KEY` and `HOST_PROJECT_ROOT` are required; Claude needs no key. `workflow.yaml` holds the current values. A missing required setting raises an error instead of falling back.
+The framework reads its keys from `.env` at the repository root, and its models, timeouts and retry policy from `blueprints/personas/workflow.yaml`. Only `GOOGLE_API_KEY` and `HOST_PROJECT_ROOT` are required; Claude needs no key. `workflow.yaml` holds the current values. A missing `GOOGLE_API_KEY` or required `workflow.yaml` key raises an error instead of falling back. `HOST_PROJECT_ROOT` is not checked: set it before `docker compose up`.
 
 ## Development
 
-The factory's tests run in the container. The three scripts run on your machine, because the Foreman needs your Claude Code login.
+The framework's tests run in the container. The three scripts run on your machine, because the Foreman needs your Claude Code login.
 
 ```bash
 docker compose exec -T delta pytest /app/modules --timeout=20 < /dev/null                        # full suite

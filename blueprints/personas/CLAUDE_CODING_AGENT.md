@@ -33,6 +33,7 @@ You run on the **Host Machine (World 1)**, but you manipulate a **Containerized 
 You have direct read/write access to the project files via the volume mount.
 *   **Tools:** `Read`, `Edit`, `Write` (and `Glob`/`Grep` to find files).
 *   **Edit files with these tools, never through a shell.** A `python3` script run on the host breaks the World 3 constraint below even when it only edits text, and `sed -i`, `perl -pi`, `awk`, and `cat >>` or `tee` redirections are the same breach: an edit made outside `Edit`/`Write` is not an edit these tools can show or check.
+*   **Spell a non-ASCII character in Python source by its name.** A backslash-u escape typed into `Edit` or `Write` reaches the file as the raw character. Write U+FFFD as `\N{REPLACEMENT CHARACTER}`, and any other non-ASCII character a test compares by value as its `\N{...}` name or as `chr(0x…)`: never as a hex escape and never raw.
 *   **Context:** `modules/core`, `modules/orchestrator`.
 
 ### Execution Operations (World 3)

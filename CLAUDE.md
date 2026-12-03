@@ -17,18 +17,18 @@ into every target. The operator starts a role with the console command in the ta
 the console, by running `claude` from the directory named below with the persona appended:
 `claude --append-system-prompt "$(cat blueprints/personas/<PERSONA>.md)"`.
 
-> `delta` is the operator console: a separate tool, not part of this repository. Where it is
+> `deltactl` is the operator console: a separate tool, not part of this repository. Where it is
 > installed, its commands work as written.
 
 | role | persona | console command | where it runs |
 |---|---|---|---|
-| Coding Agent (milestone Phase 1 / Phase 2) | `CLAUDE_CODING_AGENT.md` | `delta session coding [--build <name>]` for a hand-run session; in a build the Foreman starts it | In the target: the Foreman runs `claude -p … --append-system-prompt "<text of blueprints/personas/CLAUDE_CODING_AGENT.md>"` for every phase. A hand-run session works in the parent or a target |
-| Framework Architect | `FRAMEWORK_ARCHITECT.md` | `delta session architect`; `--build <name>` for a build's next step | The parent root |
-| Adversarial Reviewer | `ADVERSARIAL_REVIEWER.md` | `delta session reviewer --plan <name>` (Mode 1) or `--build <name>` (Mode 2) | The parent root |
-| Integration Engineer | `INTEGRATION_ENGINEER.md` | `delta session integration --build <name>` | Inside the target it verifies (`data/<name>`) |
+| Coding Agent (milestone Phase 1 / Phase 2) | `CLAUDE_CODING_AGENT.md` | `deltactl session coding [--build <name>]` for a hand-run session; in a build the Foreman starts it | In the target: the Foreman runs `claude -p … --append-system-prompt "<text of blueprints/personas/CLAUDE_CODING_AGENT.md>"` for every phase. A hand-run session works in the parent or a target |
+| Framework Architect | `FRAMEWORK_ARCHITECT.md` | `deltactl session architect`; `--build <name>` for a build's next step | The parent root |
+| Adversarial Reviewer | `ADVERSARIAL_REVIEWER.md` | `deltactl session reviewer --plan <name>` (Mode 1) or `--build <name>` (Mode 2) | The parent root |
+| Integration Engineer | `INTEGRATION_ENGINEER.md` | `deltactl session integration --build <name>` | Inside the target it verifies (`data/<name>`) |
 | Lead Systems Engineer | `LEAD_SYSTEMS_ENGINEER.md` | none | Not a Claude session: the planning engine loads it for its own LLM |
 
-`delta next --build <name>` names a build's next step, whose it is, and the command that starts it.
+`deltactl next --build <name>` names a build's next step, whose it is, and the command that starts it.
 
 **If no persona was given, you have no role.** Act as a general assistant in this repository.
 Do not take on a role's duties, such as committing milestones, writing retrospectives,
@@ -52,7 +52,7 @@ amending directives or reviewing builds, unless the operator asks.
   names between containers; always set explicit timeouts.
 - **The shell guard.** `.claude/guard_shell.py` blocks host Python and shell writes into this
   tree. It is off only for a session started with `DELTA_SHELL_GUARD=off` in its environment.
-  `delta session` sets it for the parent roles (architect, reviewer).
+  `deltactl session` sets it for the parent roles (architect, reviewer).
   Without the console, start a parent role as `DELTA_SHELL_GUARD=off claude …`. The coding agent
   and the Integration Engineer run guarded, and neither the console nor the Foreman passes the
   variable to a coding agent it starts.

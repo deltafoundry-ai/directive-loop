@@ -1,9 +1,4 @@
-"""Observability event logger: per-thread JSONL telemetry for the milestone lifecycle.
-
-Each event is appended as one flat JSON line to ``{project_path}/.claude/{thread_id}.jsonl``.
-Payload keys are spread at the top level of the entry beside ``timestamp``, ``thread_id`` and
-``event_type``. A disk fault drops the event with a warning; a serialization error surfaces.
-"""
+"""Observability event logger: append-only JSONL events partitioned per thread."""
 import json
 import logging
 from datetime import datetime, timezone
@@ -15,12 +10,16 @@ MILESTONE_START = "MILESTONE_START"
 MILESTONE_END = "MILESTONE_END"
 
 
-async def log_event(project_path: str | Path, thread_id: str, event_type: str, payload: dict) -> None:
-    """Append one flat JSONL event to the thread's observability partition.
+async def log_event(
+    project_path: str | Path,
+    thread_id: str,
+    event_type: str,
+    payload: dict,
+) -> None:
+    """Append one flat JSON event to ``{project_path}/.claude/{thread_id}.jsonl``.
 
-    Raises ``TypeError`` when the payload is not JSON-serializable, before touching the disk.
-    ``IOError``/``OSError`` from creating the partition or appending the line are suppressed and
-    logged as a warning; the event is dropped and the call returns ``None``.
+    Payload keys are spread at the top level of the entry. Serialization errors
+    propagate (no file is touched); filesystem faults are logged and suppressed.
     """
     timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     entry = {
@@ -32,10 +31,9 @@ async def log_event(project_path: str | Path, thread_id: str, event_type: str, p
     line = json.dumps(entry) + "\n"
 
     log_dir = Path(project_path) / ".claude"
-    log_file = log_dir / f"{thread_id}.jsonl"
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
-        with open(log_file, "a", encoding="utf-8") as handle:
+        with open(log_dir / f"{thread_id}.jsonl", "a", encoding="utf-8") as handle:
             handle.write(line)
     except (IOError, OSError) as exc:
         logger.warning(
@@ -44,3 +42,4 @@ async def log_event(project_path: str | Path, thread_id: str, event_type: str, p
             log_dir,
             exc,
         )
+        return

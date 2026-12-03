@@ -88,7 +88,7 @@ that gap, and without them an entry is documentation rather than a layer:
 
 Both are performed by hand today. A mechanical form — harvest each entry's
 `Fact` literals and check them in every directive that names the `C-id`, the
-way `delta eval anchors` scores a prescription — is owed to the console and not
+way `deltactl eval anchors` scores a prescription — is owed to the console and not
 yet built. Until it exists, treat the walk as a discipline, not a detector.
 
 ### Who actually reads an entry

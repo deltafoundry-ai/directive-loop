@@ -5,7 +5,7 @@ This file is a TEMPLATE. The Integration Engineer persona authors a copy of
 this file at sprint close, one per Strategic Directive. The authored copies
 live at:
 
-    scripts/verify_<directive_slug>.py        (target build, inside data/cde-NN-X/)
+    scripts/verify_<directive_slug>.py        (target build, inside data/<build>/)
 
 Examples:
     scripts/verify_sd01_foundation_pivot.py
@@ -72,7 +72,7 @@ RULE 6 — A subject's git evidence comes from git_state(repo). A data/<subject>
   plain `git -C` check passes on the wrong repository.
 
 RULE 7 — A gate script runs under any Python 3 with the standard library only.
-  It imports nothing else, and reaches the build's or the factory's
+  It imports nothing else, and reaches the build's or the framework's
   environment only through subprocesses (`poetry run ...`, `docker compose
   ...`). A Python version is named through Poetry or the target's
   `.python-version`, never through pyenv's PYENV_VERSION or PYENV_DIR.
@@ -228,7 +228,7 @@ def release_compose_project(name: str) -> bool:
     """Remove compose project `name`'s containers and networks; its files stay.
 
     Call it in main()'s `finally` for every project a step brings up (RULE 5):
-    a leftover subject container makes the next `delta gate run` refuse to
+    a leftover subject container makes the next `deltactl gate run` refuse to
     start, and leftover networks exhaust the daemon's address pools. Returns
     True iff no container or network of the project remains.
     """
@@ -309,7 +309,7 @@ def docker_run_fixture(name: str, image: str, workdir: str, mount_host: Path) ->
 # it sent every host-side `poetry run foreman.py` to the parent's data/ while
 # the in-container plan.py wrote this build's: "Project directory not found"
 # on every Foreman step, and a threads.db read against the wrong file. The
-# same hazard is why `delta gate run` pins HOST_PROJECT_ROOT for the child.
+# same hazard is why `deltactl gate run` pins HOST_PROJECT_ROOT for the child.
 
 
 def _host_env() -> dict:
@@ -358,7 +358,7 @@ FIXTURE_DIRS = (
 def stage_fixture(name: str, dest: str | None = None) -> Path | None:
     """Copy fixture `name` to data/<dest> (default: the same name), from the
     first of FIXTURE_DIRS that holds it. Returns the source, or None if no
-    directory holds it. `delta gate cleanup` removes the staged copy.
+    directory holds it. `deltactl gate cleanup` removes the staged copy.
     """
     data = PROJECT_ROOT / "data"
     data.mkdir(parents=True, exist_ok=True)

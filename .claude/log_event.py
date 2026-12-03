@@ -6,10 +6,12 @@ Finds project root and writes to canonical claude_code_events.jsonl
 regardless of current working directory. The Foreman calculates duration
 by measuring the delta between consecutive event timestamps.
 
-Handles four hook events:
+Handles five hook events:
 - PreToolUse  → writes type="tool_use" with tool_input and tool_use_id
 - PostToolUse → writes type="tool_result" with is_error, tool_use_id and,
                 when Claude Code reports it, duration_ms (the tool's own run time)
+- PostToolUseFailure → writes type="tool_result" with is_error true, for a call
+                       that failed (Claude Code sends no PostToolUse for it)
 - UserPromptSubmit → writes type="user_prompt_submit" with prompt content
                      (session-start / prompt-boundary marker)
 - Stop → writes type="stop" (session-end marker)
@@ -49,9 +51,15 @@ from datetime import datetime, timezone
 
 def find_project_root():
     """
-    Traverse up from CWD to find the project root.
-    Looks for the .ai directory (the framework's marker).
+    Return the project root whose `.claude/claude_code_events.jsonl` gets the line.
+
+    Claude Code sets CLAUDE_PROJECT_DIR to the directory the session started in, and
+    that directory is the root, wherever the shell has moved since. Only when it is
+    unset, traverse up from CWD to the first .ai directory (the framework's marker).
     """
+    project_dir = os.environ.get("CLAUDE_PROJECT_DIR")
+    if project_dir and Path(project_dir).is_dir():
+        return Path(project_dir).resolve()
     current = Path.cwd().resolve()
     for parent in [current] + list(current.parents):
         if (parent / ".ai").exists():
@@ -95,6 +103,16 @@ def build_event(tool_data: dict) -> dict | None:
             "type": "tool_result",
             "tool_name": tool_data.get("tool_name", "Unknown"),
             "is_error": is_error,
+            "tool_use_id": tool_data.get("tool_use_id"),
+            "duration_ms": tool_data.get("duration_ms"),
+        }
+
+    if hook_event == "PostToolUseFailure":
+        return {
+            **common,
+            "type": "tool_result",
+            "tool_name": tool_data.get("tool_name", "Unknown"),
+            "is_error": True,
             "tool_use_id": tool_data.get("tool_use_id"),
             "duration_ms": tool_data.get("duration_ms"),
         }

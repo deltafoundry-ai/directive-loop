@@ -6,7 +6,7 @@
 # A key added here does nothing unless a reader is added in the same change.
 #
 # Agent personas are not configured here. They are `.md` files in this directory, loaded by
-# hardcoded filename. The factory runs one LLM agent, the planner (`LSEAgent` in
+# hardcoded filename. The framework runs one LLM agent, the planner (`LSEAgent` in
 # `agents/engineering.py`); its provider is fixed in code and `gemini_model` chooses its model.
 
 defaults:

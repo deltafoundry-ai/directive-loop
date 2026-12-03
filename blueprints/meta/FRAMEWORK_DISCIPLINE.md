@@ -107,9 +107,9 @@ pin: the signature block, any enumeration of mutually pinned calls *and its coun
 payload, return or out-parameter contract. Enumerate every write-site of an out-parameter, not the
 parameter alone. A count-word bump obligates pinning the new member.
 
-**Rule 2: a fix closed in the contract after the build is re-applied to the new parent.** The
+**Rule 2: a fix closed in the contract after the build is re-applied after promotion.** The
 promoted parent's code is the build's, which predates any contract-only disposition made after it.
-At promotion, re-apply each such fix to the new parent's code as its first amendment and record it
+At promotion, re-apply each such fix to the promoted code as its first amendment and record it
 in the ledger. Otherwise the parent carries the defect for a generation while every record shows it
 closed.
 
@@ -120,7 +120,7 @@ or point to a directive-level acceptance criterion: a §7.1 QA assertion (mocked
 there) and, where the surface is in a §3.6 class, a §7.2 gate step that exercises the live
 boundary.
 
-**Standing detectors.** `delta eval anchors` scores whether each tagged prescription's literals
+**Standing detectors.** `deltactl eval anchors` scores whether each tagged prescription's literals
 reach their milestones. `scripts/check_retrospective_integrity.py` checks for one intact
 retrospective entry per milestone commit; run it before the AR's Mode-2 pass.
 

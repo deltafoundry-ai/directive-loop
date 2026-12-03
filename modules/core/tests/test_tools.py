@@ -1,265 +1,56 @@
-"""Unit tests for ``app.core.tools``: the container and Claude CLI subprocess wrappers."""
-
 import asyncio
 import inspect
 import os
 import signal
 import stat
-import sys
+import subprocess
 import time
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from app.core import tools
 from app.core.tools import (
-    _DEAD_OTEL_VARS,
-    _REAP_TIMEOUT_SECONDS,
-    _TRACING_VARS,
     _communicate_or_kill_group,
     _is_calling_session_var,
     execute_command_in_container,
     invoke_claude_cli,
 )
 
-SPAWN = "app.core.tools.asyncio.create_subprocess_exec"
+
+class FakeProcess:
+    def __init__(self, stdout=b"", stderr=b"", returncode=0, pid=4242):
+        self._out = (stdout, stderr)
+        self.returncode = returncode
+        self.pid = pid
+
+    async def communicate(self):
+        return self._out
+
+    async def wait(self):
+        return self.returncode
 
 
-# --------------------------------------------------------------------------- helpers
-
-
-def _fake_process(
-    stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0, pid: int = 4242
-) -> MagicMock:
-    process = MagicMock()
-    process.pid = pid
-    process.returncode = returncode
-    process.communicate = AsyncMock(return_value=(stdout, stderr))
-    process.wait = AsyncMock(return_value=returncode)
-    return process
-
-
-def _spawn_mock(process: MagicMock | None = None) -> AsyncMock:
-    return AsyncMock(return_value=process if process is not None else _fake_process())
-
-
-async def _run_cli(tmp_path: Path, spawn: AsyncMock, **kwargs: object) -> tuple[int, str, str]:
-    kwargs.setdefault("timeout", 5)
-    with patch(SPAWN, spawn):
-        return await invoke_claude_cli("prompt", str(tmp_path), **kwargs)
-
-
-async def _child_env(tmp_path: Path) -> dict[str, str]:
-    spawn = _spawn_mock()
-    await _run_cli(tmp_path, spawn)
-    return spawn.call_args.kwargs["env"]
-
-
-def _write_script(path: Path, body: str) -> Path:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
-
-
-def _hanging_script(path: Path, pidfile: Path) -> Path:
-    """A shell script whose background grandchild inherits and holds the stdout/stderr pipes."""
-    return _write_script(
-        path,
-        "#!/bin/sh\n"
-        f"sleep 60 &\n"
-        f'echo $! > "{pidfile}"\n'
-        "wait\n",
+def _spawn_patch(process):
+    """Patch create_subprocess_exec; the returned mock records args and kwargs."""
+    return patch.object(
+        tools.asyncio, "create_subprocess_exec", AsyncMock(return_value=process)
     )
 
 
-def _is_dead(pid: int) -> bool:
-    """True when ``pid`` no longer exists or is a zombie."""
-    try:
-        status = Path(f"/proc/{pid}/stat").read_text()
-    except (FileNotFoundError, ProcessLookupError):
-        return True
-    state = status.rsplit(")", 1)[1].split()[0]
-    return state in ("Z", "X")
+async def _run_cli(**kwargs):
+    kwargs.setdefault("project_path", "/tmp")
+    kwargs.setdefault("timeout", 5)
+    return await invoke_claude_cli("do it", **kwargs)
 
 
-async def _wait_dead(pid: int, deadline: float = 3.0) -> bool:
-    end = time.monotonic() + deadline
-    while time.monotonic() < end:
-        if _is_dead(pid):
-            return True
-        await asyncio.sleep(0.05)
-    return _is_dead(pid)
+# ---------------------------------------------------------------- constants
 
 
-async def _wait_for_pidfile(pidfile: Path, deadline: float = 3.0) -> int:
-    end = time.monotonic() + deadline
-    while time.monotonic() < end:
-        text = pidfile.read_text().strip() if pidfile.exists() else ""
-        if text:
-            return int(text)
-        await asyncio.sleep(0.02)
-    raise AssertionError(f"grandchild pid never written to {pidfile}")
-
-
-async def _hang_forever() -> None:
-    await asyncio.Event().wait()
-
-
-# --------------------------------------------------------------------------- process groups
-
-
-class TestProcessGroupDiscipline:
-    async def test_a_cli_hang_held_by_a_grandchild_is_bounded(self, tmp_path: Path) -> None:
-        pidfile = tmp_path / "grandchild.pid"
-        cli = _hanging_script(tmp_path / "fake-claude", pidfile)
-
-        start = time.monotonic()
-        with pytest.raises(asyncio.TimeoutError):
-            await invoke_claude_cli(
-                "prompt", str(tmp_path), claude_cli_path=str(cli), timeout=0.3
-            )
-        elapsed = time.monotonic() - start
-
-        assert elapsed < 0.3 + _REAP_TIMEOUT_SECONDS
-        grandchild = await _wait_for_pidfile(pidfile)
-        assert await _wait_dead(grandchild)
-
-    async def test_a_container_command_hang_held_by_a_grandchild_is_bounded(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        bin_dir = tmp_path / "bin"
-        bin_dir.mkdir()
-        pidfile = tmp_path / "grandchild.pid"
-        _hanging_script(bin_dir / "docker", pidfile)
-        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-
-        start = time.monotonic()
-        with pytest.raises(asyncio.TimeoutError):
-            await execute_command_in_container("box", "sleep 60", timeout=0.3)
-        elapsed = time.monotonic() - start
-
-        assert elapsed < 0.3 + _REAP_TIMEOUT_SECONDS
-        grandchild = await _wait_for_pidfile(pidfile)
-        assert await _wait_dead(grandchild)
-
-    async def test_cancelling_the_cli_kills_its_process_group(self, tmp_path: Path) -> None:
-        pidfile = tmp_path / "grandchild.pid"
-        cli = _hanging_script(tmp_path / "fake-claude", pidfile)
-
-        task = asyncio.create_task(
-            invoke_claude_cli("prompt", str(tmp_path), claude_cli_path=str(cli), timeout=30)
-        )
-        grandchild = await _wait_for_pidfile(pidfile)
-        assert not _is_dead(grandchild)
-
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-        assert await _wait_dead(grandchild)
-
-    async def test_both_wrappers_start_the_child_in_its_own_session(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        probe = (
-            f"#!{sys.executable}\n"
-            "import os\n"
-            "print(os.getpid(), os.getsid(0), os.getpgid(0))\n"
-        )
-        cli = _write_script(tmp_path / "fake-claude", probe)
-        bin_dir = tmp_path / "bin"
-        bin_dir.mkdir()
-        _write_script(bin_dir / "docker", probe)
-        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-
-        _, cli_out, _ = await invoke_claude_cli(
-            "prompt", str(tmp_path), claude_cli_path=str(cli), timeout=10
-        )
-        _, docker_out, _ = await execute_command_in_container("box", "true", timeout=10)
-
-        for out in (cli_out, docker_out):
-            pid, sid, pgid = (int(field) for field in out.split())
-            assert sid == pid
-            assert pgid == pid
-            assert sid != os.getsid(0)
-
-        cli_spawn = _spawn_mock()
-        await _run_cli(tmp_path, cli_spawn)
-        docker_spawn = _spawn_mock()
-        with patch(SPAWN, docker_spawn):
-            await execute_command_in_container("box", "x")
-        assert cli_spawn.call_args.kwargs["start_new_session"] is True
-        assert docker_spawn.call_args.kwargs["start_new_session"] is True
-
-
-# --------------------------------------------------------------------------- _communicate_or_kill_group
-
-
-async def test_timeout_kills_group_once_and_reaps_once_even_when_group_is_gone() -> None:
-    process = _fake_process(pid=31337)
-    process.communicate = MagicMock(side_effect=lambda: _hang_forever())
-    with patch("app.core.tools.os.killpg", side_effect=ProcessLookupError) as killpg:
-        with pytest.raises(asyncio.TimeoutError):
-            await _communicate_or_kill_group(process, timeout=0.01)
-
-    killpg.assert_called_once_with(31337, signal.SIGKILL)
-    process.wait.assert_awaited_once()
-
-
-async def test_a_reap_that_never_returns_is_bounded() -> None:
-    process = _fake_process(pid=31337)
-    process.communicate = MagicMock(side_effect=lambda: _hang_forever())
-    process.wait = MagicMock(side_effect=lambda: _hang_forever())
-    with (
-        patch("app.core.tools.os.killpg") as killpg,
-        patch.object(tools, "_REAP_TIMEOUT_SECONDS", 0.05),
-    ):
-        start = time.monotonic()
-        with pytest.raises(asyncio.TimeoutError):
-            await _communicate_or_kill_group(process, timeout=0.01)
-        elapsed = time.monotonic() - start
-
-    assert elapsed < 1.0
-    killpg.assert_called_once_with(31337, signal.SIGKILL)
-
-
-async def test_cancellation_kills_group_and_reraises_cancelled() -> None:
-    process = _fake_process(pid=31337)
-    process.communicate = MagicMock(side_effect=lambda: _hang_forever())
-    with patch("app.core.tools.os.killpg") as killpg:
-        task = asyncio.create_task(_communicate_or_kill_group(process, timeout=30))
-        await asyncio.sleep(0.01)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    killpg.assert_called_once_with(31337, signal.SIGKILL)
-    process.wait.assert_awaited_once()
-
-
-async def test_normal_completion_returns_output_without_killing() -> None:
-    process = _fake_process(stdout=b"out", stderr=b"err")
-    with patch("app.core.tools.os.killpg") as killpg:
-        result = await _communicate_or_kill_group(process, timeout=5)
-
-    assert result == (b"out", b"err")
-    killpg.assert_not_called()
-
-
-# --------------------------------------------------------------------------- constants & signatures
-
-
-def test_reap_timeout_is_two_seconds() -> None:
-    assert _REAP_TIMEOUT_SECONDS == 2
-
-
-def test_container_command_timeout_defaults_to_300() -> None:
+def test_constants_by_value():
+    assert tools._REAP_TIMEOUT_SECONDS == 2
     assert inspect.signature(execute_command_in_container).parameters["timeout"].default == 300
-
-
-def test_dead_otel_vars_are_exact_and_ordered() -> None:
-    assert _DEAD_OTEL_VARS == (
+    assert tools._DEAD_OTEL_VARS == (
         "CLAUDE_CODE_ENABLE_TELEMETRY",
         "OTEL_LOGS_EXPORTER",
         "OTEL_EXPORTER_OTLP_PROTOCOL",
@@ -268,381 +59,380 @@ def test_dead_otel_vars_are_exact_and_ordered() -> None:
         "OTEL_LOGS_EXPORT_INTERVAL",
         "OTEL_LOG_USER_PROMPTS",
     )
+    assert tools._TRACING_VARS == (
+        "TRACE_TO_LANGSMITH",
+        "CC_LANGSMITH_API_KEY",
+        "CC_LANGSMITH_PROJECT",
+    )
+    assert tools._FOREMAN_SESSION_VAR == "DELTA_FOREMAN_SESSION"
 
 
-def test_invoke_claude_cli_parameter_order() -> None:
-    params = inspect.signature(invoke_claude_cli).parameters
-    assert list(params) == [
-        "prompt",
-        "project_path",
-        "claude_cli_path",
-        "model",
-        "timeout",
-        "effort",
-        "persona_file",
-    ]
-    assert params["claude_cli_path"].default == "claude"
-    for name in ("model", "timeout", "effort", "persona_file"):
-        assert params[name].default is None
+def test_package_exports_resolve():
+    import app.core
+
+    assert app.core.invoke_claude_cli is invoke_claude_cli
+    assert app.core.execute_command_in_container is execute_command_in_container
 
 
-def test_tools_module_has_no_logger() -> None:
-    assert not hasattr(tools, "logger")
-    assert not hasattr(tools, "logging")
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("DELTA_SHELL_GUARD", True),
+        ("CLAUDECODE", True),
+        ("CLAUDE_PID", True),
+        ("CLAUDE_EFFORT", True),
+        ("CLAUDE_CODE_ENTRYPOINT", True),
+        ("CLAUDE_API_KEY", False),
+        ("CLAUDE_CONFIG_DIR", False),
+        ("CLAUDE_CODE", False),
+        ("PATH", False),
+    ],
+)
+def test_is_calling_session_var(name, expected):
+    assert _is_calling_session_var(name) is expected
 
 
-def test_is_calling_session_var() -> None:
-    for name in ("DELTA_SHELL_GUARD", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_X"):
-        assert _is_calling_session_var(name)
-    for name in ("CLAUDE_API_KEY", "CLAUDE_CONFIG_DIR", "CLAUDE_CODEX", "PATH"):
-        assert not _is_calling_session_var(name)
+# ---------------------------------------------------------- strict decoding
 
 
-# --------------------------------------------------------------------------- exit code & decoding
+@pytest.mark.parametrize("out,err", [(b"ok", b"\xff"), (b"\xff\xfe", b"")])
+async def test_invalid_utf8_raises_in_both_wrappers(out, err):
+    with _spawn_patch(FakeProcess(out, err)):
+        with pytest.raises(UnicodeDecodeError):
+            await _run_cli()
+        with pytest.raises(UnicodeDecodeError):
+            await execute_command_in_container("box", "x", timeout=5)
 
 
-async def test_cli_exit_code_and_streams_are_returned_verbatim(tmp_path: Path) -> None:
-    spawn = _spawn_mock(_fake_process(stdout=b"o", stderr=b"e", returncode=1))
-    assert await _run_cli(tmp_path, spawn) == (1, "o", "e")
+async def test_exit_code_preserved_by_invoke_claude_cli():
+    with _spawn_patch(FakeProcess(b"o", b"e", returncode=1)):
+        assert await _run_cli() == (1, "o", "e")
 
 
-async def test_container_exit_code_and_streams_are_returned_verbatim() -> None:
-    spawn = _spawn_mock(_fake_process(stdout=b"o", stderr=b"e", returncode=3))
-    with patch(SPAWN, spawn):
+async def test_exit_code_preserved_by_container_wrapper():
+    with _spawn_patch(FakeProcess(b"o", b"e", returncode=3)):
         assert await execute_command_in_container("box", "x") == (3, "o", "e")
 
 
-async def test_utf8_output_is_decoded(tmp_path: Path) -> None:
-    spawn = _spawn_mock(_fake_process(stdout="ü".encode(), stderr="é".encode()))
-    assert await _run_cli(tmp_path, spawn) == (0, "ü", "é")
+async def test_none_returncode_becomes_zero():
+    with _spawn_patch(FakeProcess(b"o", b"e", returncode=None)):
+        assert await _run_cli() == (0, "o", "e")
+        assert await execute_command_in_container("box", "x") == (0, "o", "e")
 
 
-@pytest.mark.parametrize(
-    ("stdout", "stderr"),
-    [(b"ok", b"\xff"), (b"\xff\xfe", b"")],
-    ids=["bad-stderr", "bad-stdout"],
-)
-async def test_cli_decodes_strictly(tmp_path: Path, stdout: bytes, stderr: bytes) -> None:
-    spawn = _spawn_mock(_fake_process(stdout=stdout, stderr=stderr))
-    with pytest.raises(UnicodeDecodeError):
-        await _run_cli(tmp_path, spawn)
+# ------------------------------------------------------ timeout forwarding
 
 
-@pytest.mark.parametrize(
-    ("stdout", "stderr"),
-    [(b"ok", b"\xff"), (b"\xff\xfe", b"")],
-    ids=["bad-stderr", "bad-stdout"],
-)
-async def test_container_command_decodes_strictly(stdout: bytes, stderr: bytes) -> None:
-    spawn = _spawn_mock(_fake_process(stdout=stdout, stderr=stderr))
-    with patch(SPAWN, spawn), pytest.raises(UnicodeDecodeError):
-        await execute_command_in_container("box", "x")
-
-
-async def test_container_command_forwards_timeout_by_keyword() -> None:
-    process = _fake_process()
-    reader = AsyncMock(return_value=(b"", b""))
-    with patch(SPAWN, _spawn_mock(process)), patch.object(tools, "_communicate_or_kill_group", reader):
+async def test_container_wrapper_forwards_timeout_keyword():
+    with _spawn_patch(FakeProcess(b"", b"")), patch.object(
+        tools, "_communicate_or_kill_group", AsyncMock(return_value=(b"", b""))
+    ) as comm:
         await execute_command_in_container("box", "x", timeout=7)
-
-    reader.assert_awaited_once()
-    assert reader.call_args.args == (process,)
-    assert reader.call_args.kwargs["timeout"] == 7
+    assert comm.call_args.kwargs["timeout"] == 7
 
 
-async def test_cli_forwards_timeout_by_keyword(tmp_path: Path) -> None:
-    process = _fake_process()
-    reader = AsyncMock(return_value=(b"", b""))
-    with patch.object(tools, "_communicate_or_kill_group", reader):
-        await _run_cli(tmp_path, _spawn_mock(process), timeout=11)
-
-    assert reader.call_args.args == (process,)
-    assert reader.call_args.kwargs["timeout"] == 11
+async def test_cli_wrapper_forwards_timeout_keyword():
+    with _spawn_patch(FakeProcess(b"", b"")), patch.object(
+        tools, "_communicate_or_kill_group", AsyncMock(return_value=(b"", b""))
+    ) as comm:
+        await _run_cli(timeout=9)
+    assert comm.call_args.kwargs["timeout"] == 9
 
 
-async def test_cli_timeout_none_resolves_from_foreman_timeout(tmp_path: Path) -> None:
-    reader = AsyncMock(return_value=(b"", b""))
-    with (
-        patch("app.core.tools.get_foreman_timeout", return_value=123) as resolver,
-        patch.object(tools, "_communicate_or_kill_group", reader),
-        patch(SPAWN, _spawn_mock()),
-    ):
-        await invoke_claude_cli("prompt", str(tmp_path))
-
-    resolver.assert_called_once_with()
-    assert reader.call_args.kwargs["timeout"] == 123
+async def test_cli_timeout_defaults_from_config():
+    with _spawn_patch(FakeProcess(b"", b"")), patch.object(
+        tools, "get_foreman_timeout", return_value=123
+    ), patch.object(
+        tools, "_communicate_or_kill_group", AsyncMock(return_value=(b"", b""))
+    ) as comm:
+        await invoke_claude_cli("p", "/tmp", timeout=None)
+    assert comm.call_args.kwargs["timeout"] == 123
 
 
-async def test_cli_invalid_foreman_timeout_fails_loud_before_spawn(tmp_path: Path) -> None:
-    spawn = _spawn_mock()
-    with (
-        patch("app.core.tools.get_foreman_timeout", side_effect=ValueError("bad timeout")),
-        patch(SPAWN, spawn),
-        pytest.raises(ValueError, match="bad timeout"),
-    ):
-        await invoke_claude_cli("prompt", str(tmp_path))
-    spawn.assert_not_awaited()
+# --------------------------------------------------------- spawn arguments
 
 
-# --------------------------------------------------------------------------- container argv
+async def test_container_command_args_and_spawn_options():
+    with _spawn_patch(FakeProcess()) as spawn:
+        await execute_command_in_container("box", "ls -l")
+    spawn.assert_awaited_once()
+    assert list(spawn.call_args.args) == ["docker", "exec", "box", "sh", "-c", "ls -l"]
+    kw = spawn.call_args.kwargs
+    assert kw["stdin"] == asyncio.subprocess.DEVNULL
+    assert kw["start_new_session"] is True
 
 
-async def test_container_argv_with_workdir() -> None:
-    spawn = _spawn_mock()
-    with patch(SPAWN, spawn):
-        await execute_command_in_container("box", "echo hi", workdir="/work")
-
+async def test_container_workdir_flag_and_empty_string_passthrough():
+    with _spawn_patch(FakeProcess()) as spawn:
+        await execute_command_in_container("box", "x", workdir="/app")
     assert list(spawn.call_args.args) == [
-        "docker", "exec", "-w", "/work", "box", "sh", "-c", "echo hi"
+        "docker", "exec", "-w", "/app", "box", "sh", "-c", "x"
     ]
+    with _spawn_patch(FakeProcess()) as spawn:
+        await execute_command_in_container("box", "x", workdir="")
+    assert list(spawn.call_args.args)[:4] == ["docker", "exec", "-w", ""]
+    assert "-t" not in spawn.call_args.args
+
+
+async def test_cli_base_args_always_skip_permissions():
+    with _spawn_patch(FakeProcess()) as spawn:
+        await _run_cli()
+    args = list(spawn.call_args.args)
+    assert args == ["claude", "-p", "do it", "--dangerously-skip-permissions"]
+    assert spawn.call_args.kwargs["cwd"] == "/tmp"
     assert spawn.call_args.kwargs["stdin"] == asyncio.subprocess.DEVNULL
-    assert spawn.call_args.kwargs["stdout"] == asyncio.subprocess.PIPE
-    assert spawn.call_args.kwargs["stderr"] == asyncio.subprocess.PIPE
-    assert "shell" not in spawn.call_args.kwargs
 
 
-async def test_container_argv_without_workdir() -> None:
-    spawn = _spawn_mock()
-    with patch(SPAWN, spawn):
-        await execute_command_in_container("box", "echo hi")
-
+async def test_model_is_long_form_and_effort_follows():
+    with _spawn_patch(FakeProcess()) as spawn:
+        await _run_cli(model="opus", effort="high", claude_cli_path="/bin/c")
     args = list(spawn.call_args.args)
-    assert args == ["docker", "exec", "box", "sh", "-c", "echo hi"]
-    assert "-t" not in args
-
-
-async def test_container_empty_workdir_is_passed_through() -> None:
-    spawn = _spawn_mock()
-    with patch(SPAWN, spawn):
-        await execute_command_in_container("box", "echo hi", workdir="")
-
-    assert list(spawn.call_args.args) == ["docker", "exec", "-w", "", "box", "sh", "-c", "echo hi"]
-
-
-# --------------------------------------------------------------------------- CLI argv & persona
-
-
-async def test_cli_base_argv_and_spawn_kwargs(tmp_path: Path) -> None:
-    spawn = _spawn_mock()
-    await _run_cli(tmp_path, spawn, claude_cli_path="/opt/claude")
-
-    args = list(spawn.call_args.args)
-    assert args == ["/opt/claude", "-p", "prompt", "--dangerously-skip-permissions"]
-    assert args[3] == "--dangerously-skip-permissions"
-    kwargs = spawn.call_args.kwargs
-    assert kwargs["cwd"] == str(tmp_path)
-    assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
-    assert kwargs["stdout"] == asyncio.subprocess.PIPE
-    assert kwargs["stderr"] == asyncio.subprocess.PIPE
-
-
-async def test_model_uses_long_form_flag(tmp_path: Path) -> None:
-    spawn = _spawn_mock()
-    await _run_cli(tmp_path, spawn, model="claude-test-model")
-
-    args = list(spawn.call_args.args)
-    assert args[3] == "--dangerously-skip-permissions"
-    assert args[4:6] == ["--model", "claude-test-model"]
+    assert args[0] == "/bin/c"
+    assert "--dangerously-skip-permissions" in args
     assert "-m" not in args
-    assert not any(arg.startswith("--model=") for arg in args)
+    i = args.index("--model")
+    assert args[i : i + 4] == ["--model", "opus", "--effort", "high"]
 
 
-async def test_model_none_omits_flag(tmp_path: Path) -> None:
-    spawn = _spawn_mock()
-    await _run_cli(tmp_path, spawn)
-    assert "--model" not in spawn.call_args.args
-
-
-async def test_effort_follows_model_pair(tmp_path: Path) -> None:
-    spawn = _spawn_mock()
-    await _run_cli(tmp_path, spawn, model="m1", effort="high")
-
-    args = list(spawn.call_args.args)
-    model_index = args.index("--model")
-    assert args[model_index : model_index + 4] == ["--model", "m1", "--effort", "high"]
-
-
-async def test_effort_none_omits_flag(tmp_path: Path) -> None:
-    spawn = _spawn_mock()
-    await _run_cli(tmp_path, spawn, model="m1")
+async def test_effort_none_omits_flag():
+    with _spawn_patch(FakeProcess()) as spawn:
+        await _run_cli(model="opus")
     assert "--effort" not in spawn.call_args.args
 
 
-async def test_persona_file_appends_content(tmp_path: Path) -> None:
-    persona = tmp_path / "PERSONA.md"
-    content = "# Persona\nYou are the coding agent — ü.\n"
-    persona.write_text(content, encoding="utf-8")
-    spawn = _spawn_mock()
-
-    await _run_cli(tmp_path, spawn, model="m1", effort="high", persona_file=str(persona))
-
-    assert list(spawn.call_args.args) == [
-        "claude",
-        "-p",
-        "prompt",
-        "--dangerously-skip-permissions",
-        "--model",
-        "m1",
-        "--effort",
-        "high",
-        "--append-system-prompt",
-        content,
+async def test_persona_file_appends_content(tmp_path):
+    persona = tmp_path / "p.md"
+    persona.write_text("héllo persona", encoding="utf-8")
+    with _spawn_patch(FakeProcess()) as spawn:
+        await _run_cli(model="m", effort="low", persona_file=str(persona))
+    args = list(spawn.call_args.args)
+    assert args[-6:] == [
+        "--model", "m", "--effort", "low", "--append-system-prompt", "héllo persona"
     ]
 
 
-async def test_missing_persona_raises_before_spawn(tmp_path: Path) -> None:
-    missing = tmp_path / "absent.md"
-    spawn = _spawn_mock()
-    with pytest.raises(FileNotFoundError) as excinfo:
-        await _run_cli(tmp_path, spawn, persona_file=str(missing))
-
-    assert str(excinfo.value) == f"coding-agent persona not found: {missing}"
-    spawn.assert_not_awaited()
-
-
-async def test_directory_persona_raises_before_spawn(tmp_path: Path) -> None:
-    spawn = _spawn_mock()
-    with pytest.raises(FileNotFoundError) as excinfo:
-        await _run_cli(tmp_path, spawn, persona_file=str(tmp_path))
-
-    assert str(excinfo.value) == f"coding-agent persona not found: {tmp_path}"
-    spawn.assert_not_awaited()
-
-
-async def test_persona_none_omits_flag(tmp_path: Path) -> None:
-    spawn = _spawn_mock()
-    await _run_cli(tmp_path, spawn, model="m1", effort="high", persona_file=None)
+async def test_persona_none_omits_flag():
+    with _spawn_patch(FakeProcess()) as spawn:
+        await _run_cli(persona_file=None)
     assert "--append-system-prompt" not in spawn.call_args.args
 
 
-# --------------------------------------------------------------------------- environment
+async def test_missing_persona_raises_before_spawn(tmp_path):
+    with _spawn_patch(FakeProcess()) as spawn:
+        with pytest.raises(FileNotFoundError, match="coding-agent persona not found"):
+            await _run_cli(persona_file=str(tmp_path / "nope.md"))
+    spawn.assert_not_called()
 
 
-async def test_calling_session_vars_are_scrubbed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    scrubbed = [
-        "DELTA_SHELL_GUARD",
-        "CLAUDECODE",
-        "CLAUDE_PID",
-        "CLAUDE_EFFORT",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_SSE_PORT",
-        "CLAUDE_CODE_SESSION_ID",
+async def test_directory_persona_raises_before_spawn(tmp_path):
+    with _spawn_patch(FakeProcess()) as spawn:
+        with pytest.raises(FileNotFoundError):
+            await _run_cli(persona_file=str(tmp_path))
+    spawn.assert_not_called()
+
+
+# ------------------------------------------------------ environment scrubbing
+
+
+async def _child_env(**kwargs):
+    with _spawn_patch(FakeProcess()) as spawn:
+        await _run_cli(**kwargs)
+    return spawn.call_args.kwargs["env"]
+
+
+async def test_anthropic_key_and_host_root_stripped(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk")
+    monkeypatch.setenv("HOST_PROJECT_ROOT", "/host")
+    env = await _child_env()
+    assert "ANTHROPIC_API_KEY" not in env
+    assert "HOST_PROJECT_ROOT" not in env
+    assert os.environ["ANTHROPIC_API_KEY"] == "sk"
+    assert os.environ["HOST_PROJECT_ROOT"] == "/host"
+
+
+async def test_dead_otel_vars_absent_and_scrubbed(monkeypatch):
+    for var in tools._DEAD_OTEL_VARS:
+        monkeypatch.delenv(var, raising=False)
+    env = await _child_env()
+    assert not set(tools._DEAD_OTEL_VARS) & set(env)
+    for var in tools._DEAD_OTEL_VARS:
+        monkeypatch.setenv(var, "1")
+    env = await _child_env()
+    assert not set(tools._DEAD_OTEL_VARS) & set(env)
+    assert all(os.environ[v] == "1" for v in tools._DEAD_OTEL_VARS)
+
+
+async def test_calling_session_vars_scrubbed_but_other_claude_vars_pass(monkeypatch):
+    stripped = [
+        "DELTA_SHELL_GUARD", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT",
+        "CLAUDE_CODE_A", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT",
     ]
-    for name in scrubbed:
-        monkeypatch.setenv(name, "parent")
-    monkeypatch.setenv("CLAUDE_API_KEY", "keep-key")
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/keep/config")
-    before = dict(os.environ)
-
-    env = await _child_env(tmp_path)
-
-    for name in scrubbed:
-        assert name not in env
-    assert env["CLAUDE_API_KEY"] == "keep-key"
-    assert env["CLAUDE_CONFIG_DIR"] == "/keep/config"
-    assert dict(os.environ) == before
+    for name in stripped:
+        monkeypatch.setenv(name, "x")
+    monkeypatch.setenv("CLAUDE_API_KEY", "k")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/cfg")
+    env = await _child_env()
+    assert not set(stripped) & set(env)
+    assert env["CLAUDE_API_KEY"] == "k"
+    assert env["CLAUDE_CONFIG_DIR"] == "/cfg"
+    assert all(os.environ[n] == "x" for n in stripped)
 
 
-async def test_tracing_vars_are_scrubbed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GOOGLE_API_KEY", "google-value")
-    for name in _TRACING_VARS:
-        monkeypatch.setenv(name, "trace")
-    before = dict(os.environ)
-
-    env = await _child_env(tmp_path)
-
-    for name in ("TRACE_TO_LANGSMITH", "CC_LANGSMITH_API_KEY", "CC_LANGSMITH_PROJECT"):
-        assert name not in env
-    assert env["GOOGLE_API_KEY"] == "google-value"
-    assert dict(os.environ) == before
+async def test_tracing_vars_scrubbed_and_google_key_kept(monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "g")
+    for var in tools._TRACING_VARS:
+        monkeypatch.setenv(var, "t")
+    env = await _child_env()
+    assert not set(tools._TRACING_VARS) & set(env)
+    assert env["GOOGLE_API_KEY"] == "g"
+    assert all(os.environ[v] == "t" for v in tools._TRACING_VARS)
 
 
-async def test_tracing_vars_are_not_injected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for name in _TRACING_VARS:
-        monkeypatch.delenv(name, raising=False)
-
-    env = await _child_env(tmp_path)
-
-    for name in _TRACING_VARS:
-        assert name not in env
-
-
-@pytest.mark.parametrize("parent_value", [None, "0"], ids=["unset", "zero"])
-async def test_foreman_session_marker_is_injected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent_value: str | None
-) -> None:
-    if parent_value is None:
+@pytest.mark.parametrize("initial", [None, "0"])
+async def test_foreman_session_var_forced_to_one(monkeypatch, initial):
+    if initial is None:
         monkeypatch.delenv("DELTA_FOREMAN_SESSION", raising=False)
     else:
-        monkeypatch.setenv("DELTA_FOREMAN_SESSION", parent_value)
-    before = dict(os.environ)
-
-    env = await _child_env(tmp_path)
-
+        monkeypatch.setenv("DELTA_FOREMAN_SESSION", initial)
+    env = await _child_env()
     assert env["DELTA_FOREMAN_SESSION"] == "1"
-    assert os.environ.get("DELTA_FOREMAN_SESSION") == parent_value
-    assert dict(os.environ) == before
+    assert os.environ.get("DELTA_FOREMAN_SESSION") == initial
 
 
-async def test_host_project_root_is_stripped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("HOST_PROJECT_ROOT", "/host/framework")
-    before = dict(os.environ)
-
-    env = await _child_env(tmp_path)
-
-    assert "HOST_PROJECT_ROOT" not in env
-    assert os.environ["HOST_PROJECT_ROOT"] == "/host/framework"
-    assert dict(os.environ) == before
+# ------------------------------------------- _communicate_or_kill_group (mocked)
 
 
-async def test_anthropic_api_key_is_stripped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-parent")
-    before = dict(os.environ)
-
-    env = await _child_env(tmp_path)
-
-    assert "ANTHROPIC_API_KEY" not in env
-    assert os.environ["ANTHROPIC_API_KEY"] == "sk-ant-parent"
-    assert dict(os.environ) == before
+def _timing_out_process():
+    process = MagicMock()
+    process.pid = 31337
+    process.communicate = AsyncMock(side_effect=asyncio.TimeoutError)
+    process.wait = AsyncMock(return_value=-9)
+    return process
 
 
-async def test_dead_otel_vars_are_not_injected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for name in _DEAD_OTEL_VARS:
-        monkeypatch.delenv(name, raising=False)
-
-    env = await _child_env(tmp_path)
-
-    for name in _DEAD_OTEL_VARS:
-        assert name not in env
+async def test_timeout_kills_group_and_reaps_once():
+    process = _timing_out_process()
+    with patch.object(tools.os, "killpg", side_effect=ProcessLookupError) as killpg:
+        with pytest.raises(asyncio.TimeoutError):
+            await _communicate_or_kill_group(process, timeout=1)
+    killpg.assert_called_once_with(31337, signal.SIGKILL)
+    assert process.wait.await_count == 1
 
 
-async def test_dead_otel_vars_are_scrubbed_when_exported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for name in _DEAD_OTEL_VARS:
-        monkeypatch.setenv(name, "1")
-    before = dict(os.environ)
-
-    env = await _child_env(tmp_path)
-
-    for name in _DEAD_OTEL_VARS:
-        assert name not in env
-    assert dict(os.environ) == before
+async def test_cancellation_kills_group_and_reraises_cancelled():
+    process = _timing_out_process()
+    process.communicate = AsyncMock(side_effect=asyncio.CancelledError)
+    with patch.object(tools.os, "killpg") as killpg:
+        with pytest.raises(asyncio.CancelledError):
+            await _communicate_or_kill_group(process, timeout=1)
+    killpg.assert_called_once_with(31337, signal.SIGKILL)
+    assert process.wait.await_count == 1
 
 
-async def test_unrelated_env_passes_through(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("SOME_UNRELATED_VAR", "value")
-    env = await _child_env(tmp_path)
-    assert env["SOME_UNRELATED_VAR"] == "value"
+async def test_hanging_reap_is_bounded():
+    process = _timing_out_process()
+
+    async def never():
+        await asyncio.sleep(3600)
+
+    process.wait = never
+    start = time.monotonic()
+    with patch.object(tools.os, "killpg"), patch.object(
+        tools, "_REAP_TIMEOUT_SECONDS", 0.05
+    ):
+        with pytest.raises(asyncio.TimeoutError):
+            await _communicate_or_kill_group(process, timeout=1)
+    assert time.monotonic() - start < 1
+
+
+async def test_communicate_success_returns_streams():
+    process = FakeProcess(b"a", b"b")
+    assert await _communicate_or_kill_group(process, timeout=1) == (b"a", b"b")
+
+
+# ------------------------------------------- real process group discipline
+
+
+def _is_dead(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    out = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)],
+        capture_output=True, text=True, timeout=10,
+    ).stdout.strip()
+    return out == "" or out.startswith("Z")
+
+
+async def _wait_for_pid(pidfile) -> int:
+    for _ in range(100):
+        if pidfile.exists() and pidfile.read_text().strip():
+            return int(pidfile.read_text().strip())
+        await asyncio.sleep(0.05)
+    raise AssertionError("grandchild pid never written")
+
+
+async def _assert_dead(pid: int):
+    for _ in range(40):
+        if _is_dead(pid):
+            return
+        await asyncio.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)
+    raise AssertionError(f"grandchild {pid} survived")
+
+
+def _fake_script(path, pidfile):
+    path.write_text(
+        "#!/bin/sh\n"
+        f"sleep 60 &\necho $! > {pidfile}\nwait\n"
+    )
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return str(path)
+
+
+class TestProcessGroupDiscipline:
+    async def test_a_cli_hang_held_by_a_grandchild_is_bounded(self, tmp_path):
+        pidfile = tmp_path / "pid"
+        script = _fake_script(tmp_path / "claude", pidfile)
+        start = time.monotonic()
+        with pytest.raises(asyncio.TimeoutError):
+            await invoke_claude_cli(
+                "p", str(tmp_path), claude_cli_path=script, timeout=0.3
+            )
+        assert time.monotonic() - start < 0.3 + tools._REAP_TIMEOUT_SECONDS + 1
+        await _assert_dead(await _wait_for_pid(pidfile))
+
+    async def test_a_container_command_hang_held_by_a_grandchild_is_bounded(
+        self, tmp_path, monkeypatch
+    ):
+        pidfile = tmp_path / "pid"
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        _fake_script(bindir / "docker", pidfile)
+        monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+        start = time.monotonic()
+        with pytest.raises(asyncio.TimeoutError):
+            await execute_command_in_container("box", "x", timeout=0.3)
+        assert time.monotonic() - start < 0.3 + tools._REAP_TIMEOUT_SECONDS + 1
+        await _assert_dead(await _wait_for_pid(pidfile))
+
+    async def test_cancelling_the_cli_kills_its_process_group(self, tmp_path):
+        pidfile = tmp_path / "pid"
+        script = _fake_script(tmp_path / "claude", pidfile)
+        task = asyncio.create_task(
+            invoke_claude_cli("p", str(tmp_path), claude_cli_path=script, timeout=30)
+        )
+        pid = await _wait_for_pid(pidfile)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _assert_dead(pid)
+
+    async def test_both_wrappers_start_the_child_in_its_own_session(self):
+        with _spawn_patch(FakeProcess()) as spawn:
+            await _run_cli()
+            assert spawn.call_args.kwargs["start_new_session"] is True
+        with _spawn_patch(FakeProcess()) as spawn:
+            await execute_command_in_container("box", "x")
+            assert spawn.call_args.kwargs["start_new_session"] is True

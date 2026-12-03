@@ -9,13 +9,13 @@ this file. Cross-component facts are a separate layer, `blueprints/contracts/INT
 - **A `§4` prescription carries `@produces: SD-NN/<symbol>`** to mark it load-bearing enough that
   its survival through synthesis is measured. `SD-NN` is the prescription's **own** directive. The
   tag labels the prescription; it is not a pointer to another directive.
-- **The tag's work is done in the directive.** `delta eval anchors` reads it from the contract,
+- **The tag's work is done in the directive.** `deltactl eval anchors` reads it from the contract,
   routes the prescription through the golden's coverage map to the milestone(s) that should
   receive it, and scores whether the prescription's distinctive *literals* arrived.
 - **Measure the literals, never the tag.** The tag is not delivered to the LSE and is not expected
   in a milestone. Tag survival measures nothing: carry is decided per contract section, so a tag
   rides its region rather than steering it.
-- **Name a retired tag in the architect sidecar, never in the contract.** `delta eval anchors`
+- **Name a retired tag in the architect sidecar, never in the contract.** `deltactl eval anchors`
   reads any `@produces:` line in a contract as a use, so a retirement note carrying one
   re-introduces the orphan it retires.
 

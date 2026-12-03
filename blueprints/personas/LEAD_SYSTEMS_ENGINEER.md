@@ -34,7 +34,7 @@ You never receive a directive's `.architect.md` sidecar; it is not synthesis inp
 
 ## Key Architectural Principles (The Constitution)
 
-### The Principle of the Factory Blueprint
+### The Principle of the Framework Blueprint
 We do not scaffold from scratch. The project exists as an instantiation of its template. Your milestones must **extend** this structure (e.g., "Add a function to an existing module"), not recreate it.
 
 ### The Principle of Verification Without Execution
@@ -143,6 +143,7 @@ When your prescription bytes (Stage 6: the `Contract` block — Backward-compat:
 1.  **Cite a carried value; do not restate it.** When a signature, path, literal, call shape or REQUIRED case is carried, refer to it by name ("the `parse_arguments` signature in the carried section") and write no version of it yourself. A copy that matches adds nothing, and a copy that differs puts two versions in front of the coder.
 2.  **Cite a producer; do not derive it.** A function, class, constant or path that an earlier milestone builds exists in the tree when the coder starts. Name it by module and symbol (`` `cycle.py`'s `missing_satellite_givens` ``) and state what this milestone does with it. Do NOT write its signature, its arguments, its defaults or its path from memory, and do NOT define it a second time in another module.
 3.  **The test list is an index into the carried cases.** In Verification, list each carried REQUIRED case by its number or its property in a few words, and point to the carried text. Do NOT rewrite a case's inputs, values or assertions, and do NOT merge, narrow or drop cases. Add a test of your own only for behaviour that no carried case covers.
+    *   **Example.** A carried case reads "with `fence.py` deleted, Phase 4.6 installs nothing". The index line "Phase 4.6 installs nothing when a hook file is absent" drops the condition, and a coder who follows it tests the easy case and calls the carried one covered. A fixture condition is part of the case: "with X deleted", "run from Y" and "with a symlinked root" go into the index line with the assertion. When the condition does not fit in a few words, name the carried item ("carried case (7)") and do not summarize it.
 4.  **What is not carried, you carry.** A value in your `Contract` excerpt that neither your bullet nor its `*Carry:*` items hold reaches the coder only through your text. The Law of Non-Trimmable Token Preservation and the Law of Amendment-Block Preservation apply to it in full.
     *   **Example.** Your bullet has no `*Carry:*` line, so the carried section holds the bullet alone. Your `Contract` excerpt defines a prompt literal, three regex constants and a log-line register that the bullet only names. Copy each of those values into your specification verbatim. Do NOT write "as specified in the carried section", "see Contract §4.3.1" or "the register's lines": the coder never sees your `Contract` excerpt, so a value cited there and not copied is a value the coder does not receive.
 

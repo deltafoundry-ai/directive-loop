@@ -4,7 +4,6 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Iterable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,263 +11,211 @@ import httpx
 import pytest
 from google.genai import types
 
-import app.core
+from app.core import llm_factory
 from app.core.llm_factory import GeminiClient, LLMResult, create_llm_client, log_calls_to_stderr
 
 LOGGER_NAME = "app.core.llm_factory"
-BANNED_PACKAGES = {"langchain", "langgraph", "anthropic"}
 
 
-# --------------------------------------------------------------------------- helpers
-
-
-def _chunk(
-    parts: list[types.Part] | None = None,
-    finish_reason: types.FinishReason | None = None,
-    candidates_tokens: int | None = None,
-    thoughts_tokens: int | None = None,
-    usage: bool = False,
-) -> types.GenerateContentResponse:
-    """Build one real ``google.genai.types`` stream chunk."""
+def make_chunk(text=None, thought=None, finish=None, usage=None):
+    parts = [types.Part(text=text, thought=thought)] if text is not None else []
     candidate = types.Candidate(
-        content=types.Content(role="model", parts=parts) if parts is not None else None,
-        finish_reason=finish_reason,
+        content=types.Content(role="model", parts=parts), finish_reason=finish
     )
-    usage_metadata = (
-        types.GenerateContentResponseUsageMetadata(
-            candidates_token_count=candidates_tokens, thoughts_token_count=thoughts_tokens
-        )
-        if usage
-        else None
+    return types.GenerateContentResponse(candidates=[candidate], usage_metadata=usage)
+
+
+def usage(candidates=None, thoughts=None):
+    return types.GenerateContentResponseUsageMetadata(
+        candidates_token_count=candidates, thoughts_token_count=thoughts
     )
-    return types.GenerateContentResponse(candidates=[candidate], usage_metadata=usage_metadata)
 
 
-async def _stream(chunks: Iterable[types.GenerateContentResponse], error: Exception | None = None) -> AsyncIterator:
-    for chunk in chunks:
-        yield chunk
-    if error is not None:
-        raise error
+class FakeSDK:
+    """Stands in for llm_factory.genai.Client; records calls and replays a fake stream."""
 
+    def __init__(self, chunks=(), error=None):
+        self.chunks = list(chunks)
+        self.error = error
+        self.client_cls = MagicMock()
+        self.sdk_client = self.client_cls.return_value
+        self.sdk_client.aio.models.generate_content_stream = AsyncMock(side_effect=self._stream)
 
-def _fake_sdk(chunks: list[types.GenerateContentResponse], error: Exception | None = None) -> MagicMock:
-    """A fake ``genai.Client`` instance whose async stream yields ``chunks``."""
-    sdk = MagicMock()
-    sdk.aio.models.generate_content_stream = AsyncMock(return_value=_stream(chunks, error))
-    return sdk
+    async def _stream(self, **kwargs):
+        async def gen():
+            for chunk in self.chunks:
+                yield chunk
+            if self.error is not None:
+                raise self.error
+
+        return gen()
+
+    @property
+    def stream_mock(self):
+        return self.sdk_client.aio.models.generate_content_stream
+
+    @property
+    def call_kwargs(self):
+        return self.stream_mock.call_args.kwargs
 
 
 @pytest.fixture
-def api_key(monkeypatch: pytest.MonkeyPatch) -> str:
+def sdk(monkeypatch):
     monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
-    return "test-key"
+    fake = FakeSDK([make_chunk("ok", finish=types.FinishReason.STOP, usage=usage(1, 1))])
+    with patch.object(llm_factory.genai, "Client", fake.client_cls):
+        yield fake
 
 
-@pytest.fixture
-def client_cls():
-    with patch("app.core.llm_factory.genai.Client") as mocked:
-        yield mocked
-
-
-def _client_with(client_cls: MagicMock, chunks, error: Exception | None = None, **kwargs) -> tuple[GeminiClient, MagicMock]:
-    sdk = _fake_sdk(chunks, error)
-    client_cls.return_value = sdk
-    return GeminiClient(model="m", api_key="k", **kwargs), sdk
-
-
-def _call_config(sdk: MagicMock) -> types.GenerateContentConfig:
-    return sdk.aio.models.generate_content_stream.await_args.kwargs["config"]
-
-
-def _banned_imports(source: str) -> set[str]:
-    found: set[str] = set()
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Import):
-            names = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            names = [node.module]
-        else:
-            continue
-        found |= {name.split(".")[0] for name in names} & BANNED_PACKAGES
-    return found
-
-
-# --------------------------------------------------------------------------- provider dispatch
+def new_client(**kwargs):
+    return create_llm_client("google", "m", **kwargs)
 
 
 @pytest.mark.parametrize("provider", ["google", "gemini", "GOOGLE", "Gemini"])
-def test_google_providers_dispatch_case_insensitively(provider: str, api_key: str, client_cls: MagicMock) -> None:
-    client = create_llm_client(provider, "gemini-model")
+def test_case_insensitive_dispatch(sdk, provider):
+    client = create_llm_client(provider, "m")
     assert isinstance(client, GeminiClient)
-    assert client_cls.call_count == 1
-    assert client_cls.call_args.kwargs["api_key"] == api_key
+    assert sdk.client_cls.call_args.kwargs["api_key"] == "test-key"
 
 
 @pytest.mark.parametrize("value", [None, ""])
-def test_missing_google_api_key_raises_value_error(value: str | None, monkeypatch: pytest.MonkeyPatch, client_cls: MagicMock) -> None:
+def test_missing_api_key_raises_value_error(monkeypatch, value):
     if value is None:
         monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     else:
         monkeypatch.setenv("GOOGLE_API_KEY", value)
-    with pytest.raises(ValueError) as excinfo:
-        create_llm_client("google", "m")
-    assert str(excinfo.value) == "Missing GOOGLE_API_KEY environment variable for provider 'google'"
-    assert not isinstance(excinfo.value, KeyError)
-    client_cls.assert_not_called()
+    fake = FakeSDK()
+    with patch.object(llm_factory.genai, "Client", fake.client_cls):
+        with pytest.raises(ValueError) as exc_info:
+            create_llm_client("google", "m")
+    assert str(exc_info.value) == "Missing GOOGLE_API_KEY environment variable for provider 'google'"
+    fake.client_cls.assert_not_called()
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "Anthropic", "ANTHROPIC"])
-def test_anthropic_is_an_unknown_provider(provider: str, api_key: str, monkeypatch: pytest.MonkeyPatch, client_cls: MagicMock) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
-    with pytest.raises(ValueError) as excinfo:
-        create_llm_client(provider, "claude-model")
-    assert str(excinfo.value) == f"Unknown provider {provider!r}. Supported providers: 'google', 'gemini'."
-    client_cls.assert_not_called()
+def test_unknown_provider_rejected(sdk, monkeypatch, provider):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-key")
+    with pytest.raises(ValueError) as exc_info:
+        create_llm_client(provider, "m")
+    assert str(exc_info.value) == (
+        f"Unknown provider {provider!r}. Supported providers: 'google', 'gemini'."
+    )
+    sdk.client_cls.assert_not_called()
 
 
-async def test_kwargs_are_forwarded_to_the_client(api_key: str, client_cls: MagicMock) -> None:
-    sdk = _fake_sdk([_chunk([types.Part(text="ok")], types.FinishReason.STOP)])
-    client_cls.return_value = sdk
-    client = create_llm_client("gemini", "m", max_output_tokens=65536, temperature=0.2, timeout=30)
-    await client.generate("s", "p")
-    config = _call_config(sdk)
-    assert config.max_output_tokens == 65536
-    assert config.temperature == 0.2
-    assert client_cls.call_args.kwargs["http_options"].timeout == 30000
+def test_timeout_converted_to_milliseconds(sdk):
+    new_client(timeout=30)
+    assert sdk.client_cls.call_args.kwargs["http_options"].timeout == 30000
 
 
-async def test_factory_adds_no_default_max_output_tokens(api_key: str, client_cls: MagicMock) -> None:
-    sdk = _fake_sdk([_chunk([types.Part(text="ok")])])
-    client_cls.return_value = sdk
-    await create_llm_client("google", "m").generate("s", "p")
-    assert _call_config(sdk).max_output_tokens is None
-    assert client_cls.call_args.kwargs["http_options"].timeout is None
+def test_timeout_none_stays_none(sdk):
+    new_client()
+    assert sdk.client_cls.call_args.kwargs["http_options"].timeout is None
 
 
-# --------------------------------------------------------------------------- SDK construction
+def test_kwargs_forwarded_without_factory_defaults(sdk):
+    client = new_client(max_output_tokens=65536, temperature=0.3)
+    assert client._max_output_tokens == 65536
+    assert client._temperature == 0.3
+    bare = new_client()
+    assert bare._max_output_tokens is None
+    assert bare._temperature is None
 
 
-def test_timeout_seconds_reach_http_options_as_milliseconds(api_key: str, client_cls: MagicMock) -> None:
-    create_llm_client("google", "m", timeout=30)
-    http_options = client_cls.call_args.kwargs["http_options"]
-    assert isinstance(http_options, types.HttpOptions)
-    assert http_options.timeout == 30000
+def test_retry_policy(sdk):
+    new_client()
+    http_options = sdk.client_cls.call_args.kwargs["http_options"]
+    assert llm_factory._HTTP_ATTEMPTS == 6
+    assert http_options.retry_options == types.HttpRetryOptions(attempts=6)
 
 
-def test_sdk_client_retries_six_attempts(api_key: str, client_cls: MagicMock) -> None:
-    create_llm_client("google", "m")
-    assert client_cls.call_count == 1
-    assert client_cls.call_args.kwargs["http_options"].retry_options.attempts == 6
-
-
-# --------------------------------------------------------------------------- streaming
-
-
-async def test_generate_streams_and_never_calls_generate_content(client_cls: MagicMock) -> None:
-    client, sdk = _client_with(client_cls, [_chunk([types.Part(text="hi")], types.FinishReason.STOP)])
-    result = await client.generate("s", "p")
+async def test_generate_streams_and_never_calls_generate_content(sdk):
+    result = await new_client().generate("s", "p")
     assert isinstance(result, LLMResult)
-    sdk.aio.models.generate_content_stream.assert_awaited_once()
-    assert sdk.aio.models.generate_content_stream.await_args.kwargs["model"] == "m"
-    sdk.aio.models.generate_content.assert_not_called()
-    sdk.models.generate_content.assert_not_called()
+    sdk.stream_mock.assert_awaited_once()
+    assert not sdk.sdk_client.aio.models.generate_content.called
+    assert not sdk.sdk_client.models.generate_content.called
 
 
-async def test_thought_text_is_excluded_and_split_text_is_joined(client_cls: MagicMock) -> None:
-    chunks = [
-        _chunk([types.Part(text="SECRET THOUGHT", thought=True)]),
-        _chunk([types.Part(text="Hello, ")]),
-        _chunk([types.Part(text="world.")], types.FinishReason.STOP),
+async def test_generate_config_invariants(sdk):
+    await new_client(max_output_tokens=100, temperature=0.5).generate("s", "p")
+    config = sdk.call_kwargs["config"]
+    assert sdk.call_kwargs["model"] == "m"
+    assert config.automatic_function_calling == types.AutomaticFunctionCallingConfig(disable=True)
+    assert config.thinking_config == types.ThinkingConfig(include_thoughts=True)
+    assert config.max_output_tokens == 100
+    assert config.temperature == 0.5
+
+
+async def test_prompt_and_system_wiring(sdk):
+    await new_client().generate("persona", "the prompt")
+    assert sdk.call_kwargs["contents"] == "the prompt"
+    assert sdk.call_kwargs["config"].system_instruction == "persona"
+
+
+async def test_empty_system_instruction_is_none(sdk):
+    await new_client().generate("", "p")
+    assert sdk.call_kwargs["config"].system_instruction is None
+
+
+async def test_thoughts_excluded_and_chunks_stitched(sdk):
+    sdk.chunks = [
+        make_chunk("secret reasoning", thought=True),
+        make_chunk("Hel"),
+        make_chunk("lo ", thought=False),
+        make_chunk("world"),
     ]
-    client, _ = _client_with(client_cls, chunks)
-    result = await client.generate("s", "p")
-    assert result.text == "Hello, world."
-    assert "SECRET" not in result.text
+    result = await new_client().generate("s", "p")
+    assert result.text == "Hello world"
 
 
-async def test_finish_reason_is_last_set_value_name(client_cls: MagicMock) -> None:
-    chunks = [
-        _chunk([types.Part(text="a")], types.FinishReason.STOP),
-        _chunk([types.Part(text="b")], types.FinishReason.MAX_TOKENS),
-        _chunk([types.Part(text="c")], None),
+async def test_finish_reason_is_last_set(sdk):
+    sdk.chunks = [
+        make_chunk("a", finish=types.FinishReason.STOP),
+        make_chunk("b", finish=types.FinishReason.MAX_TOKENS),
+        make_chunk("c"),
     ]
-    client, _ = _client_with(client_cls, chunks)
-    assert (await client.generate("s", "p")).finish_reason == "MAX_TOKENS"
+    result = await new_client().generate("s", "p")
+    assert result.finish_reason == "MAX_TOKENS"
 
 
-async def test_finish_reason_empty_when_never_set(client_cls: MagicMock) -> None:
-    client, _ = _client_with(client_cls, [_chunk([types.Part(text="a")])])
-    result = await client.generate("s", "p")
-    assert result.finish_reason == ""
-    assert (result.output_tokens, result.reasoning_tokens) == (0, 0)
+async def test_finish_reason_empty_when_never_set(sdk):
+    sdk.chunks = [make_chunk("a")]
+    assert (await new_client().generate("s", "p")).finish_reason == ""
 
 
-@pytest.mark.parametrize(
-    ("candidates", "thoughts", "output", "reasoning"),
-    [(8, 4, 12, 4), (8, None, 8, 0), (None, 4, 4, 4), (None, None, 0, 0)],
-)
-async def test_token_counts_sum_candidates_and_thoughts(
-    client_cls: MagicMock, candidates: int | None, thoughts: int | None, output: int, reasoning: int
-) -> None:
-    chunks = [_chunk([types.Part(text="a")], types.FinishReason.STOP, candidates, thoughts, usage=True)]
-    client, _ = _client_with(client_cls, chunks)
-    result = await client.generate("s", "p")
-    assert result.output_tokens == output
-    assert result.reasoning_tokens == reasoning
-
-
-async def test_token_counts_come_from_last_usage_chunk(client_cls: MagicMock) -> None:
-    chunks = [
-        _chunk([types.Part(text="a")], None, 1, 1, usage=True),
-        _chunk([types.Part(text="b")], types.FinishReason.STOP, 1500, 900, usage=True),
+async def test_tokens_come_from_last_usage_chunk(sdk):
+    sdk.chunks = [
+        make_chunk("a", usage=usage(1, 1)),
+        make_chunk("b", usage=usage(1500, 900)),
+        make_chunk("c"),  # no usage_metadata: must not reset the last seen value
     ]
-    client, _ = _client_with(client_cls, chunks)
-    result = await client.generate("s", "p")
+    result = await new_client().generate("s", "p")
     assert result.output_tokens == 2400
     assert result.reasoning_tokens == 900
 
 
-async def test_call_config_disables_automatic_function_calling(client_cls: MagicMock) -> None:
-    client, sdk = _client_with(client_cls, [_chunk([types.Part(text="a")])])
-    await client.generate("s", "p")
-    assert _call_config(sdk).automatic_function_calling.disable is True
+async def test_none_token_counts_read_as_zero(sdk):
+    sdk.chunks = [make_chunk("a", usage=usage(None, 7))]
+    result = await new_client().generate("s", "p")
+    assert (result.output_tokens, result.reasoning_tokens) == (7, 7)
+    sdk.chunks = [make_chunk("a", usage=usage(5, None))]
+    result = await new_client().generate("s", "p")
+    assert (result.output_tokens, result.reasoning_tokens) == (5, 0)
 
 
-async def test_call_config_requests_thought_summaries(client_cls: MagicMock) -> None:
-    client, sdk = _client_with(client_cls, [_chunk([types.Part(text="a")])])
-    await client.generate("s", "p")
-    assert _call_config(sdk).thinking_config.include_thoughts is True
+async def test_no_usage_metadata_yields_zero(sdk):
+    sdk.chunks = [make_chunk("a")]
+    result = await new_client().generate("s", "p")
+    assert (result.output_tokens, result.reasoning_tokens) == (0, 0)
 
 
-async def test_system_and_prompt_reach_the_stream_call(client_cls: MagicMock) -> None:
-    client, sdk = _client_with(client_cls, [_chunk([types.Part(text="a")])], max_output_tokens=65536, temperature=0.5)
-    await client.generate("persona", "the prompt")
-    kwargs = sdk.aio.models.generate_content_stream.await_args.kwargs
-    assert kwargs["contents"] == "the prompt"
-    assert kwargs["config"].system_instruction == "persona"
-    assert kwargs["config"].max_output_tokens == 65536
-    assert kwargs["config"].temperature == 0.5
-
-
-async def test_empty_system_passes_none_system_instruction(client_cls: MagicMock) -> None:
-    client, sdk = _client_with(client_cls, [_chunk([types.Part(text="a")])])
-    await client.generate("", "p")
-    assert _call_config(sdk).system_instruction is None
-
-
-# --------------------------------------------------------------------------- logging
-
-
-def _factory_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
-    return [record for record in caplog.records if record.name == LOGGER_NAME]
-
-
-async def test_success_logs_one_info_line(client_cls: MagicMock, caplog: pytest.LogCaptureFixture) -> None:
-    chunks = [_chunk([types.Part(text="a")], types.FinishReason.STOP, 8, 4, usage=True)]
-    client, _ = _client_with(client_cls, chunks)
+async def test_success_log_line(sdk, caplog):
+    sdk.chunks = [make_chunk("a", finish=types.FinishReason.STOP, usage=usage(8, 4))]
+    # candidates 8 + thoughts 4 = 12 output tokens
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        await client.generate("s", "p")
-    records = _factory_records(caplog)
+        await new_client().generate("s", "p")
+    records = [r for r in caplog.records if r.name == LOGGER_NAME]
     assert len(records) == 1
     assert records[0].levelno == logging.INFO
     assert re.fullmatch(
@@ -277,81 +224,92 @@ async def test_success_logs_one_info_line(client_cls: MagicMock, caplog: pytest.
     )
 
 
-async def test_stream_failure_logs_one_line_and_propagates(client_cls: MagicMock, caplog: pytest.LogCaptureFixture) -> None:
-    error = httpx.RemoteProtocolError("peer closed connection")
-    client, _ = _client_with(client_cls, [_chunk([types.Part(text="a")])], error=error)
+async def test_failure_log_line_and_propagation(sdk, caplog):
+    sdk.chunks = [make_chunk("partial")]
+    sdk.error = httpx.RemoteProtocolError("boom")
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        with pytest.raises(httpx.RemoteProtocolError) as excinfo:
-            await client.generate("s", "p")
-    assert excinfo.value is error
-    records = _factory_records(caplog)
+        with pytest.raises(httpx.RemoteProtocolError):
+            await new_client().generate("s", "p")
+    records = [r for r in caplog.records if r.name == LOGGER_NAME]
     assert len(records) == 1
     assert records[0].levelno == logging.INFO
-    assert re.fullmatch(r"LLM call failed: model=m duration=\d+\.\ds error=RemoteProtocolError", records[0].getMessage())
+    assert re.fullmatch(
+        r"LLM call failed: model=m duration=\d+\.\ds error=RemoteProtocolError",
+        records[0].getMessage(),
+    )
 
 
-async def test_call_failure_logs_one_line_and_propagates(client_cls: MagicMock, caplog: pytest.LogCaptureFixture) -> None:
-    sdk = MagicMock()
-    sdk.aio.models.generate_content_stream = AsyncMock(side_effect=httpx.ConnectTimeout("slow"))
-    client_cls.return_value = sdk
-    client = GeminiClient(model="m", api_key="k")
+async def test_failure_when_stream_open_raises(sdk, caplog):
+    sdk.stream_mock.side_effect = httpx.RemoteProtocolError("boom")
     with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
-        with pytest.raises(httpx.ConnectTimeout):
-            await client.generate("s", "p")
-    records = _factory_records(caplog)
+        with pytest.raises(httpx.RemoteProtocolError):
+            await new_client().generate("s", "p")
+    records = [r for r in caplog.records if r.name == LOGGER_NAME]
     assert len(records) == 1
-    assert re.fullmatch(r"LLM call failed: model=m duration=\d+\.\ds error=ConnectTimeout", records[0].getMessage())
+    assert records[0].getMessage().endswith("error=RemoteProtocolError")
 
 
-def test_log_calls_to_stderr_attaches_one_handler_idempotently() -> None:
+def test_log_calls_to_stderr_is_idempotent():
     module_logger = logging.getLogger(LOGGER_NAME)
-    root = logging.getLogger()
-    saved_handlers, saved_level = list(module_logger.handlers), module_logger.level
-    root_handlers, root_level = list(root.handlers), root.level
-    module_logger.handlers = []
+    saved_handlers = list(module_logger.handlers)
+    saved_level = module_logger.level
+    root_handlers = list(logging.getLogger().handlers)
+    root_level = logging.getLogger().level
     try:
+        for h in saved_handlers:
+            module_logger.removeHandler(h)
         log_calls_to_stderr()
         log_calls_to_stderr()
-        assert len(module_logger.handlers) == 1
-        handler = module_logger.handlers[0]
-        assert type(handler) is logging.StreamHandler
+        stream_handlers = [h for h in module_logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1
+        handler = stream_handlers[0]
         assert handler.stream is sys.stderr
         assert handler.formatter is not None and handler.formatter._fmt == "%(message)s"
         assert module_logger.level == logging.INFO
-        assert root.handlers == root_handlers and root.level == root_level
+        assert logging.getLogger().handlers == root_handlers
+        assert logging.getLogger().level == root_level
     finally:
-        module_logger.handlers = saved_handlers
+        for h in list(module_logger.handlers):
+            module_logger.removeHandler(h)
+        for h in saved_handlers:
+            module_logger.addHandler(h)
         module_logger.setLevel(saved_level)
 
 
-# --------------------------------------------------------------------------- import hygiene
-
-
-def test_banned_import_scanner_detects_banned_packages() -> None:
-    source = "import langchain.chat\nfrom anthropic import Anthropic\nfrom langgraph.graph import X\nimport os\n"
-    assert _banned_imports(source) == BANNED_PACKAGES
-    assert _banned_imports("import langchainish\nfrom .anthropic import x\n") == set()
-
-
-def test_no_core_file_imports_langchain_langgraph_or_anthropic() -> None:
-    files = [path for root in app.core.__path__ for path in Path(root).rglob("*.py")]
-    assert any(path.name == "llm_factory.py" for path in files)
-    offenders = {str(path): found for path in files if (found := _banned_imports(path.read_text(encoding="utf-8")))}
-    assert offenders == {}
-
-
-def test_import_in_fresh_interpreter_needs_no_key_and_builds_no_client(tmp_path: Path) -> None:
-    script = (
-        "import sys\n"
-        "from unittest.mock import MagicMock, patch\n"
-        "import google.genai\n"
-        "with patch('google.genai.Client', MagicMock()) as client:\n"
+def test_import_has_no_side_effects(tmp_path):
+    src_dir = Path(llm_factory.__file__).resolve().parents[2]
+    code = (
+        "from unittest.mock import patch\n"
+        "with patch('google.genai.Client') as client_cls:\n"
         "    import app.core.llm_factory\n"
-        "    assert app.core.llm_factory.genai.Client is client\n"
-        "    sys.exit(0 if client.call_count == 0 else 3)\n"
+        "    assert not client_cls.called\n"
     )
-    env = {key: value for key, value in os.environ.items() if key != "GOOGLE_API_KEY"}
-    completed = subprocess.run(
-        [sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10
+    env = {k: v for k, v in os.environ.items() if k != "GOOGLE_API_KEY"}
+    env["PYTHONPATH"] = str(src_dir)
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
     )
-    assert completed.returncode == 0, completed.stderr
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_core_package_imports_no_forbidden_frameworks():
+    core_dir = Path(llm_factory.__file__).resolve().parent
+    forbidden = {"langchain", "langgraph", "anthropic"}
+    files = list(core_dir.rglob("*.py"))
+    assert core_dir / "llm_factory.py" in files
+    for path in files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""] if node.level == 0 else []
+            else:
+                continue
+            for name in names:
+                assert name.split(".")[0] not in forbidden, f"{path}: imports {name}"

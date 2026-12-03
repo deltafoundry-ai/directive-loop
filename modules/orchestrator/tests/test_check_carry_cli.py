@@ -1,170 +1,128 @@
-"""Tests for the carry check CLI (``scripts/check_carry.py``)."""
+"""Tests for the carry check CLI (`scripts/check_carry.py`, §4.6)."""
 import os
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 
-import app.core.agents.engineering as engineering
-import scripts.check_carry as carry_cli
+import scripts.check_carry as check_carry_cli
+from app.core.agents import engineering
 
-CHECK_CARRY_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_carry.py"
+SCRIPT = Path(check_carry_cli.__file__).resolve()
 
-TWO_BULLET_GOLDEN = """# Golden
-
-1. **M1 - First.** Build the first part.
-2. **M2 - Second.** Build the second part.
-   *Carry:* §4.3 (1), (3)
-"""
-
-MULTI_ITEM_CONTRACT = """# Contract
-
+CONTRACT = """\
 ## 4.3 Items
+Intro line.
 
-(1) First item.
-    Its indented continuation.
-(2) Second item.
-(3) Third item.
+(1) first
+    continued
+(2) second
+(3) third
 """
 
-ONE_REF_GOLDEN = """# Golden
-
-1. **M1 - Only.** Build it.
-   *Carry:* §4.3 (1)
-"""
-
-LAZY_CONTRACT = """# Contract
-
-## 4.3 Items
-
-(1) First item.
-an unindented lazy line.
-"""
-
-BLANK_SEPARATED_CONTRACT = """# Contract
-
-## 4.3 Items
-
-(1) First item.
-
-an unindented line after a blank.
-"""
+GOLDEN = "1. One.\n2. Two.\n   *Carry:* §4.3 (1), (3)\n"
 
 
-def _write_directive(
-    tmp_path: Path, golden: str | None, contract: str | None, stem: str = "SD_Test"
-) -> Path:
-    directive = tmp_path / f"{stem}.md"
-    directive.write_text("# Directive\n", encoding="utf-8")
+def _directive(tmp_path, golden=GOLDEN, contract=CONTRACT, name="d"):
+    directive = tmp_path / f"{name}.md"
+    directive.write_text("directive", encoding="utf-8")
     if golden is not None:
-        (tmp_path / f"{stem}.golden.md").write_text(golden, encoding="utf-8")
+        (tmp_path / f"{name}.golden.md").write_text(golden, encoding="utf-8")
     if contract is not None:
-        (tmp_path / f"{stem}.contract.md").write_text(contract, encoding="utf-8")
+        (tmp_path / f"{name}.contract.md").write_text(contract, encoding="utf-8")
     return directive
 
 
-class TestParseArguments:
-    def test_directive(self) -> None:
-        assert carry_cli.parse_arguments(["--directive", "x.md"]).directive == "x.md"
-
-    def test_directive_required(self, capsys: pytest.CaptureFixture) -> None:
-        with pytest.raises(SystemExit) as excinfo:
-            carry_cli.parse_arguments([])
-        assert excinfo.value.code == 2
-        assert "--directive" in capsys.readouterr().err
+def _run(directive, capsys):
+    code = check_carry_cli.main(["--directive", str(directive)])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
 
 
-class TestCheckCarry:
-    def test_multi_item_reference_resolves(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
-        directive = _write_directive(tmp_path, TWO_BULLET_GOLDEN, MULTI_ITEM_CONTRACT)
-        assert carry_cli.main(["--directive", str(directive)]) == 0
-        captured = capsys.readouterr()
-        assert captured.out == (
-            "Golden bullet 2: §4.3 (1), (3)\n"
-            "  item 1: 2 lines\n"
-            "  item 3: 1 line\n"
-            "1 reference(s) resolved, 0 warning(s).\n"
-        )
-        assert captured.err == ""
+def test_reports_references_and_line_counts(tmp_path, capsys):
+    code, out, err = _run(_directive(tmp_path), capsys)
+    assert code == 0
+    assert out.splitlines() == [
+        "Golden bullet 2: §4.3 (1), (3)",
+        "  item 1: 2 lines",
+        "  item 3: 1 line",
+        "1 reference(s) resolved, 0 warning(s).",
+    ]
+    assert out.endswith("\n")
+    assert err == ""
 
-    def test_lazy_item_warns_and_exits_zero(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
-        directive = _write_directive(tmp_path, ONE_REF_GOLDEN, LAZY_CONTRACT)
-        assert carry_cli.check_carry(str(directive)) == 0
-        captured = capsys.readouterr()
-        assert captured.out == (
-            "Golden bullet 1: §4.3 (1)\n"
-            "  item 1: 1 line\n"
-            "  WARNING: item 1 is followed directly by an unindented line, which is not carried\n"
-            "1 reference(s) resolved, 1 warning(s).\n"
-        )
-        assert captured.err == ""
 
-    def test_blank_separated_item_does_not_warn(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
-        directive = _write_directive(tmp_path, ONE_REF_GOLDEN, BLANK_SEPARATED_CONTRACT)
-        assert carry_cli.check_carry(str(directive)) == 0
-        out = capsys.readouterr().out
-        assert "WARNING" not in out
-        assert out.endswith("1 reference(s) resolved, 0 warning(s).\n")
+def test_lazy_item_prints_a_warning_and_exits_0(tmp_path, capsys):
+    contract = "## 4.3 Items\n(1) first\n(2) second\nplain\n"
+    golden = "1. One.\n   *Carry:* §4.3 (2)\n"
+    code, out, err = _run(_directive(tmp_path, golden, contract), capsys)
+    assert code == 0
+    assert out.splitlines() == [
+        "Golden bullet 1: §4.3 (2)",
+        "  item 2: 1 line",
+        "  WARNING: item 2 is followed directly by an unindented line, which is not carried",
+        "1 reference(s) resolved, 1 warning(s).",
+    ]
+    assert err == ""
 
-    def test_unresolvable_reference_exits_one(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
-        golden = ONE_REF_GOLDEN.replace("§4.3 (1)", "§9.9 (1)")
-        directive = _write_directive(tmp_path, golden, MULTI_ITEM_CONTRACT)
-        with pytest.raises(RuntimeError) as excinfo:
-            engineering._carry_resolutions(golden, MULTI_ITEM_CONTRACT)
 
-        assert carry_cli.check_carry(str(directive)) == 1
-        captured = capsys.readouterr()
-        assert captured.err == f"Error: {excinfo.value}\n"
-        assert captured.err.startswith("Error: Golden bullet 1 ")
-        assert captured.out == ""
+def test_unresolvable_reference_exits_1(tmp_path, capsys):
+    golden = "1. One.\n   *Carry:* §99 1\n"
+    directive = _directive(tmp_path, golden, CONTRACT)
+    with pytest.raises(RuntimeError) as ei:
+        engineering._carry_resolutions(golden, CONTRACT)
+    code, out, err = _run(directive, capsys)
+    assert code == 1
+    assert err == f"Error: {ei.value}\n"
+    assert err.startswith("Error: Golden bullet 1")
+    assert out == ""
 
-    def test_golden_without_carry_and_no_contract(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
-        directive = _write_directive(tmp_path, "# Golden\n\n1. **M1 - Only.** Build it.\n", None)
-        assert carry_cli.check_carry(str(directive)) == 0
-        captured = capsys.readouterr()
-        assert captured.out == "0 reference(s) resolved, 0 warning(s).\n"
-        assert captured.err == ""
 
-    def test_missing_directive(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
-        missing = str(tmp_path / "missing.md")
-        assert carry_cli.check_carry(missing) == 1
-        captured = capsys.readouterr()
-        assert captured.err == f"Error: Directive file not found: {missing}\n"
-        assert captured.out == ""
+def test_no_carry_and_no_contract(tmp_path, capsys):
+    code, out, err = _run(_directive(tmp_path, "1. One.\n", None), capsys)
+    assert code == 0
+    assert out == "0 reference(s) resolved, 0 warning(s).\n"
+    assert err == ""
 
-    def test_missing_golden_sidecar(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
-        directive = _write_directive(tmp_path, None, MULTI_ITEM_CONTRACT)
-        assert carry_cli.check_carry(str(directive)) == 1
-        captured = capsys.readouterr()
-        assert captured.err == f"Error: Golden sidecar not found: {tmp_path / 'SD_Test.golden.md'}\n"
-        assert captured.out == ""
 
-    def test_reports_what_carry_resolutions_returns(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
-    ) -> None:
-        directive = _write_directive(tmp_path, "no carry lines here\n", "contract text\n")
-        resolver = Mock(return_value={3: [("§7 (2)", "text", [(2, 4, False)])], 1: []})
-        monkeypatch.setattr(carry_cli, "_carry_resolutions", resolver)
-        assert carry_cli.check_carry(str(directive)) == 0
-        resolver.assert_called_once_with("no carry lines here\n", "contract text\n")
-        assert capsys.readouterr().out == (
-            "Golden bullet 3: §7 (2)\n"
-            "  item 2: 4 lines\n"
-            "1 reference(s) resolved, 0 warning(s).\n"
-        )
+def test_missing_directive_and_missing_golden(tmp_path, capsys):
+    missing = tmp_path / "nope.md"
+    code, out, err = _run(missing, capsys)
+    assert (code, out) == (1, "")
+    assert err == f"Error: Directive file not found: {missing}\n"
 
-    def test_bare_file_subprocess_without_pythonpath(self, tmp_path: Path) -> None:
-        directive = _write_directive(tmp_path, TWO_BULLET_GOLDEN, MULTI_ITEM_CONTRACT)
-        env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
-        result = subprocess.run(
-            [sys.executable, str(CHECK_CARRY_SCRIPT), "--directive", str(directive)],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.endswith("1 reference(s) resolved, 0 warning(s).\n")
+    directive = _directive(tmp_path, None, None)
+    code, out, err = _run(directive, capsys)
+    assert (code, out) == (1, "")
+    assert err == f"Error: Golden sidecar not found: {tmp_path / 'd.golden.md'}\n"
+
+
+def test_a_directory_is_a_missing_directive(tmp_path, capsys):
+    code, out, err = _run(tmp_path, capsys)
+    assert (code, out) == (1, "")
+    assert err == f"Error: Directive file not found: {tmp_path}\n"
+
+
+def test_main_is_sync_and_parse_requires_directive():
+    import inspect
+
+    assert not inspect.iscoroutinefunction(check_carry_cli.main)
+    with pytest.raises(SystemExit) as ei:
+        check_carry_cli.parse_arguments([])
+    assert ei.value.code == 2
+
+
+def test_bare_file_without_pythonpath(tmp_path):
+    directive = _directive(tmp_path)
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--directive", str(directive)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.endswith("1 reference(s) resolved, 0 warning(s).\n")

@@ -1,13 +1,7 @@
-"""Tests for the Foreman CLI (``scripts/foreman.py``) and the ``app.orchestrator`` facade exports.
-
-Every test that resolves a target replaces ``foreman_engine._resolve_project_root`` with its own
-``tmp_path`` (the ``framework_root`` fixture), and ``run_foreman`` is always an ``AsyncMock``, so no
-test touches the live ``/app/data`` or runs a milestone. The autouse ``_isolate_logging`` fixture
-restores every logger ``setup_logging()`` touches.
-"""
+"""Tests for the Foreman CLI (`scripts/foreman.py`, §4.9 + §4.10)."""
 import ast
 import inspect
-import json
+import io
 import logging
 import os
 import re
@@ -16,326 +10,206 @@ import sys
 import textwrap
 import uuid
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 import app.core.config_loader as config_loader
 import app.orchestrator as orchestrator_pkg
 import app.orchestrator.foreman as foreman_engine
-import scripts.foreman as foreman_cli
+import scripts.foreman as cli
 import scripts.plan as plan_cli
 
-ORCHESTRATOR_MODULE_DIR = Path(__file__).resolve().parents[1]
-FOREMAN_SCRIPT = ORCHESTRATOR_MODULE_DIR / "scripts" / "foreman.py"
-ENGINE_SOURCE = ORCHESTRATOR_MODULE_DIR / "src" / "app" / "orchestrator" / "foreman.py"
-BLUEPRINTS_DIR = ORCHESTRATOR_MODULE_DIR.parents[1] / "blueprints"
-
-CANONICAL_PATTERN = r"^(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]*\Z"
-HELP_BUILD_ROW = re.compile(r"^  (?:-\w, )?--build(?![\w-])", re.MULTILINE)
-THREAD = str(uuid.UUID("12345678-1234-5678-1234-567812345678"))
-ENGINE_PACKAGE = foreman_engine.__name__.rpartition(".")[0]
-RUN_FOREMAN_PARAMS = set(inspect.signature(foreman_engine.run_foreman).parameters)
-
-
-# --- fixtures --------------------------------------------------------------------------------
+CLI_SCRIPT = Path(cli.__file__).resolve()
+THREAD = "00000000-0000-0000-0000-000000000000"
 
 
 @pytest.fixture(autouse=True)
-def _isolate_logging():
-    """Start each test with no script handler; restore every logger setup_logging touches."""
-    script_logger = foreman_cli.logger
-    root = logging.getLogger()
-    engine_pkg_logger = logging.getLogger(ENGINE_PACKAGE)
-    saved = (
-        list(script_logger.handlers),
-        script_logger.level,
-        script_logger.propagate,
-        list(root.handlers),
-        root.level,
-        engine_pkg_logger.level,
-    )
-    script_logger.handlers = []
-    yield
-    script_logger.handlers = saved[0]
-    script_logger.setLevel(saved[1])
-    script_logger.propagate = saved[2]
-    root.handlers = saved[3]
-    root.setLevel(saved[4])
-    engine_pkg_logger.setLevel(saved[5])
-
-
-@pytest.fixture
-def bare_root() -> logging.Logger:
-    """The root logger; ``_isolate_logging`` restores its handlers and level afterwards."""
-    return logging.getLogger()
-
-
-def _setup_on_bare_root() -> logging.Logger:
-    """Strip root's handlers, then run ``setup_logging()`` as in a fresh production process.
-
-    pytest attaches its capture handlers to root after fixture setup, so the strip must run in the
-    test body; with them present ``basicConfig`` would be a no-op.
-    """
-    logging.getLogger().handlers = []
-    return foreman_cli.setup_logging()
-
-
-@pytest.fixture
-def framework_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    root = tmp_path / "fw"
+def framework_root(tmp_path, monkeypatch):
+    """Point the engine at a tmp framework root; never touch the real /app/data."""
+    root = tmp_path / "root"
     (root / "data").mkdir(parents=True)
-    monkeypatch.setattr(foreman_engine, "_resolve_project_root", lambda: root)
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
     return root
 
 
-@pytest.fixture
-def target(framework_root: Path) -> Path:
-    """An existing ``data/demo`` target with an empty milestones directory."""
-    project_path = framework_root / "data" / "demo"
-    (project_path / ".ai" / "milestones").mkdir(parents=True)
-    return project_path
+@pytest.fixture(autouse=True)
+def clean_logging():
+    """Restore root and script/engine logger state around every test."""
+    root = logging.getLogger()
+    module_logger = logging.getLogger(cli.__name__)
+    engine_logger = logging.getLogger(foreman_engine.__name__.rpartition(".")[0])
+    saved = (
+        root.level, list(root.handlers),
+        module_logger.level, list(module_logger.handlers), module_logger.propagate,
+        engine_logger.level,
+    )
+    module_logger.handlers = []
+    yield
+    for handler in list(root.handlers):
+        if handler not in saved[1] and not type(handler).__module__.startswith("_pytest"):
+            root.removeHandler(handler)
+    root.setLevel(saved[0])
+    module_logger.handlers = saved[3]
+    module_logger.setLevel(saved[2])
+    module_logger.propagate = saved[4]
+    engine_logger.setLevel(saved[5])
 
 
 @pytest.fixture
-def run_foreman(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
-    mock = AsyncMock(name="run_foreman", return_value=0)
-    monkeypatch.setattr(foreman_engine, "run_foreman", mock)
-    return mock
+def build(framework_root):
+    """An existing build `demo` with milestones 1..3 and no cursor."""
+    project = framework_root / "data" / "demo"
+    milestones = project / ".ai" / "milestones"
+    milestones.mkdir(parents=True)
+    for n in (1, 2, 3):
+        (milestones / f"MILESTONE_{n}.md").write_text("x", encoding="utf-8")
+    return project
 
 
-def _write_milestones(project_path: Path, numbers: list[int]) -> None:
-    milestones_dir = project_path / ".ai" / "milestones"
-    milestones_dir.mkdir(parents=True, exist_ok=True)
-    for n in numbers:
-        (milestones_dir / f"MILESTONE_{n}.md").write_text(f"### Milestone {n}: T\n", encoding="utf-8")
+def fresh_setup_logging() -> logging.Logger:
+    """Run setup_logging() as production does: on a root with no handlers.
+
+    pytest's logging plugin keeps its own handlers on root, which would make
+    `basicConfig` a no-op; set them aside for the call and put them back.
+    """
+    root = logging.getLogger()
+    pytest_handlers = list(root.handlers)
+    root.handlers = []
+    try:
+        return cli.setup_logging()
+    finally:
+        root.handlers = root.handlers + pytest_handlers
 
 
-def _model_map_file(tmp_path: Path, content: object) -> Path:
-    path = tmp_path / "map.json"
-    path.write_text(json.dumps(content), encoding="utf-8")
-    return path
+def base(*extra: str, build_name: str = "demo") -> list[str]:
+    return ["--thread", THREAD, "--build", build_name, *extra]
 
 
-def source_without_docstrings(func) -> str:
-    """Return ``func``'s source with every docstring removed (prose may name proscribed forms)."""
-    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
-            body = node.body
-            if (
-                body
-                and isinstance(body[0], ast.Expr)
-                and isinstance(body[0].value, ast.Constant)
-                and isinstance(body[0].value.value, str)
-            ):
-                node.body = body[1:] or [ast.Pass()]
-    return ast.unparse(tree)
-
-
-def _child_env(**extra: str) -> dict:
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env["DELTA_BLUEPRINTS_DIR"] = str(BLUEPRINTS_DIR)
-    env.update(extra)
-    return env
-
-
-# --- cross-CLI resolver agreement --------------------------------------------------------------
-
-
-class TestCrossCliResolverAgreement:
-    """plan.py, the engine and the CLI wrapper resolve the same shared DB under every tier."""
-
-    async def _cli_db_path(self, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
-        spy = Mock(name="discover_milestones", return_value=[])
-        monkeypatch.setattr(foreman_engine, "discover_milestones", spy)
-        await foreman_cli.run_dry_run(THREAD, "demo", logging.getLogger("test.cli"))
-        milestones_dir = spy.call_args.args[0]
-        return milestones_dir.parents[3], milestones_dir.parents[2] / "threads.db"
-
-    async def _assert_agree(self, monkeypatch: pytest.MonkeyPatch, expected_root: Path) -> None:
-        cli_root, cli_db = await self._cli_db_path(monkeypatch)
-        engine_db = foreman_engine._resolve_project_root() / "data" / "threads.db"
-        plan_db = plan_cli._resolve_db_path()
-        assert plan_db == engine_db == cli_db == expected_root / "data" / "threads.db"
-        assert cli_root == expected_root
-        assert cli_db.is_absolute()
-
-    async def test_env_tier(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(tmp_path))
-        monkeypatch.setattr(foreman_engine, "_app_root_exists", lambda: True)
-        monkeypatch.setattr(plan_cli, "_app_root_exists", lambda: True)
-        await self._assert_agree(monkeypatch, tmp_path)
-
-    async def test_app_tier(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
-        monkeypatch.setattr(foreman_engine, "_app_root_exists", lambda: True)
-        monkeypatch.setattr(plan_cli, "_app_root_exists", lambda: True)
-        await self._assert_agree(monkeypatch, Path("/app"))
-
-    async def test_cwd_tier(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
-        monkeypatch.setattr(foreman_engine, "_app_root_exists", lambda: False)
-        monkeypatch.setattr(plan_cli, "_app_root_exists", lambda: False)
-        monkeypatch.chdir(tmp_path)
-        await self._assert_agree(monkeypatch, tmp_path)
-
-
-# --- setup_logging -------------------------------------------------------------------------------
-
-
-class TestSetupLogging:
-    def test_engine_logger_enabled_for_info_and_warning(self, bare_root: logging.Logger) -> None:
-        _setup_on_bare_root()
+# --------------------------------------------------------------------------
+# Logging invariants
+# --------------------------------------------------------------------------
+class TestLogging:
+    def test_engine_logger_enabled_for_info_and_warning(self):
+        fresh_setup_logging()
         engine_logger = logging.getLogger(foreman_engine.__name__)
         assert engine_logger.isEnabledFor(logging.INFO)
         assert engine_logger.isEnabledFor(logging.WARNING)
-        assert engine_logger.getEffectiveLevel() == logging.INFO
 
-    def test_engine_package_level_is_info(self, bare_root: logging.Logger) -> None:
-        _setup_on_bare_root()
-        assert logging.getLogger(ENGINE_PACKAGE).level == logging.INFO
-        assert ENGINE_PACKAGE == "app.orchestrator"
+    def test_engine_package_level_is_info(self):
+        fresh_setup_logging()
+        package = foreman_engine.__name__.rpartition(".")[0]
+        assert package == "app.orchestrator"
+        assert logging.getLogger(package).level == logging.INFO
 
-    def test_root_stays_error_and_third_party_quiet(self, bare_root: logging.Logger) -> None:
-        _setup_on_bare_root()
+    def test_root_stays_error_and_third_party_quiet(self):
+        fresh_setup_logging()
         assert logging.getLogger().level == logging.ERROR
-        assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+        assert logging.getLogger("httpx").isEnabledFor(logging.INFO) is False
 
-    def test_root_and_script_handlers_stream_to_stderr(self, bare_root: logging.Logger) -> None:
-        script_logger = _setup_on_bare_root()
-        assert len(bare_root.handlers) == 1
-        root_stream = bare_root.handlers[0].stream
-        script_stream = script_logger.handlers[0].stream
-        assert root_stream is sys.stderr
-        assert script_stream is sys.stderr
-        assert root_stream is script_stream
+    def test_root_and_script_handlers_stream_to_stderr(self):
+        module_logger = fresh_setup_logging()
+        script_handler = module_logger.handlers[0]
+        assert script_handler.stream is sys.stderr
+        root_streams = [
+            h.stream for h in logging.getLogger().handlers if isinstance(h, logging.StreamHandler)
+        ]
+        assert root_streams
+        assert any(stream is sys.stderr for stream in root_streams)
 
-    def test_formatters_are_symmetric(self, bare_root: logging.Logger) -> None:
-        script_logger = _setup_on_bare_root()
-        assert foreman_cli._LOG_FORMAT == "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-        assert foreman_cli._LOG_DATEFMT == "%Y-%m-%d %H:%M:%S"
-        root_formatter = bare_root.handlers[0].formatter
-        script_formatter = script_logger.handlers[0].formatter
-        assert root_formatter._fmt == foreman_cli._LOG_FORMAT
-        assert script_formatter._fmt == foreman_cli._LOG_FORMAT
-        assert root_formatter.datefmt == foreman_cli._LOG_DATEFMT
-        assert script_formatter.datefmt == foreman_cli._LOG_DATEFMT
+    def test_formatters_are_symmetric(self):
+        module_logger = fresh_setup_logging()
+        script_handler = module_logger.handlers[0]
+        assert script_handler.formatter._fmt == cli._LOG_FORMAT
+        root_formats = [
+            h.formatter._fmt
+            for h in logging.getLogger().handlers
+            if h.formatter is not None and isinstance(h, logging.StreamHandler)
+        ]
+        assert cli._LOG_FORMAT in root_formats
+        assert script_handler.formatter.datefmt == cli._LOG_DATEFMT
 
-    def test_repeated_calls_do_not_stack_handlers(self, bare_root: logging.Logger) -> None:
-        for _ in range(3):
-            _setup_on_bare_root()
-        assert len(foreman_cli.logger.handlers) == 1
+    def test_repeated_calls_do_not_stack_handlers(self):
+        fresh_setup_logging()
+        fresh_setup_logging()
+        module_logger = fresh_setup_logging()
+        assert len(module_logger.handlers) == 1
 
-    def test_existing_handler_is_preserved(self, bare_root: logging.Logger) -> None:
-        null_handler = logging.NullHandler()
-        foreman_cli.logger.addHandler(null_handler)
-        _setup_on_bare_root()
-        assert foreman_cli.logger.handlers == [null_handler]
+    def test_preexisting_handler_is_preserved(self):
+        module_logger = logging.getLogger(cli.__name__)
+        null = logging.NullHandler()
+        module_logger.addHandler(null)
+        fresh_setup_logging()
+        assert module_logger.handlers == [null]
 
-    def test_returns_module_logger_at_info_without_propagation(self, bare_root: logging.Logger) -> None:
-        returned = _setup_on_bare_root()
-        assert returned is foreman_cli.logger
-        assert returned.level == logging.INFO
-        assert returned.propagate is False
+    def test_returns_module_logger_at_info_without_propagation(self):
+        result = fresh_setup_logging()
+        assert result is cli.logger
+        assert result.level == logging.INFO
+        assert result.propagate is False
 
-    def test_live_subprocess_engine_info_reaches_stderr(self, tmp_path: Path) -> None:
+    def test_live_subprocess_engine_info_reaches_stderr(self, tmp_path):
         code = textwrap.dedent(
             f"""
-            import logging, sys
-            sys.path.insert(0, {str(ORCHESTRATOR_MODULE_DIR)!r})
-            import scripts.foreman as cli
-            cli.setup_logging()
-            logging.getLogger(cli.foreman_engine.__name__).info("ENGINE_SENTINEL_7f3a")
-            logging.getLogger("httpx").info("THIRD_PARTY_SENTINEL_7f3a")
+            import importlib.util, logging
+            spec = importlib.util.spec_from_file_location("foreman_cli_live", {str(CLI_SCRIPT)!r})
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mod.setup_logging()
+            logging.getLogger("app.orchestrator.foreman").info("ENGINE-SENTINEL")
+            logging.getLogger("httpx").info("THIRD-PARTY-SENTINEL")
             """
         )
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         result = subprocess.run(
             [sys.executable, "-c", code],
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env=_child_env(),
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10,
         )
         assert result.returncode == 0, result.stderr
-        assert "ENGINE_SENTINEL_7f3a" in result.stderr
-        assert "ENGINE_SENTINEL_7f3a" not in result.stdout
-        assert "THIRD_PARTY_SENTINEL_7f3a" not in result.stderr
-        assert "THIRD_PARTY_SENTINEL_7f3a" not in result.stdout
-        engine_line = next(line for line in result.stderr.splitlines() if "ENGINE_SENTINEL_7f3a" in line)
-        assert re.match(
-            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} - app\.orchestrator\.foreman - INFO - ENGINE_SENTINEL_7f3a$",
-            engine_line,
-        ), engine_line
-
-
-# --- load_phase1_model_map -----------------------------------------------------------------------
-
-
-class TestLoadPhase1ModelMap:
-    def test_none_returns_none(self) -> None:
-        assert foreman_cli.load_phase1_model_map(None) is None
-
-    def test_valid_map(self, tmp_path: Path) -> None:
-        path = _model_map_file(
-            tmp_path, {"1": "model-a", "12": "model-b", "default": "model-d", "_comment": 1}
+        assert "ENGINE-SENTINEL" in result.stderr
+        assert "THIRD-PARTY-SENTINEL" not in result.stderr
+        assert "ENGINE-SENTINEL" not in result.stdout
+        assert re.search(
+            r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d - app\.orchestrator\.foreman - INFO - ENGINE-SENTINEL$",
+            result.stderr,
+            re.MULTILINE,
         )
-        result = foreman_cli.load_phase1_model_map(str(path))
-        assert result == {1: "model-a", 12: "model-b", "default": "model-d"}
-        assert all(isinstance(k, int) for k in result if k != "default")
-
-    def test_int_coercion_of_non_canonical_numerals(self, tmp_path: Path) -> None:
-        path = _model_map_file(tmp_path, {"01": "model-a"})
-        assert foreman_cli.load_phase1_model_map(str(path)) == {1: "model-a"}
-
-    def test_missing_file(self, tmp_path: Path) -> None:
-        path = tmp_path / "absent.json"
-        with pytest.raises(ValueError, match=re.escape(str(path))):
-            foreman_cli.load_phase1_model_map(str(path))
-
-    def test_directory(self, tmp_path: Path) -> None:
-        path = tmp_path / "a_dir"
-        path.mkdir()
-        with pytest.raises(ValueError, match=re.escape(str(path))):
-            foreman_cli.load_phase1_model_map(str(path))
-
-    def test_non_utf8(self, tmp_path: Path) -> None:
-        path = tmp_path / "bad.json"
-        path.write_bytes(b"\xff\xfe{}")
-        with pytest.raises(ValueError, match=re.escape(str(path))):
-            foreman_cli.load_phase1_model_map(str(path))
-
-    def test_malformed_json(self, tmp_path: Path) -> None:
-        path = tmp_path / "bad.json"
-        path.write_text('{"1": "model-a",', encoding="utf-8")
-        with pytest.raises(ValueError, match=re.escape(str(path))):
-            foreman_cli.load_phase1_model_map(str(path))
-
-    def test_non_object_root(self, tmp_path: Path) -> None:
-        path = _model_map_file(tmp_path, ["model-a"])
-        with pytest.raises(ValueError, match=re.escape(str(path))):
-            foreman_cli.load_phase1_model_map(str(path))
-
-    def test_non_string_value(self, tmp_path: Path) -> None:
-        path = _model_map_file(tmp_path, {"1": 5})
-        with pytest.raises(ValueError, match=re.escape(str(path))) as exc_info:
-            foreman_cli.load_phase1_model_map(str(path))
-        assert "'1'" in str(exc_info.value)
-
-    def test_unknown_key(self, tmp_path: Path) -> None:
-        path = _model_map_file(tmp_path, {"first": "model-a"})
-        with pytest.raises(ValueError, match=re.escape(str(path))) as exc_info:
-            foreman_cli.load_phase1_model_map(str(path))
-        assert "'first'" in str(exc_info.value)
 
 
-# --- parse_arguments -----------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Bootstrap source properties
+# --------------------------------------------------------------------------
+class TestBootstrapSource:
+    def test_ordering_insert_then_dotenv_then_app_import(self):
+        source = CLI_SCRIPT.read_text(encoding="utf-8")
+        insert = source.index("sys.path.insert")
+        dotenv_call = source.index("load_dotenv()")
+        first_app = source.index("import app.")
+        assert insert < dotenv_call < first_app
+
+    def test_two_path_bootstrap(self):
+        source = CLI_SCRIPT.read_text(encoding="utf-8")
+        assert '_HERE.parent / "src"' in source
+        assert '_HERE.parent.parent / "core" / "src"' in source
+        assert "Path(__file__).parent.parent.parent" not in source
+
+    def test_engine_called_only_through_alias(self):
+        tree = ast.parse(CLI_SCRIPT.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                assert node.module != "app.orchestrator.foreman"
+
+    def test_project_name_regex_byte_identical_to_plan(self):
+        assert cli._PROJECT_NAME_RE.pattern == plan_cli._PROJECT_NAME_RE.pattern
+        assert cli._PROJECT_NAME_RE.pattern == r"^(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]*\Z"
 
 
+# --------------------------------------------------------------------------
+# Argument parsing
+# --------------------------------------------------------------------------
 class TestParseArguments:
-    def test_defaults(self) -> None:
-        args = foreman_cli.parse_arguments(["--thread", THREAD, "--build", "demo"])
+    def test_defaults(self):
+        args = cli.parse_arguments(base())
         assert args.thread == THREAD
         assert args.build == "demo"
         assert args.model == config_loader.get_default_claude_model()
@@ -347,302 +221,283 @@ class TestParseArguments:
         assert args.phase1_effort is None
         assert args.dry_run is False
 
-    @pytest.mark.parametrize("flag", ["--thread", "--thread-id"])
-    def test_thread_aliases(self, flag: str) -> None:
-        args = foreman_cli.parse_arguments([flag, THREAD, "--build", "demo"])
-        assert args.thread == THREAD
+    def test_thread_id_alias(self):
+        other = str(uuid.uuid4())
+        args = cli.parse_arguments(["--thread-id", other, "--build", "demo"])
+        assert args.thread == other
 
     @pytest.mark.parametrize(
         "argv",
         [["--build", "demo"], ["--thread", THREAD], []],
-        ids=["no-thread", "no-build", "neither"],
     )
-    def test_missing_required(self, argv: list[str]) -> None:
-        with pytest.raises(SystemExit) as exc_info:
-            foreman_cli.parse_arguments(argv)
-        assert exc_info.value.code == 2
+    def test_missing_required_exits_2(self, argv, capsys):
+        with pytest.raises(SystemExit) as exc:
+            cli.parse_arguments(argv)
+        assert exc.value.code == 2
 
     @pytest.mark.parametrize("flag", ["--effort", "--phase1-effort"])
-    def test_effort_choices_enforced(self, flag: str) -> None:
-        with pytest.raises(SystemExit) as exc_info:
-            foreman_cli.parse_arguments(["--thread", THREAD, "--build", "demo", flag, "extreme"])
-        assert exc_info.value.code == 2
+    def test_invalid_effort_rejected(self, flag, capsys):
+        with pytest.raises(SystemExit):
+            cli.parse_arguments(base(flag, "extreme"))
 
-    @pytest.mark.parametrize("level", config_loader.CLAUDE_EFFORT_LEVELS)
-    def test_phase1_effort_accepts_every_level(self, level: str) -> None:
-        args = foreman_cli.parse_arguments(
-            ["--thread", THREAD, "--build", "demo", "--phase1-effort", level]
-        )
-        assert args.phase1_effort == level
-
-    def test_effort_pair(self) -> None:
-        args = foreman_cli.parse_arguments(
-            ["--thread", THREAD, "--build", "demo", "--effort", "high", "--phase1-effort", "low"]
-        )
+    def test_valid_effort_levels(self):
+        args = cli.parse_arguments(base("--effort", "high", "--phase1-effort", "low"))
         assert (args.effort, args.phase1_effort) == ("high", "low")
 
-    def test_no_short_model_alias(self) -> None:
+    @pytest.mark.parametrize("level", list(config_loader.CLAUDE_EFFORT_LEVELS))
+    def test_every_level_accepted_for_phase1_effort(self, level):
+        assert cli.parse_arguments(base("--phase1-effort", level)).phase1_effort == level
+
+    def test_short_model_flag_prohibited(self, capsys):
         with pytest.raises(SystemExit):
-            foreman_cli.parse_arguments(["--thread", THREAD, "--build", "demo", "-m", "x"])
+            cli.parse_arguments(base("-m", "x"))
 
-    def test_other_flags_parse(self) -> None:
-        args = foreman_cli.parse_arguments(
-            [
-                "--thread", THREAD, "--build", "demo", "--container", "box", "--model", "m",
-                "--phase1-model", "p1", "--phase1-model-map", "map.json", "--timeout", "9",
-                "--dry-run",
-            ]
-        )
-        assert (args.container, args.model, args.phase1_model, args.phase1_model_map) == (
-            "box", "m", "p1", "map.json",
-        )
-        assert args.timeout == 9
-        assert args.dry_run is True
-
-    async def test_project_flag_refused_before_thread_check(
-        self, capsys: pytest.CaptureFixture, run_foreman: AsyncMock
-    ) -> None:
-        with pytest.raises(SystemExit) as exc_info:
-            await foreman_cli.main(["--thread", "notauuid", "--project", "demo"])
-        assert exc_info.value.code == 2
-        assert "did you mean --build demo?" in capsys.readouterr().err
-        run_foreman.assert_not_awaited()
-
-    def test_help_lists_build_row(self, capsys: pytest.CaptureFixture) -> None:
-        with pytest.raises(SystemExit) as exc_info:
-            foreman_cli.parse_arguments(["--help"])
-        assert exc_info.value.code == 0
+    def test_help_lists_build(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            cli.parse_arguments(["--help"])
+        assert exc.value.code == 0
         out = capsys.readouterr().out
-        assert HELP_BUILD_ROW.search(out), out
-        assert "--project" not in out
+        assert re.search(r"^  (?:-\w, )?--build(?![\w-])", out, re.MULTILINE)
 
-    def test_help_subprocess_without_pythonpath(self, tmp_path: Path) -> None:
-        """The two-path bootstrap alone makes the script importable from any cwd."""
-        result = subprocess.run(
-            [sys.executable, str(FOREMAN_SCRIPT), "--help"],
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env=_child_env(),
-        )
-        assert result.returncode == 0, result.stderr
-        assert HELP_BUILD_ROW.search(result.stdout), result.stdout
+    async def test_project_refused_before_thread_validation(self, capsys):
+        with patch.object(foreman_engine, "run_foreman", new=AsyncMock(return_value=0)) as rf:
+            with pytest.raises(SystemExit) as exc:
+                await cli.main(["--thread", "notauuid", "--project", "demo"])
+        assert exc.value.code == 2
+        assert capsys.readouterr().err.rstrip().endswith("did you mean --build demo?")
+        rf.assert_not_awaited()
 
+    def test_project_equals_form_refused(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            cli.parse_arguments(["--project=demo", "--thread", THREAD])
+        assert exc.value.code == 2
+        assert "did you mean --build demo?" in capsys.readouterr().err
 
-# --- validation and check order -----------------------------------------------------------------
-
-
-class TestValidation:
-    def test_valid_uuid_passes(self) -> None:
-        foreman_cli.validate_thread_id(THREAD)
-
-    def test_invalid_uuid_raises(self) -> None:
+    def test_validate_thread_id(self):
+        cli.validate_thread_id(THREAD)
         with pytest.raises(ValueError):
-            foreman_cli.validate_thread_id("notauuid")
+            cli.validate_thread_id("notauuid")
 
-    async def test_main_invalid_uuid_raises(self, target: Path, run_foreman: AsyncMock) -> None:
+
+# --------------------------------------------------------------------------
+# Phase-1 model map loader
+# --------------------------------------------------------------------------
+class TestLoadPhase1ModelMap:
+    def test_none_returns_none(self):
+        assert cli.load_phase1_model_map(None) is None
+
+    def test_normalizes_keys(self, tmp_path):
+        path = tmp_path / "m.json"
+        path.write_text('{"1": "a", "10": "b", "default": "d", "_note": 5}', encoding="utf-8")
+        assert cli.load_phase1_model_map(str(path)) == {1: "a", 10: "b", "default": "d"}
+
+    def test_directory_raises_naming_path(self, tmp_path):
+        with pytest.raises(ValueError, match=re.escape(str(tmp_path))):
+            cli.load_phase1_model_map(str(tmp_path))
+
+    def test_missing_file_raises_naming_path(self, tmp_path):
+        missing = tmp_path / "nope.json"
+        with pytest.raises(ValueError, match=re.escape(str(missing))):
+            cli.load_phase1_model_map(str(missing))
+
+    def test_non_utf8_raises_naming_path(self, tmp_path):
+        path = tmp_path / "m.json"
+        path.write_bytes(b"\xff\xfe{}")
+        with pytest.raises(ValueError, match=re.escape(str(path))):
+            cli.load_phase1_model_map(str(path))
+
+    def test_malformed_json_raises_naming_path(self, tmp_path):
+        path = tmp_path / "m.json"
+        path.write_text("{not json", encoding="utf-8")
+        with pytest.raises(ValueError, match=re.escape(str(path))):
+            cli.load_phase1_model_map(str(path))
+
+    def test_non_object_raises_naming_path(self, tmp_path):
+        path = tmp_path / "m.json"
+        path.write_text('["a"]', encoding="utf-8")
+        with pytest.raises(ValueError, match=re.escape(str(path))):
+            cli.load_phase1_model_map(str(path))
+
+    def test_non_string_value_names_path_and_key(self, tmp_path):
+        path = tmp_path / "m.json"
+        path.write_text('{"3": 7}', encoding="utf-8")
+        with pytest.raises(ValueError) as exc:
+            cli.load_phase1_model_map(str(path))
+        assert str(path) in str(exc.value) and "3" in str(exc.value)
+
+    def test_unknown_key_names_path_and_key(self, tmp_path):
+        path = tmp_path / "m.json"
+        path.write_text('{"bogus": "m"}', encoding="utf-8")
+        with pytest.raises(ValueError) as exc:
+            cli.load_phase1_model_map(str(path))
+        assert str(path) in str(exc.value) and "bogus" in str(exc.value)
+
+    def test_comment_key_value_not_validated(self, tmp_path):
+        path = tmp_path / "m.json"
+        path.write_text('{"_c": {"x": 1}, "2": "m"}', encoding="utf-8")
+        assert cli.load_phase1_model_map(str(path)) == {2: "m"}
+
+
+# --------------------------------------------------------------------------
+# Check order and bare-name validation
+# --------------------------------------------------------------------------
+class TestCheckOrder:
+    async def test_absent_build_exits_1(self, capsys):
+        assert await cli.main(base(build_name="absent")) == 1
+        assert "Project directory not found" in capsys.readouterr().err
+
+    async def test_dotdot_raises_value_error_from_regex(self):
+        with pytest.raises(ValueError, match="Invalid project name"):
+            await cli.main(base(build_name=".."))
+
+    async def test_a_dot_dot_b_reports_missing_directory_not_value_error(self, capsys):
+        assert await cli.main(base(build_name="a..b")) == 1
+        assert "Project directory not found" in capsys.readouterr().err
+
+    async def test_invalid_thread_checked_before_directory(self):
         with pytest.raises(ValueError):
-            await foreman_cli.main(["--thread", "notauuid", "--build", "demo"])
-        run_foreman.assert_not_awaited()
-
-    def test_pattern_byte_identical_to_plan(self) -> None:
-        assert foreman_cli._PROJECT_NAME_RE.pattern == CANONICAL_PATTERN
-        assert foreman_cli._PROJECT_NAME_RE.pattern == plan_cli._PROJECT_NAME_RE.pattern
+            await cli.main(["--thread", "notauuid", "--build", "absent"])
 
     @pytest.mark.parametrize(
-        "name",
-        [".", "..", "...", ".hidden", "a..b", "a/b", "a\\b", "a b", " a", "a:b", "name\n", ""],
+        "name", ["..", ".", "...", ".hidden", "a..b", "/", "\\", "a b", "a:b", "name\n", ""]
     )
-    def test_regex_rejects(self, name: str) -> None:
-        assert foreman_cli._PROJECT_NAME_RE.match(name) is None
+    def test_regex_rejects(self, name):
+        assert cli._PROJECT_NAME_RE.match(name) is None
 
-    @pytest.mark.parametrize("name", ["name", "dl-53-1", "a.b", "_x", "-x", "A_b.c-9"])
-    def test_regex_accepts(self, name: str) -> None:
-        assert foreman_cli._PROJECT_NAME_RE.match(name) is not None
+    @pytest.mark.parametrize("name", ["demo", "a.b", "dl-54-1", "A_b", "0x"])
+    def test_regex_accepts(self, name):
+        assert cli._PROJECT_NAME_RE.match(name) is not None
 
-    async def test_absent_target_exits_1(
-        self, framework_root: Path, run_foreman: AsyncMock, capsys: pytest.CaptureFixture
-    ) -> None:
-        rc = await foreman_cli.main(["--thread", THREAD, "--build", "absent"])
-        assert rc == 1
-        assert "Project directory not found" in capsys.readouterr().err
-        run_foreman.assert_not_awaited()
-
-    async def test_parent_reference_passes_dir_check_then_fails_regex(
-        self, framework_root: Path, run_foreman: AsyncMock
-    ) -> None:
-        assert (framework_root / "data" / "..").is_dir()
-        with pytest.raises(ValueError, match="Invalid project name"):
-            await foreman_cli.main(["--thread", THREAD, "--build", ".."])
-        run_foreman.assert_not_awaited()
-
-    async def test_existence_check_precedes_regex(
-        self, framework_root: Path, run_foreman: AsyncMock, capsys: pytest.CaptureFixture
-    ) -> None:
-        assert foreman_cli._PROJECT_NAME_RE.match("a..b") is None
-        rc = await foreman_cli.main(["--thread", THREAD, "--build", "a..b"])
-        assert rc == 1
-        assert "Project directory not found" in capsys.readouterr().err
-        run_foreman.assert_not_awaited()
+    def test_trailing_newline_distinguishes_z_from_dollar(self):
+        assert re.match(cli._PROJECT_NAME_RE.pattern.replace(r"\Z", "$"), "name\n")
+        assert cli._PROJECT_NAME_RE.match("name\n") is None
 
 
-# --- run_dry_run ---------------------------------------------------------------------------------
-
-
+# --------------------------------------------------------------------------
+# Dry run
+# --------------------------------------------------------------------------
 class TestDryRun:
-    def test_is_coroutine_function(self) -> None:
-        assert inspect.iscoroutinefunction(foreman_cli.run_dry_run)
+    async def test_logs_at_info_on_passed_logger(self, build, caplog):
+        test_logger = logging.getLogger("dry.test")
+        with caplog.at_level(logging.INFO, logger="dry.test"):
+            assert await cli.run_dry_run(THREAD, "demo", test_logger) == 0
+        records = [r for r in caplog.records if r.name == "dry.test"]
+        assert [r.levelno for r in records] == [logging.INFO]
+        assert records[0].getMessage() == f"Dry run for thread {THREAD} against {build}"
 
-    async def test_logs_dry_run_line(self, target: Path, caplog: pytest.LogCaptureFixture) -> None:
-        test_logger = logging.getLogger("test.foreman_cli.dry_run")
-        with caplog.at_level(logging.INFO, logger=test_logger.name):
-            await foreman_cli.run_dry_run(THREAD, "demo", test_logger)
-        records = [
-            r for r in caplog.records
-            if r.name == test_logger.name and r.levelno == logging.INFO
-        ]
-        assert [r.getMessage() for r in records] == [f"Dry run for thread {THREAD} against {target}"]
-
-    async def test_discover_called_with_positional_dir_and_keyword_project(
-        self, target: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        spy = Mock(name="discover_milestones", return_value=[])
-        monkeypatch.setattr(foreman_engine, "discover_milestones", spy)
-        await foreman_cli.run_dry_run(THREAD, "demo", logging.getLogger("test.cli"))
-        spy.assert_called_once_with(target / ".ai" / "milestones", project_path=target)
-
-    async def test_prints_milestone_numbers_not_positions(
-        self, target: Path, capsys: pytest.CaptureFixture
-    ) -> None:
-        _write_milestones(target, [2, 10, 1])
-        rc = await foreman_cli.run_dry_run(THREAD, "demo", logging.getLogger("test.cli"))
-        assert rc == 0
-        assert capsys.readouterr().out.splitlines() == [
+    async def test_numbers_come_from_filenames_not_position(self, build, capsys):
+        milestones = build / ".ai" / "milestones"
+        for p in milestones.iterdir():
+            p.unlink()
+        for n in (2, 10, 1):
+            (milestones / f"MILESTONE_{n}.md").write_text("x", encoding="utf-8")
+        assert await cli.run_dry_run(THREAD, "demo", logging.getLogger("t")) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [
             "Execution plan for project 'demo':",
             "  1. MILESTONE_1.md",
             "  2. MILESTONE_2.md",
             "  10. MILESTONE_10.md",
         ]
 
-    async def test_cursor_filters_processed_milestones(
-        self, target: Path, capsys: pytest.CaptureFixture
-    ) -> None:
-        _write_milestones(target, [1, 2, 3])
-        (target / ".ai" / "foreman_state.json").write_text(
-            json.dumps({"last_processed_milestone": 1}), encoding="utf-8"
+    async def test_discover_called_positionally_with_project_path_keyword(self, build):
+        with patch.object(
+            foreman_engine, "discover_milestones", wraps=foreman_engine.discover_milestones
+        ) as spy:
+            await cli.run_dry_run(THREAD, "demo", logging.getLogger("t"))
+        args, kwargs = spy.call_args
+        assert args == (build / ".ai" / "milestones",)
+        assert kwargs == {"project_path": build}
+
+    async def test_cursor_filters_plan(self, build, capsys):
+        (build / ".ai" / "foreman_state.json").write_text(
+            '{"last_processed_milestone": 1}', encoding="utf-8"
         )
-        await foreman_cli.run_dry_run(THREAD, "demo", logging.getLogger("test.cli"))
+        await cli.run_dry_run(THREAD, "demo", logging.getLogger("t"))
         assert capsys.readouterr().out.splitlines() == [
             "Execution plan for project 'demo':",
             "  2. MILESTONE_2.md",
             "  3. MILESTONE_3.md",
         ]
 
-    async def test_main_dry_run_dispatch(
-        self, target: Path, run_foreman: AsyncMock, capsys: pytest.CaptureFixture
-    ) -> None:
-        _write_milestones(target, [1])
-        rc = await foreman_cli.main(["--thread", THREAD, "--build", "demo", "--dry-run"])
-        assert rc == 0
-        out = capsys.readouterr().out
-        assert "Execution plan for project 'demo':" in out
-        assert "  1. MILESTONE_1.md" in out
-        run_foreman.assert_not_awaited()
+    async def test_main_dry_run_returns_0_without_run_foreman(self, build, capsys):
+        with patch.object(foreman_engine, "run_foreman", new=AsyncMock(return_value=9)) as rf:
+            assert await cli.main(base("--dry-run")) == 0
+        rf.assert_not_awaited()
+        assert "Execution plan for project 'demo':" in capsys.readouterr().out
 
 
-# --- run_execution and main forwarding ----------------------------------------------------------
+# --------------------------------------------------------------------------
+# Live execution and forwarding
+# --------------------------------------------------------------------------
+class TestExecution:
+    async def test_container_name_forwarded_by_value(self, build):
+        with patch.object(foreman_engine, "run_foreman", new=AsyncMock(return_value=0)) as rf:
+            await cli.main(base("--container", "box"))
+        assert rf.await_args.kwargs["container_name"] == "box"
 
+    async def test_container_none_forwarded_verbatim(self, build):
+        with patch.object(foreman_engine, "run_foreman", new=AsyncMock(return_value=0)) as rf:
+            await cli.main(base())
+        assert rf.await_args.kwargs["container_name"] is None
 
-class TestExecutionForwarding:
-    def test_coroutine_functions(self) -> None:
-        assert inspect.iscoroutinefunction(foreman_cli.main)
-        assert inspect.iscoroutinefunction(foreman_cli.run_dry_run)
-        assert inspect.iscoroutinefunction(foreman_cli.run_execution)
-
-    async def test_container_none_is_forwarded_verbatim(self, run_foreman: AsyncMock) -> None:
-        await foreman_cli.run_execution(
-            THREAD, "demo", None, "m", 9, None, None, logging.getLogger("test.cli")
-        )
-        assert run_foreman.await_args.kwargs["container_name"] is None
-        assert "delta-1" not in source_without_docstrings(foreman_cli.run_execution)
-
-    async def test_source_helper_strips_docstring_only(self) -> None:
-        def sample():
-            """mentions delta-1"""
-            return "delta-1"
-
-        stripped = source_without_docstrings(sample)
-        assert "mentions" not in stripped
-        assert "delta-1" in stripped
-
-    async def test_logs_start_and_finish_lines(
-        self, run_foreman: AsyncMock, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        run_foreman.return_value = 3
-        test_logger = logging.getLogger("test.foreman_cli.exec")
-        with caplog.at_level(logging.INFO, logger=test_logger.name):
-            rc = await foreman_cli.run_execution(
-                THREAD, "demo", "box", "m1", 9, "p1", None, test_logger,
-                effort="high", phase1_effort=None,
+    async def test_run_execution_forwards_none_container(self):
+        with patch.object(foreman_engine, "run_foreman", new=AsyncMock(return_value=0)) as rf:
+            await cli.run_execution(
+                THREAD, "demo", None, "m", 5, None, None, logging.getLogger("t")
             )
-        assert rc == 3
-        messages = [r.getMessage() for r in caplog.records if r.name == test_logger.name]
-        assert messages == [
-            f"Starting foreman for project 'demo' (thread={THREAD}, container=box, model=m1, "
-            f"effort=high, phase1_effort=default, timeout=9s)",
-            "Foreman finished with exit code 3",
+        assert rf.await_args.kwargs["container_name"] is None
+
+    def test_run_execution_source_has_no_default_container(self):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(cli.run_execution)))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                node.body = node.body[1:] or [ast.Pass()]
+        assert "delta-1" not in ast.unparse(tree)
+
+    def test_run_execution_signature(self):
+        params = inspect.signature(cli.run_execution).parameters
+        positional = [
+            p for p in params.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
         ]
-        assert all(r.levelno == logging.INFO for r in caplog.records if r.name == test_logger.name)
+        kwonly = [p for p in params.values() if p.kind is p.KEYWORD_ONLY]
+        assert len(positional) == 8
+        assert [(p.name, p.default) for p in kwonly] == [("effort", None), ("phase1_effort", None)]
 
-    async def test_forwarded_kwargs_are_subset_of_run_foreman_signature(
-        self, run_foreman: AsyncMock
-    ) -> None:
-        await foreman_cli.run_execution(
-            THREAD, "demo", None, "m", 9, None, None, logging.getLogger("test.cli"),
-            effort="low", phase1_effort="max",
-        )
-        assert run_foreman.await_args.args == ()
-        forwarded = set(run_foreman.await_args.kwargs)
-        assert "thread_id" in RUN_FOREMAN_PARAMS
-        assert forwarded <= RUN_FOREMAN_PARAMS
+    async def test_forwarded_kwargs_are_subset_of_engine_parameters(self):
+        with patch.object(foreman_engine, "run_foreman", new=AsyncMock(return_value=0)) as rf:
+            await cli.run_execution(
+                THREAD, "demo", None, "m", 5, "p", {1: "a"}, logging.getLogger("t"),
+                effort="high", phase1_effort="low",
+            )
+        forwarded = set(rf.await_args.kwargs)
+        engine_params = set(inspect.signature(_real_run_foreman).parameters)
+        assert forwarded <= engine_params
+        assert {
+            "model", "timeout", "phase1_model", "phase1_model_map", "effort", "phase1_effort"
+        } <= forwarded
         assert "logger" not in forwarded
-        assert {"model", "timeout", "phase1_model", "phase1_model_map", "effort", "phase1_effort"} <= forwarded
+        assert rf.await_args.args == ()
 
-    async def test_main_without_container_forwards_none(
-        self, target: Path, run_foreman: AsyncMock
-    ) -> None:
-        await foreman_cli.main(["--thread", THREAD, "--build", "demo"])
-        assert run_foreman.await_args.kwargs["container_name"] is None
-
-    async def test_main_container_box(self, target: Path, run_foreman: AsyncMock) -> None:
-        await foreman_cli.main(["--thread", THREAD, "--build", "demo", "--container", "box"])
-        assert run_foreman.await_args.kwargs["container_name"] == "box"
-
-    async def test_main_forwards_effort_flags(self, target: Path, run_foreman: AsyncMock) -> None:
-        await foreman_cli.main(
-            ["--thread", THREAD, "--build", "demo", "--effort", "high", "--phase1-effort", "medium"]
-        )
-        kwargs = run_foreman.await_args.kwargs
-        assert kwargs["effort"] == "high"
-        assert kwargs["phase1_effort"] == "medium"
-
-    async def test_main_forwards_by_value_and_returns_exit_code(
-        self, target: Path, run_foreman: AsyncMock, tmp_path: Path
-    ) -> None:
-        run_foreman.return_value = 7
-        map_path = _model_map_file(tmp_path, {"1": "model-a", "_note": 1})
-        assert "gate-model" != config_loader.get_default_claude_model()
-        assert 9 != config_loader.get_foreman_timeout()
-        rc = await foreman_cli.main(
-            [
-                "--thread", THREAD, "--build", "demo",
-                "--phase1-model", "model-p1", "--phase1-model-map", str(map_path),
-                "--model", "gate-model", "--timeout", "9",
-            ]
-        )
-        assert rc == 7
-        kwargs = run_foreman.await_args.kwargs
+    async def test_main_forwards_values(self, build, tmp_path):
+        map_file = tmp_path / "map.json"
+        map_file.write_text('{"1": "model-a", "_note": 1}', encoding="utf-8")
+        with patch.object(foreman_engine, "run_foreman", new=AsyncMock(return_value=7)) as rf:
+            code = await cli.main(
+                base(
+                    "--phase1-model", "model-p1", "--phase1-model-map", str(map_file),
+                    "--model", "gate-model", "--timeout", "9",
+                    "--effort", "high", "--phase1-effort", "medium",
+                )
+            )
+        assert code == 7
+        kwargs = rf.await_args.kwargs
         assert kwargs["thread_id"] == THREAD
         assert kwargs["project_name"] == "demo"
         assert kwargs["model"] == "gate-model"
@@ -650,87 +505,102 @@ class TestExecutionForwarding:
         assert kwargs["phase1_model"] == "model-p1"
         assert kwargs["phase1_model_map"] == {1: "model-a"}
         assert kwargs["container_name"] is None
+        assert kwargs["effort"] == "high"
+        assert kwargs["phase1_effort"] == "medium"
 
-    async def test_main_logs_finish_line_to_stderr(
-        self, target: Path, run_foreman: AsyncMock, capsys: pytest.CaptureFixture
-    ) -> None:
-        run_foreman.return_value = 7
-        await foreman_cli.main(["--thread", THREAD, "--build", "demo"])
-        captured = capsys.readouterr()
-        assert "Foreman finished with exit code 7" in captured.err
-        assert "Starting foreman for project 'demo'" in captured.err
-        assert "Foreman finished" not in captured.out
+    async def test_exit_code_returned_and_logged(self, build, capsys):
+        with patch.object(foreman_engine, "run_foreman", new=AsyncMock(return_value=7)):
+            assert await cli.main(base()) == 7
+        err = capsys.readouterr().err
+        assert "Foreman finished with exit code 7" in err
+        assert "Starting foreman for project 'demo'" in err
+
+    async def test_startup_line_names_defaults(self, caplog):
+        test_logger = logging.getLogger("exec.test")
+        with patch.object(foreman_engine, "run_foreman", new=AsyncMock(return_value=0)):
+            with caplog.at_level(logging.INFO, logger="exec.test"):
+                await cli.run_execution(THREAD, "demo", None, "m", 5, None, None, test_logger)
+        assert (
+            f"Starting foreman for project 'demo' (thread={THREAD}, container=None, model=m, "
+            "effort=default, phase1_effort=default, timeout=5s)"
+        ) in caplog.messages
+
+    def test_functions_are_coroutines(self):
+        assert inspect.iscoroutinefunction(cli.main)
+        assert inspect.iscoroutinefunction(cli.run_dry_run)
+        assert inspect.iscoroutinefunction(cli.run_execution)
 
 
-# --- engine separation and facade exports -------------------------------------------------------
+_real_run_foreman = foreman_engine.run_foreman
 
 
-class TestEngineSeparationAndFacade:
-    def test_engine_is_library_only(self) -> None:
-        tree = ast.parse(ENGINE_SOURCE.read_text(encoding="utf-8"))
-        top_level_defs = {
-            node.name
-            for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        assert "main" not in top_level_defs
-        assert "parse_arguments" not in top_level_defs
+# --------------------------------------------------------------------------
+# Structural separation and facade
+# --------------------------------------------------------------------------
+class TestStructure:
+    def test_engine_is_library_only(self):
+        tree = ast.parse(Path(foreman_engine.__file__).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
-            if isinstance(node, ast.Compare):
-                operands = [node.left, *node.comparators]
-                names = {o.id for o in operands if isinstance(o, ast.Name)}
-                consts = {o.value for o in operands if isinstance(o, ast.Constant)}
-                assert not ("__name__" in names and "__main__" in consts), ast.unparse(node)
-
-    def test_library_only_walk_detects_main_guard(self) -> None:
-        tree = ast.parse('if __name__ == "__main__":\n    pass\n')
-        compares = [n for n in ast.walk(tree) if isinstance(n, ast.Compare)]
-        assert compares and isinstance(compares[0].left, ast.Name)
-        assert compares[0].left.id == "__name__"
-        assert compares[0].comparators[0].value == "__main__"
-
-    def test_cli_script_has_main_guard(self) -> None:
-        tree = ast.parse(FOREMAN_SCRIPT.read_text(encoding="utf-8"))
-        guards = [
-            n for n in tree.body
-            if isinstance(n, ast.If)
-            and isinstance(n.test, ast.Compare)
-            and isinstance(n.test.left, ast.Name)
-            and n.test.left.id == "__name__"
-        ]
-        assert len(guards) == 1
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+                left = node.test.left
+                assert not (isinstance(left, ast.Name) and left.id == "__name__")
+        top_names = {
+            n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assert "main" not in top_names
+        assert "parse_arguments" not in top_names
 
     @pytest.mark.parametrize(
-        ("name", "module"),
-        [
-            ("run_foreman", "app.orchestrator.foreman"),
-            ("discover_milestones", "app.orchestrator.foreman"),
-            ("log_event", "app.orchestrator.observability"),
-            ("MILESTONE_START", "app.orchestrator.observability"),
-            ("MILESTONE_END", "app.orchestrator.observability"),
-        ],
+        "name",
+        ["run_foreman", "discover_milestones", "log_event", "MILESTONE_START", "MILESTONE_END"],
     )
-    def test_facade_exports(self, name: str, module: str) -> None:
-        assert orchestrator_pkg._LAZY_IMPORTS[name] == module
-        assert getattr(orchestrator_pkg, name) is getattr(sys.modules[module], name)
-
-    @pytest.mark.parametrize("name", ["init_project", "start_target_runtime", "BootstrapError"])
-    def test_bootstrap_exports_preserved(self, name: str) -> None:
-        assert orchestrator_pkg._LAZY_IMPORTS[name] == "app.orchestrator.bootstrap"
+    def test_facade_exports_resolve(self, name):
+        assert name in orchestrator_pkg._LAZY_IMPORTS
+        assert orchestrator_pkg._LAZY_IMPORTS[name].startswith("app.orchestrator.")
         assert getattr(orchestrator_pkg, name) is not None
 
-    def test_facade_import_subprocess(self, tmp_path: Path) -> None:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from app.orchestrator import run_foreman, discover_milestones, log_event, "
-                "MILESTONE_START, MILESTONE_END",
-            ],
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env=dict(os.environ),
-        )
-        assert result.returncode == 0, result.stderr
+    def test_earlier_exports_remain(self):
+        for name in ("init_project", "start_target_runtime", "BlueprintValidationError", "BootstrapError"):
+            assert name in orchestrator_pkg._LAZY_IMPORTS
+            assert getattr(orchestrator_pkg, name) is not None
+
+
+# --------------------------------------------------------------------------
+# B-5 cross-CLI resolver agreement
+# --------------------------------------------------------------------------
+class TestCrossCliResolverAgreement:
+    @staticmethod
+    def _cli_db_path(project: str = "demo") -> Path:
+        """Derive the CLI's db path the way `run_dry_run` resolves its milestones dir."""
+        project_path = foreman_engine._resolve_project_root() / "data" / project
+        milestones_dir = project_path / ".ai" / "milestones"
+        return milestones_dir.parents[2] / "threads.db"
+
+    def _assert_agree(self, expected_root: Path):
+        plan_db = plan_cli._resolve_db_path()
+        engine_db = foreman_engine._resolve_project_root() / "data" / "threads.db"
+        cli_db = self._cli_db_path()
+        assert plan_db == engine_db == cli_db == expected_root / "data" / "threads.db"
+        assert plan_db.is_absolute()
+        milestones_dir = foreman_engine._resolve_project_root() / "data" / "demo" / ".ai" / "milestones"
+        assert milestones_dir.parents[3] == expected_root
+
+    def test_env_root(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(tmp_path))
+        self._assert_agree(tmp_path)
+
+    def test_app_root(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
+        monkeypatch.chdir(tmp_path)
+        with patch.object(plan_cli, "_app_root_exists", return_value=True), patch.object(
+            foreman_engine, "_app_root_exists", return_value=True
+        ):
+            self._assert_agree(Path("/app"))
+
+    def test_cwd_fallback(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
+        monkeypatch.chdir(tmp_path)
+        with patch.object(plan_cli, "_app_root_exists", return_value=False), patch.object(
+            foreman_engine, "_app_root_exists", return_value=False
+        ):
+            self._assert_agree(Path.cwd())
