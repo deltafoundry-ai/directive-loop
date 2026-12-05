@@ -1,6 +1,6 @@
 [project]
 name = "directive-loop"
-version = "3.1.0"
+version = "3.2.0"
 description = "Generated project from Epoch Framework"
 authors = [{ name = "Framework Architect" }]
 requires-python = ">=3.13,<3.14"

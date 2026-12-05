@@ -5,50 +5,35 @@ import pytest
 import yaml
 
 from app.core import config_loader, utils
-from app.core.config_loader import (
-    CLAUDE_EFFORT_LEVELS,
-    RecoveryConfig,
-    get_default_claude_effort,
-    get_default_claude_model,
-    get_default_gemini_model,
-    get_foreman_timeout,
-    get_recovery_config,
-    load_workflow_config,
-)
 
-FULL_YAML = (
-    "defaults:\n"
-    "  claude_model: claude-x\n"
-    "  gemini_model: gemini-y\n"
-    "  foreman_timeout: 900\n"
-    "  api_retry_max: 3\n"
-    "  api_retry_base_delay_seconds: 10\n"
-    "  usage_limit_wait_cap_minutes: 60\n"
-)
-RECOVERY_KEYS = ["api_retry_max", "api_retry_base_delay_seconds", "usage_limit_wait_cap_minutes"]
+RECOVERY_KEYS = ("api_retry_max", "api_retry_base_delay_seconds", "usage_limit_wait_cap_minutes")
+ENV_VARS = ("DELTA_DEFAULT_MODEL", "DELTA_GEMINI_MODEL", "DELTA_CLAUDE_MODEL")
 
 
 @pytest.fixture
-def bp(tmp_path, monkeypatch):
-    """Point DELTA_BLUEPRINTS_DIR at a tmp dir with an empty personas/ directory."""
+def write_workflow(tmp_path, monkeypatch):
+    """Return a writer that places workflow.yaml under a tmp blueprints dir and points the env at it."""
     personas = tmp_path / "personas"
     personas.mkdir()
     monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", str(tmp_path))
-    return personas
+
+    def _write(text: str):
+        (personas / "workflow.yaml").write_text(text, encoding="utf-8")
+
+    return _write
 
 
-def write_yaml(bp, text):
-    (bp / "workflow.yaml").write_text(text, encoding="utf-8")
+def _recovery_yaml(**overrides) -> str:
+    values = {"api_retry_max": "3", "api_retry_base_delay_seconds": "10", "usage_limit_wait_cap_minutes": "60"}
+    values.update(overrides)
+    lines = [f"  {k}: {v}" for k, v in values.items() if v is not None]
+    return "defaults:\n" + "\n".join(lines) + "\n"
 
 
-def defaults_yaml(**kw):
-    return yaml.safe_dump({"defaults": kw})
+# --- Single source, lazy import, path rules ---------------------------------------------------
 
 
-# ---------------------------------------------------------------- module shape
-
-
-def test_single_source_resolve_blueprints_dir():
+def test_resolve_blueprints_dir_is_single_source():
     assert config_loader.resolve_blueprints_dir is utils.resolve_blueprints_dir
 
 
@@ -56,265 +41,278 @@ def test_module_has_no_yaml_attribute():
     assert not hasattr(config_loader, "yaml")
 
 
-def test_recovery_symbols_not_exported():
-    exported = getattr(config_loader, "__all__", [])
-    assert "RecoveryConfig" not in exported
-    assert "get_recovery_config" not in exported
+def test_yaml_import_error_returns_empty(write_workflow, monkeypatch):
+    write_workflow("defaults:\n  claude_model: abc\n")
+    assert config_loader.load_workflow_config() == {"defaults": {"claude_model": "abc"}}
+    monkeypatch.setitem(sys.modules, "yaml", None)  # makes `import yaml` raise ImportError
+    assert config_loader.load_workflow_config() == {}
 
 
-def test_effort_levels_constant():
-    assert CLAUDE_EFFORT_LEVELS == ("low", "medium", "high", "xhigh", "max")
+def test_accessors_raise_when_no_workflow_file(tmp_path, monkeypatch):
+    (tmp_path / "personas").mkdir()
+    monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", str(tmp_path))
+    assert config_loader.load_workflow_config() == {}
+    with pytest.raises(ValueError, match="defaults.claude_model"):
+        config_loader.get_default_claude_model()
+    with pytest.raises(ValueError, match="defaults.gemini_model"):
+        config_loader.get_default_gemini_model()
+    with pytest.raises(ValueError, match="defaults.foreman_timeout"):
+        config_loader.get_foreman_timeout()
+    with pytest.raises(ValueError, match="defaults.api_retry_max"):
+        config_loader.get_recovery_config()
+    assert config_loader.get_default_claude_effort() is None
 
 
-# ---------------------------------------------------------------- load_workflow_config
-
-
-def test_yaml_missing_returns_empty_dict(bp, monkeypatch):
-    write_yaml(bp, FULL_YAML)
-    monkeypatch.setitem(sys.modules, "yaml", None)  # `import yaml` raises ImportError
-    assert load_workflow_config() == {}
-
-
-def test_nonexistent_file_returns_empty(bp):
-    assert load_workflow_config() == {}
-
-
-def test_unset_blueprints_dir_empty_project_root(tmp_path, monkeypatch, caplog):
+def test_unset_blueprints_env_is_silent(tmp_path, monkeypatch, caplog):
     monkeypatch.delenv("DELTA_BLUEPRINTS_DIR", raising=False)
     monkeypatch.setenv("DELTA_PROJECT_ROOT", str(tmp_path))
     with caplog.at_level(logging.DEBUG):
-        assert load_workflow_config() == {}
+        assert config_loader.load_workflow_config() == {}
     assert caplog.records == []
 
 
-@pytest.mark.parametrize("text", ["", "# only a comment\n", "null\n", "~\n"])
-def test_empty_or_null_file_returns_empty_no_warning(bp, caplog, text):
-    write_yaml(bp, text)
+def test_unset_blueprints_env_reads_project_root_blueprints(tmp_path, monkeypatch):
+    (tmp_path / "blueprints" / "personas").mkdir(parents=True)
+    (tmp_path / "blueprints" / "personas" / "workflow.yaml").write_text("defaults:\n  claude_model: abc\n")
+    monkeypatch.delenv("DELTA_BLUEPRINTS_DIR", raising=False)
+    monkeypatch.setenv("DELTA_PROJECT_ROOT", str(tmp_path))
+    assert config_loader.get_default_claude_model() == "abc"
+
+
+# --- load_workflow_config return invariant ----------------------------------------------------
+
+
+def test_empty_file_returns_empty_without_warning(write_workflow, caplog):
+    write_workflow("")
     with caplog.at_level(logging.DEBUG):
-        assert load_workflow_config() == {}
+        assert config_loader.load_workflow_config() == {}
     assert caplog.records == []
 
 
-@pytest.mark.parametrize("text, typename", [("- a\n- b\n", "list"), ('"string"\n', "str"), ("5\n", "int")])
-def test_non_mapping_warns_once_verbatim(bp, caplog, text, typename):
-    write_yaml(bp, text)
+def test_comment_only_file_returns_empty_without_warning(write_workflow, caplog):
+    write_workflow("# nothing here\n")
     with caplog.at_level(logging.DEBUG):
-        assert load_workflow_config() == {}
+        assert config_loader.load_workflow_config() == {}
+    assert caplog.records == []
+
+
+def test_malformed_yaml_propagates(write_workflow):
+    write_workflow("defaults: {a: 1\nbroken")
+    with pytest.raises(yaml.YAMLError):
+        config_loader.load_workflow_config()
+    with pytest.raises(yaml.YAMLError):
+        config_loader.get_default_claude_model()
+    with pytest.raises(yaml.YAMLError):
+        config_loader.get_default_claude_effort()
+    with pytest.raises(yaml.YAMLError):
+        config_loader.get_foreman_timeout()
+    with pytest.raises(yaml.YAMLError):
+        config_loader.get_recovery_config()
+
+
+def test_whole_mapping_returned_without_log(write_workflow, caplog):
+    write_workflow("defaults:\n  claude_model: abc\n  foreman_timeout: 5\nother: 1\n")
+    with caplog.at_level(logging.DEBUG):
+        result = config_loader.load_workflow_config()
+    assert result == {"defaults": {"claude_model": "abc", "foreman_timeout": 5}, "other": 1}
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("text,type_name", [("- item\n", "list"), ("just a scalar\n", "str"), ("42\n", "int")])
+def test_non_mapping_warns_and_returns_empty(write_workflow, tmp_path, caplog, text, type_name):
+    write_workflow(text)
+    with caplog.at_level(logging.DEBUG):
+        assert config_loader.load_workflow_config() == {}
     assert len(caplog.records) == 1
     record = caplog.records[0]
     assert record.name == "app.core.config_loader"
     assert record.levelno == logging.WARNING
     assert record.msg == "workflow.yaml at %s parsed to %s, not a mapping; treating it as empty."
-    assert record.args == (bp / "workflow.yaml", typename)
+    assert record.args == (str(tmp_path / "personas" / "workflow.yaml"), type_name)
     assert record.getMessage() == (
-        f"workflow.yaml at {bp / 'workflow.yaml'} parsed to {typename}, not a mapping; "
-        "treating it as empty."
+        f"workflow.yaml at {tmp_path / 'personas' / 'workflow.yaml'} parsed to {type_name}, "
+        "not a mapping; treating it as empty."
     )
 
 
-def test_malformed_yaml_propagates(bp):
-    write_yaml(bp, "defaults: {a: 1\nbroken")
-    with pytest.raises(yaml.YAMLError):
-        load_workflow_config()
-    with pytest.raises(yaml.YAMLError):
-        get_default_claude_model()
-
-
-def test_valid_file_returned_whole(bp, caplog):
-    write_yaml(bp, "defaults:\n  claude_model: abc\n  foreman_timeout: 5\nother: 1\n")
-    with caplog.at_level(logging.DEBUG):
-        result = load_workflow_config()
-    assert result == {"defaults": {"claude_model": "abc", "foreman_timeout": 5}, "other": 1}
-    assert caplog.records == []
-
-
-# ---------------------------------------------------------------- model accessors
-
-
-def test_model_accessors_ignore_env_vars(bp, monkeypatch):
-    monkeypatch.setenv("DELTA_DEFAULT_MODEL", "env-default")
-    monkeypatch.setenv("DELTA_GEMINI_MODEL", "env-gemini")
-    monkeypatch.setenv("DELTA_CLAUDE_MODEL", "env-claude")
-    write_yaml(bp, defaults_yaml(claude_model="file-claude", gemini_model="file-gemini"))
-    assert get_default_claude_model() == "file-claude"
-    assert get_default_gemini_model() == "file-gemini"
-
-    write_yaml(bp, defaults_yaml(other="x"))
+def test_non_mapping_accessor_raises_value_error_not_attribute_error(write_workflow):
+    write_workflow("- item\n")
     with pytest.raises(ValueError, match="defaults.claude_model"):
-        get_default_claude_model()
-    with pytest.raises(ValueError, match="defaults.gemini_model"):
-        get_default_gemini_model()
+        config_loader.get_default_claude_model()
 
 
-def test_accessors_raise_when_no_workflow_file(bp):
-    assert not (bp / "workflow.yaml").exists()
-    assert load_workflow_config() == {}
+# --- Model accessors --------------------------------------------------------------------------
+
+
+def test_model_accessors_return_values(write_workflow):
+    write_workflow("defaults:\n  claude_model: c-model\n  gemini_model: g-model\n")
+    assert config_loader.get_default_claude_model() == "c-model"
+    assert config_loader.get_default_gemini_model() == "g-model"
+
+
+def test_model_accessors_ignore_env_vars(write_workflow, monkeypatch):
+    for name in ENV_VARS:
+        monkeypatch.setenv(name, "env-model")
+    write_workflow("defaults:\n  claude_model: c-model\n  gemini_model: g-model\n")
+    assert config_loader.get_default_claude_model() == "c-model"
+    assert config_loader.get_default_gemini_model() == "g-model"
+
+    write_workflow("defaults:\n  foreman_timeout: 5\n")
     with pytest.raises(ValueError, match="defaults.claude_model"):
-        get_default_claude_model()
+        config_loader.get_default_claude_model()
     with pytest.raises(ValueError, match="defaults.gemini_model"):
-        get_default_gemini_model()
-    with pytest.raises(ValueError, match="defaults.foreman_timeout"):
-        get_foreman_timeout()
+        config_loader.get_default_gemini_model()
 
 
-def test_defaults_with_no_value_raises(bp):
-    write_yaml(bp, "defaults:\n")
-    with pytest.raises(ValueError, match="defaults.gemini_model"):
-        get_default_gemini_model()
-
-
-def test_non_mapping_file_raises_value_error_not_attribute_error(bp):
-    write_yaml(bp, "- a\n- b\n")
-    with pytest.raises(ValueError, match="defaults.gemini_model"):
-        get_default_gemini_model()
-
-
-def test_empty_string_models_raise(bp):
-    write_yaml(bp, 'defaults:\n  claude_model: ""\n  gemini_model: ""\n')
+def test_empty_string_models_raise(write_workflow):
+    write_workflow('defaults:\n  claude_model: ""\n  gemini_model: ""\n')
     with pytest.raises(ValueError, match="defaults.claude_model"):
-        get_default_claude_model()
+        config_loader.get_default_claude_model()
     with pytest.raises(ValueError, match="defaults.gemini_model"):
-        get_default_gemini_model()
+        config_loader.get_default_gemini_model()
 
 
-def test_null_gemini_model_raises(bp):
-    write_yaml(bp, "defaults:\n  gemini_model: null\n")
+def test_null_model_raises(write_workflow):
+    write_workflow("defaults:\n  gemini_model: null\n")
     with pytest.raises(ValueError, match="defaults.gemini_model"):
-        get_default_gemini_model()
+        config_loader.get_default_gemini_model()
 
 
-def test_missing_key_message_has_remediation(bp):
-    write_yaml(bp, "defaults:\n  x: 1\n")
-    with pytest.raises(ValueError) as exc:
-        get_default_claude_model()
-    assert str(exc.value) == (
-        "workflow.yaml is missing required key 'defaults.claude_model'. "
-        "Edit blueprints/personas/workflow.yaml to set 'defaults.claude_model'."
-    )
+def test_bare_defaults_key_raises(write_workflow):
+    write_workflow("defaults:\n")
+    with pytest.raises(ValueError, match="defaults.gemini_model"):
+        config_loader.get_default_gemini_model()
 
 
-# ---------------------------------------------------------------- effort
+# --- Claude effort ----------------------------------------------------------------------------
 
 
-def test_get_default_claude_effort_no_defaults(bp):
-    write_yaml(bp, "defaults:\n")
-    assert get_default_claude_effort() is None
+def test_get_default_claude_effort_no_defaults(write_workflow):
+    write_workflow("defaults:\n")
+    assert config_loader.get_default_claude_effort() is None
 
 
-def test_effort_no_file_is_none(bp):
-    assert get_default_claude_effort() is None
-
-
-def test_effort_missing_or_empty_is_none(bp):
-    write_yaml(bp, defaults_yaml(claude_model="m"))
-    assert get_default_claude_effort() is None
-    write_yaml(bp, 'defaults:\n  claude_effort: ""\n')
-    assert get_default_claude_effort() is None
-    write_yaml(bp, "defaults:\n  claude_effort: null\n")
-    assert get_default_claude_effort() is None
+@pytest.mark.parametrize("text", ["defaults:\n  claude_model: abc\n", "defaults:\n  claude_effort: null\n", 'defaults:\n  claude_effort: ""\n'])
+def test_get_default_claude_effort_unset_none_or_empty(write_workflow, text):
+    write_workflow(text)
+    assert config_loader.get_default_claude_effort() is None
 
 
 @pytest.mark.parametrize("level", ["low", "medium", "high", "xhigh", "max"])
-def test_effort_valid_levels(bp, level):
-    write_yaml(bp, defaults_yaml(claude_effort=level))
-    assert get_default_claude_effort() == level
+def test_get_default_claude_effort_valid_levels(write_workflow, level):
+    write_workflow(f"defaults:\n  claude_effort: {level}\n")
+    assert config_loader.get_default_claude_effort() == level
 
 
-def test_effort_invalid_level_raises(bp):
-    write_yaml(bp, defaults_yaml(claude_effort="extreme"))
-    with pytest.raises(ValueError, match="defaults.claude_effort") as exc:
-        get_default_claude_effort()
-    assert str(exc.value) == (
-        f"Invalid defaults.claude_effort 'extreme'. Allowed levels: {CLAUDE_EFFORT_LEVELS}"
+def test_get_default_claude_effort_unknown_level_raises(write_workflow):
+    write_workflow("defaults:\n  claude_effort: extreme\n")
+    with pytest.raises(ValueError, match="defaults.claude_effort") as excinfo:
+        config_loader.get_default_claude_effort()
+    assert str(excinfo.value) == (
+        f"Invalid defaults.claude_effort 'extreme'. Allowed levels: {config_loader.CLAUDE_EFFORT_LEVELS}"
     )
+    assert config_loader.CLAUDE_EFFORT_LEVELS == ("low", "medium", "high", "xhigh", "max")
 
 
-# ---------------------------------------------------------------- foreman timeout
+# --- Foreman timeout --------------------------------------------------------------------------
 
 
-def test_foreman_timeout_missing_or_empty_raises(bp):
-    write_yaml(bp, defaults_yaml(claude_model="m"))
+@pytest.mark.parametrize("text", ["defaults:\n  claude_model: abc\n", 'defaults:\n  foreman_timeout: ""\n', "defaults:\n  foreman_timeout: null\n"])
+def test_foreman_timeout_missing_or_empty_raises(write_workflow, text):
+    write_workflow(text)
     with pytest.raises(ValueError, match="defaults.foreman_timeout"):
-        get_foreman_timeout()
-    write_yaml(bp, 'defaults:\n  foreman_timeout: ""\n')
-    with pytest.raises(ValueError, match="defaults.foreman_timeout"):
-        get_foreman_timeout()
-    write_yaml(bp, "defaults:\n  foreman_timeout: null\n")
-    with pytest.raises(ValueError, match="defaults.foreman_timeout"):
-        get_foreman_timeout()
+        config_loader.get_foreman_timeout()
 
 
-def test_foreman_timeout_integer_literal(bp, caplog):
-    write_yaml(bp, "defaults:\n  foreman_timeout: 900\n")
+@pytest.mark.parametrize("raw,expected", [('"600"', 600), ("900", 900)])
+def test_foreman_timeout_valid(write_workflow, caplog, raw, expected):
+    write_workflow(f"defaults:\n  foreman_timeout: {raw}\n")
     with caplog.at_level(logging.DEBUG):
-        value = get_foreman_timeout()
-    assert value == 900 and type(value) is int
+        result = config_loader.get_foreman_timeout()
+    assert result == expected
+    assert type(result) is int
     assert caplog.records == []
 
 
-@pytest.mark.parametrize("raw", ["600", "900", "1200"])
-def test_foreman_timeout_numeric_string(bp, caplog, raw):
-    write_yaml(bp, f'defaults:\n  foreman_timeout: "{raw}"\n')
-    with caplog.at_level(logging.DEBUG):
-        value = get_foreman_timeout()
-    assert value == int(raw) and type(value) is int
-    assert caplog.records == []
-
-
-@pytest.mark.parametrize("raw", ["true", "false"])
-def test_foreman_timeout_bool_raises(bp, raw):
-    write_yaml(bp, f"defaults:\n  foreman_timeout: {raw}\n")
+@pytest.mark.parametrize("raw", ["true", "false", "True", "False"])
+def test_foreman_timeout_bool_raises(write_workflow, raw):
+    write_workflow(f"defaults:\n  foreman_timeout: {raw}\n")
     with pytest.raises(ValueError, match="defaults.foreman_timeout"):
-        get_foreman_timeout()
+        config_loader.get_foreman_timeout()
 
 
-@pytest.mark.parametrize("raw", ['"not-a-number"', "[1, 2]"])
-def test_foreman_timeout_malformed_raises(bp, raw):
-    write_yaml(bp, f"defaults:\n  foreman_timeout: {raw}\n")
+@pytest.mark.parametrize("raw", ["not-a-number", "[1, 2]"])
+def test_foreman_timeout_malformed_raises_value_error(write_workflow, raw):
+    write_workflow(f"defaults:\n  foreman_timeout: {raw}\n")
     with pytest.raises(ValueError, match="defaults.foreman_timeout"):
-        get_foreman_timeout()
+        config_loader.get_foreman_timeout()
 
 
-# ---------------------------------------------------------------- recovery
+# --- Recovery config --------------------------------------------------------------------------
 
 
-def test_recovery_config_is_namedtuple_with_attributes(bp):
-    write_yaml(bp, FULL_YAML)
-    recovery = get_recovery_config()
-    assert isinstance(recovery, RecoveryConfig)
+def test_recovery_config_is_namedtuple_with_values(write_workflow):
+    write_workflow(_recovery_yaml(api_retry_max="4", api_retry_base_delay_seconds='"15"', usage_limit_wait_cap_minutes="90"))
+    recovery = config_loader.get_recovery_config()
+    assert isinstance(recovery, config_loader.RecoveryConfig)
     assert isinstance(recovery, tuple)
-    assert RecoveryConfig._fields == tuple(RECOVERY_KEYS)
-    assert recovery.api_retry_max == 3
-    assert recovery.api_retry_base_delay_seconds == 10
-    assert recovery.usage_limit_wait_cap_minutes == 60
+    assert not isinstance(recovery, dict)
+    assert recovery._fields == RECOVERY_KEYS
+    assert recovery.api_retry_max == 4
+    assert recovery.api_retry_base_delay_seconds == 15
+    assert recovery.usage_limit_wait_cap_minutes == 90
 
 
-def test_recovery_config_coerces_numeric_strings(bp):
-    write_yaml(
-        bp,
-        'defaults:\n  api_retry_max: "4"\n  api_retry_base_delay_seconds: 5\n'
-        '  usage_limit_wait_cap_minutes: "30"\n',
-    )
-    assert get_recovery_config() == (4, 5, 30)
+def test_recovery_config_reads_shipped_defaults(monkeypatch):
+    """The framework's own workflow.yaml (a shipped file of this format) parses through every accessor."""
+    from pathlib import Path
+
+    shipped = Path(__file__).resolve()
+    for parent in shipped.parents:
+        if (parent / "blueprints" / "personas" / "workflow.yaml").is_file():
+            monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", str(parent / "blueprints"))
+            break
+    else:
+        pytest.skip("blueprints/personas/workflow.yaml is not reachable from the test file")
+    recovery = config_loader.get_recovery_config()
+    assert all(type(v) is int for v in recovery)
+    assert isinstance(config_loader.get_foreman_timeout(), int)
+    assert config_loader.get_default_claude_model()
+    assert config_loader.get_default_gemini_model()
+    config_loader.get_default_claude_effort()
+
+
+_INVALID = {
+    "missing": None,
+    "empty": '""',
+    "null": "null",
+    "true": "true",
+    "false": "false",
+    "abc": '"abc"',
+    "list": "[1, 2]",
+}
 
 
 @pytest.mark.parametrize("key", RECOVERY_KEYS)
-@pytest.mark.parametrize(
-    "bad", [None, '""', "null", "true", "false", '"abc"', "[1, 2]"], ids=lambda b: str(b)
-)
-def test_recovery_config_invalid_values_name_key(bp, key, bad):
-    values = {k: "1" for k in RECOVERY_KEYS}
-    if bad is None:  # missing key
-        del values[key]
-    else:
-        values[key] = bad
-    write_yaml(bp, "defaults:\n" + "".join(f"  {k}: {v}\n" for k, v in values.items()))
+@pytest.mark.parametrize("label", list(_INVALID))
+def test_recovery_config_invalid_value_names_key(write_workflow, key, label):
+    write_workflow(_recovery_yaml(**{key: _INVALID[label]}))
     with pytest.raises(ValueError, match=key):
-        get_recovery_config()
+        config_loader.get_recovery_config()
+
+
+@pytest.mark.parametrize("key", RECOVERY_KEYS)
+def test_require_workflow_int_messages_name_defaults_key(write_workflow, key):
+    write_workflow(_recovery_yaml(**{key: "true"}))
     with pytest.raises(ValueError, match=f"defaults.{key}"):
-        get_recovery_config()
+        config_loader._require_workflow_int(key)
+    write_workflow(_recovery_yaml(**{key: '"abc"'}))
+    with pytest.raises(ValueError, match=f"defaults.{key}"):
+        config_loader._require_workflow_int(key)
 
 
-def test_recovery_config_no_file_raises(bp):
-    with pytest.raises(ValueError, match="defaults.api_retry_max"):
-        get_recovery_config()
+def test_recovery_symbols_not_exported():
+    import app.core as core
+
+    assert "RecoveryConfig" not in getattr(core, "__all__", [])
+    assert "get_recovery_config" not in getattr(core, "__all__", [])

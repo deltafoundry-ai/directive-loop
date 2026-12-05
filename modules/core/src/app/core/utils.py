@@ -1,14 +1,11 @@
-"""Shared path-resolution utilities."""
+"""Shared utilities: project-root and blueprints-directory resolution."""
 import os
 import re
 from pathlib import Path
 
-_OPENING_FENCE = re.compile(r"^```(?:markdown)?\n")
-_CLOSING_FENCE = re.compile(r"\n```\s*\Z")
-
 
 def resolve_project_root() -> Path:
-    """Return DELTA_PROJECT_ROOT if set and non-empty, else the current working directory."""
+    """Return DELTA_PROJECT_ROOT if set and non-empty, else the cwd."""
     override = os.environ.get("DELTA_PROJECT_ROOT")
     if override:
         return Path(override)
@@ -16,20 +13,19 @@ def resolve_project_root() -> Path:
 
 
 def resolve_blueprints_dir() -> Path:
-    """Return DELTA_BLUEPRINTS_DIR if set and non-empty, else <project root>/blueprints."""
+    """Return DELTA_BLUEPRINTS_DIR if set and non-empty, else <project_root>/blueprints."""
     override = os.environ.get("DELTA_BLUEPRINTS_DIR")
     if override:
         return Path(override)
     return resolve_project_root() / "blueprints"
 
 
-def strip_markdown_fences(text: str) -> str:
-    """Strip the outermost Markdown code fence from an LLM response.
+_OPENING_FENCE = re.compile(r"^```(?:markdown)?\n")
+_CLOSING_FENCE = re.compile(r"\n```\s*\Z")
 
-    Strips only when the text begins with an opening fence line (``` or ```markdown
-    followed directly by a newline) AND ends with a closing fence line. If either
-    anchor is absent the input is returned unchanged. Interior fences are preserved.
-    """
+
+def strip_markdown_fences(text: str) -> str:
+    """Strip an outermost line-anchored Markdown fence pair; return ``text`` unchanged otherwise."""
     opening = _OPENING_FENCE.match(text)
     if opening is None:
         return text

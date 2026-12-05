@@ -50,8 +50,10 @@ amending directives or reviewing builds, unless the operator asks.
   tree. `docker compose exec` is unaffected.
 - **Networking inside the container:** use `127.0.0.1`, never `localhost`; use Docker service
   names between containers; always set explicit timeouts.
-- **The shell guard.** `.claude/guard_shell.py` blocks host Python and shell writes into this
-  tree. It is off only for a session started with `DELTA_SHELL_GUARD=off` in its environment.
+- **The shell guard.** `.claude/guard_shell.py` blocks host Python, and a command that would wait
+  on standard input with nothing to read, such as `cat > file` with no heredoc. A shell write is
+  allowed: the event log records each file a command writes by name, in the Bash call's `writes`.
+  The guard is off only for a session started with `DELTA_SHELL_GUARD=off` in its environment.
   `deltactl session` sets it for the parent roles (architect, reviewer).
   Without the console, start a parent role as `DELTA_SHELL_GUARD=off claude …`. The coding agent
   and the Integration Engineer run guarded, and neither the console nor the Foreman passes the

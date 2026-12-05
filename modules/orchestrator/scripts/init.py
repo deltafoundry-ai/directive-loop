@@ -1,8 +1,5 @@
-"""Operator-facing project initialization CLI.
+"""Orchestrator initialization CLI: scaffold a target project and start its runtime."""
 
-Creates ``data/<name>`` from a scaffold template and, unless ``--no-runtime``
-is given, starts the target's container runtime.
-"""
 import argparse
 import asyncio
 import logging
@@ -14,7 +11,7 @@ logger = logging.getLogger("scripts.init")
 
 
 def setup_logging() -> None:
-    """Configure process-wide logging (the only place it is configured)."""
+    """Configure process-wide logging for the CLI."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -22,32 +19,26 @@ def setup_logging() -> None:
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the CLI arguments; ``None`` reads ``sys.argv[1:]``."""
-    parser = argparse.ArgumentParser(
-        description="Initialize a new project from a scaffold template."
-    )
-    parser.add_argument("--name", required=True, help="Target project name.")
+    """Parse the CLI arguments (``None`` reads ``sys.argv[1:]``)."""
+    parser = argparse.ArgumentParser(description="Initialize a new target project.")
+    parser.add_argument("--name", required=True, help="Target project name")
     parser.add_argument(
-        "--template",
-        default="epoch-framework",
-        help="Name of the scaffold template.",
+        "--template", default="epoch-framework", help="Template name"
     )
     parser.add_argument(
         "--no-runtime",
         action="store_true",
         default=False,
-        help="Skip starting the target runtime.",
+        help="Skip starting the target runtime",
     )
     parser.add_argument(
-        "--source",
-        default=None,
-        help="Satellite template source root.",
+        "--source", default=None, help="Satellite root path forwarded to init_project"
     )
     return parser.parse_args(argv)
 
 
 async def main(argv: list[str] | None = None) -> int:
-    """Run the init workflow; return 0 on success and 1 on any error."""
+    """Run the initialization workflow; return the process exit code."""
     setup_logging()
     args = parse_arguments(argv)
     try:
@@ -61,17 +52,17 @@ async def main(argv: list[str] | None = None) -> int:
             await bootstrap.start_target_runtime(project_path)
             print("Runtime active.")
         return 0
-    except bootstrap.BlueprintValidationError as exc:
-        print(f"Error: Blueprint validation failed: {exc}", file=sys.stderr)
+    except bootstrap.BlueprintValidationError as e:
+        print(f"Error: Blueprint validation failed: {e}", file=sys.stderr)
         return 1
-    except bootstrap.BootstrapError as exc:
-        print(f"Error: Project initialization failed: {exc}", file=sys.stderr)
+    except bootstrap.BootstrapError as e:
+        print(f"Error: Project initialization failed: {e}", file=sys.stderr)
         return 1
     except TimeoutError:
         print("Error: Target runtime failed to start within timeout", file=sys.stderr)
         return 1
-    except FileNotFoundError as exc:
-        print(f"Error: Required file or directory not found: {exc}", file=sys.stderr)
+    except FileNotFoundError as e:
+        print(f"Error: Required file or directory not found: {e}", file=sys.stderr)
         return 1
     except Exception:
         logger.exception("An unexpected error occurred")

@@ -109,8 +109,8 @@ The inventory is a **prescription, not reference material.** Verifying the templ
 | `.env.example` | Template for required environment variables |
 | `.python-version` | Python version pin (3.13) |
 | `.claude/settings.json` | Observability hooks, the blocking shell guard and the build fence |
-| `.claude/log_event.py` | JSONL event logging hook |
-| `.claude/guard_shell.py` | Blocking `PreToolUse` Bash guard: refuses host Python and shell writes into the tree; allows every command when its own environment sets `DELTA_SHELL_GUARD=off` |
+| `.claude/log_event.py` | JSONL event logging hook. A Bash `tool_use` record carries `writes`: the files in the tree the command writes by name (an output redirection's target, a `tee` operand, an in-place `sed`/`perl` file) |
+| `.claude/guard_shell.py` | Blocking `PreToolUse` Bash guard: refuses host Python, and a command that reads standard input with nothing feeding it (`cat` with no file operand, `tee`, or a shell given no script, with no pipe, input redirection, heredoc or here-string); allows a shell write into the tree; allows every command when its own environment sets `DELTA_SHELL_GUARD=off` |
 | `.claude/fence.py` | Blocking `PreToolUse` build fence: refuses a coding agent's tool call that names a path outside the build root and inside the framework root or the source checkout `.ai/source_root` names; on only when its own environment sets `DELTA_FOREMAN_SESSION=1` |
 | `scripts/verify.py` | Baseline integration harness |
 | `modules/orchestrator/scripts/__init__.py` | Scripts package init |

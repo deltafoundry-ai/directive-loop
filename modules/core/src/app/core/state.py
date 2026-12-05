@@ -1,4 +1,4 @@
-"""Workflow execution graph state."""
+"""Graph state schema shared by the core agents."""
 from typing import List, Optional, TypedDict, Union
 
 

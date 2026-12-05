@@ -1,12 +1,9 @@
-"""Delta Orchestrator - Workflow Management
+"""Delta Orchestrator - Workflow Management"""
 
-Public engine symbols resolve lazily so importing the package pulls in no
-container-only dependency. Resolution is never cached in the package namespace.
-"""
 import importlib
 from typing import Any
 
-_LAZY_IMPORTS: dict[str, str] = {
+_LAZY_IMPORTS = {
     "init_project": "app.orchestrator.bootstrap",
     "start_target_runtime": "app.orchestrator.bootstrap",
     "BlueprintValidationError": "app.orchestrator.bootstrap",

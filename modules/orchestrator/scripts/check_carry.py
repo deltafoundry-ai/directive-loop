@@ -1,4 +1,5 @@
-"""Carry check CLI: resolve a directive's ``*Carry:*`` lines against its contract."""
+"""Carry check CLI: resolve a directive's golden ``*Carry:*`` references against its contract."""
+
 import argparse
 import sys
 from pathlib import Path
@@ -10,16 +11,16 @@ from app.core.agents.engineering import _carry_resolutions  # noqa: E402
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the CLI arguments; ``None`` reads ``sys.argv[1:]``."""
+    """Parse the CLI arguments (``None`` reads ``sys.argv[1:]``)."""
     parser = argparse.ArgumentParser(
-        description="Check that a directive's carry references resolve."
+        description="Check that a directive's carried references resolve against its contract."
     )
-    parser.add_argument("--directive", required=True, help="Path to the directive file.")
+    parser.add_argument("--directive", required=True, help="Path to the directive markdown file")
     return parser.parse_args(argv)
 
 
 def check_carry(directive_path: str) -> int:
-    """Print each resolved carry reference; return 1 on any error, else 0."""
+    """Print each resolved reference and its items; return the process exit code."""
     directive = Path(directive_path)
     if not directive.is_file():
         print(f"Error: Directive file not found: {directive_path}", file=sys.stderr)
@@ -36,14 +37,16 @@ def check_carry(directive_path: str) -> int:
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
     references = 0
     warnings = 0
-    for ordinal, resolved in sorted(resolutions.items()):
-        for ref, _text, items in resolved:
+    for ordinal in sorted(resolutions):
+        for ref, _text, items in resolutions[ordinal]:
             references += 1
             print(f"Golden bullet {ordinal}: {ref}")
             for number, lines, lazy in items:
-                print(f"  item {number}: {lines} {'line' if lines == 1 else 'lines'}")
+                unit = "line" if lines == 1 else "lines"
+                print(f"  item {number}: {lines} {unit}")
                 if lazy:
                     warnings += 1
                     print(
@@ -55,7 +58,7 @@ def check_carry(directive_path: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the carry check for the ``--directive`` argument."""
+    """Run the check; return the process exit code."""
     return check_carry(parse_arguments(argv).directive)
 
 

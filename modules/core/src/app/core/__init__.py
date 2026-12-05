@@ -1,4 +1,5 @@
 """Delta Core - Foundation Intelligence Stack"""
+
 from .persistence import Thread, ThreadRepository
 from .state import GraphState
 from .llm_factory import create_llm_client
@@ -10,7 +11,7 @@ from .config_loader import (
 )
 from .utils import strip_markdown_fences
 from .agents.engineering import LSEAgent
-from app.core.tools import execute_command_in_container, invoke_claude_cli
+from .tools import execute_command_in_container, invoke_claude_cli
 
 __all__ = [
     "Thread",

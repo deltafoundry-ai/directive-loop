@@ -32,7 +32,7 @@ You run on the **Host Machine (World 1)**, but you manipulate a **Containerized 
 ### File Operations (World 1)
 You have direct read/write access to the project files via the volume mount.
 *   **Tools:** `Read`, `Edit`, `Write` (and `Glob`/`Grep` to find files).
-*   **Edit files with these tools, never through a shell.** A `python3` script run on the host breaks the World 3 constraint below even when it only edits text, and `sed -i`, `perl -pi`, `awk`, and `cat >>` or `tee` redirections are the same breach: an edit made outside `Edit`/`Write` is not an edit these tools can show or check.
+*   **Change an existing file with `Edit`.** `Edit` fails loudly when the text it replaces is not there, where `sed -i` and `perl -pi` silently change nothing. A heredoc or a redirection is fine for writing a new file or appending to one.
 *   **Spell a non-ASCII character in Python source by its name.** A backslash-u escape typed into `Edit` or `Write` reaches the file as the raw character. Write U+FFFD as `\N{REPLACEMENT CHARACTER}`, and any other non-ASCII character a test compares by value as its `\N{...}` name or as `chr(0x…)`: never as a hex escape and never raw.
 *   **Context:** `modules/core`, `modules/orchestrator`.
 
@@ -43,6 +43,7 @@ You must execute runtime commands (tests, builds) *inside* the Docker container.
     *   **Directory:** `docker-compose.yml` lives at the project root. Run from project root.
     *   **Container:** `docker compose exec -T delta [command]`
 *   **Constraint:** Never run `python` or `python3` on the host in any form — a script, `-c`, or a heredoc (`python3 - <<'EOF'`), including one you open and then abandon empty. There is no host-Python step in this workflow; every Python command is `docker compose exec -T delta python …`.
+*   **Give every command that reads standard input its input:** a file, a pipe, a heredoc, or `< /dev/null`. `cat > file` with no heredoc waits on input until the tool times out, and the shell guard refuses it.
 
 ### Docker Execution Protocol
 **Always use the `-T` flag and `< /dev/null`**, or the command can hang on a TTY or on stdin.

@@ -1,4 +1,4 @@
-"""Asynchronous SQLite thread persistence."""
+"""SQLite-backed thread persistence."""
 import uuid as uuid_module
 from datetime import datetime, timezone
 
@@ -19,35 +19,24 @@ class ThreadRepository:
         self._connection: aiosqlite.Connection | None = None
 
     async def _get_connection(self) -> aiosqlite.Connection:
-        if self._connection is not None:
-            return self._connection
-        conn = await aiosqlite.connect(self.db_path)
-        try:
-            await conn.execute(
-                "CREATE TABLE IF NOT EXISTS threads ("
-                "uuid TEXT PRIMARY KEY, status TEXT NOT NULL, "
-                "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-            )
-            await conn.commit()
-        except BaseException:
-            await conn.close()
-            self._connection = None
-            raise
-        self._connection = conn
-        return conn
-
-    @staticmethod
-    def _row_to_thread(row) -> Thread:
-        return Thread(
-            UUID=row[0],
-            status=row[1],
-            created_at=datetime.fromisoformat(row[2]),
-            updated_at=datetime.fromisoformat(row[3]),
-        )
+        if self._connection is None:
+            conn = await aiosqlite.connect(self.db_path)
+            try:
+                await conn.execute(
+                    "CREATE TABLE IF NOT EXISTS threads ("
+                    "uuid TEXT PRIMARY KEY, status TEXT NOT NULL, "
+                    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                )
+                await conn.commit()
+            except BaseException:
+                await conn.close()
+                raise
+            self._connection = conn
+        return self._connection
 
     async def create(self, uuid: str | None = None) -> Thread:
-        conn = await self._get_connection()
         thread = Thread() if uuid is None else Thread(UUID=uuid)
+        conn = await self._get_connection()
         await conn.execute(
             "INSERT INTO threads (uuid, status, created_at, updated_at) VALUES (?, ?, ?, ?)",
             (
@@ -69,11 +58,16 @@ class ThreadRepository:
             row = await cursor.fetchone()
         if row is None:
             return None
-        return self._row_to_thread(row)
+        return Thread(
+            UUID=row[0],
+            status=row[1],
+            created_at=datetime.fromisoformat(row[2]),
+            updated_at=datetime.fromisoformat(row[3]),
+        )
 
     async def update(self, thread: Thread) -> Thread:
-        conn = await self._get_connection()
         thread.updated_at = datetime.now(timezone.utc)
+        conn = await self._get_connection()
         await conn.execute(
             "UPDATE threads SET status = ?, updated_at = ? WHERE uuid = ?",
             (thread.status, thread.updated_at.isoformat(), thread.UUID),
