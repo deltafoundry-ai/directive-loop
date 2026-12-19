@@ -6,7 +6,7 @@ Spec-driven development with an outer loop. Directives generate the specs, AI ag
   <img src="assets/directive-spec-code.svg" alt="Directives, Specs, Code Loop" width="640" />
 </p>
 
-Directive Loop builds your project's code from its directives. A directive is a Markdown document that you write and maintain, and it is the source of truth for the project. It pins down the exact interfaces, values and forbidden approaches, and leaves the rest open on purpose. From there, AI agents do the work. A planner turns the directives into milestones, an ordered series of specifications, and a coding agent writes and tests the code for each milestone in turn. When the code has to change, the change goes into the directive, and the milestones are planned again from it.
+Directive Loop builds your project's code from its directives. A directive is the source of truth for the project. It is a Markdown document that an AI agent writes and maintains, and every change to it is yours to decide. It pins down the exact interfaces, values and forbidden approaches, and leaves the rest open on purpose. From there, AI agents do the work. A planner turns the directives into milestones, an ordered series of specifications, and a coding agent writes and tests the code for each milestone in turn. When the code has to change, the change goes into the directive, and the milestones are planned again from it.
 
 Coding agents are now fast enough that writing the code for a milestone is a bounded, mechanical step. Like a continuous-integration job, it runs within set limits, and it can be run again whenever its input changes. The hard work moves to either side of that step: deciding exactly what to build, and checking that what was built is what was decided. Both depend on the directive. The coding agent works only from its milestone, so the directive the milestones come from has to say precisely what is wanted. And the planner never sees the code, so a fix made only in the code is missing from the next plan.
 
@@ -67,16 +67,16 @@ The to-do app began as a one-shot: Claude Code wrote it from a single prompt in 
 
 | Term | Meaning |
 |---|---|
-| **Directive** | The outer layer: the structured document you maintain and the source of truth. It pins down exact interfaces, literals and forbidden approaches, and leaves the rest open on purpose. The milestones are generated from it. |
-| **Milestone** | One in an ordered series, each built, tested and committed in turn. It is a file (`MILESTONE_<N>.md`), the unit of work, and the commit that finishes it. |
-| **Bounding box** | What a milestone draws for the coding agent: what it requires, what it forbids, and the tests that must pass. Inside it, the agent is free to choose, and every choice that could change behavior is recorded. |
-| **Generation** | A kept version of Directive Loop, built from the one before: the code that one complete rebuild from an empty foundation produces, once it is kept. Choices that should have been specified go back into the directives before the next generation. |
-| **Target project** | The software being built: a Git repository under `data/<name>/` with its own container. |
-| **Planner** | The step that turns a directive into milestone files. It uses a Gemini model. |
-| **Foreman** | The build runner. It sends each milestone to Claude Code in two passes, commits the result and keeps a checkpoint. |
-| **Thread** | A UUID, stored in `data/threads.db`, that ties a planning run to the build runs that follow it. |
-| **Retrospective** | The entry each milestone adds to the target's `.ai/RETROSPECTIVE.md`, including the places where the agent had to infer something the milestone did not say. |
-| **Operator review** | A pause the agent can request after a milestone, in one of three cases: the milestone contradicts itself or the code on a point that matters, an inference a later milestone will build on, or tests that pass for a reason the milestone did not intend. The milestone is committed, the Foreman exits with code `2`, and re-running it continues. |
+| **Directive** | The project's source of truth. The Project Architect writes and maintains it, and you decide every change. |
+| **Milestone** | One specification in the plan's ordered series, in its own file (`MILESTONE_<N>.md`). The coding agent builds and tests each in turn. |
+| **Bounding box** | What a milestone requires, forbids and tests. Inside it, the coding agent is free to choose. |
+| **Generation** | One complete rebuild of a project's code from its directives, kept as the project's next version. Each generation is planned from the directives as amended after the one before. The to-do app has had five since its one-shot. |
+| **Target project** | Another name for a build: a new Git repository under `data/<name>/`, with its own container, where the code is written and tested. In the Quickstart, `data/todo-1`. |
+| **Planner** | Turns the directives into milestones (`plan.py`). It uses a Gemini model. |
+| **Foreman** | The build runner (`foreman.py`). It gives each milestone to the coding agent in two passes, commits the result and records a checkpoint. |
+| **Thread** | A UUID, kept in `data/threads.db`, that ties a planning run to the build runs after it. The console passes it for you; you need it only when you run the scripts yourself. |
+| **Retrospective** | Each milestone's entry in the build's `.ai/RETROSPECTIVE.md`, where the coding agent declares its choices. |
+| **Operator review** | A pause the coding agent can request after a milestone. The milestone is committed, the build stops with exit code `2`, and running it again continues from the next milestone. |
 
 ## Architecture
 
@@ -121,7 +121,7 @@ directive ──► plan.py ──► .ai/milestones/MILESTONE_<N>.md ──► 
 ```
 
 The system separates construction into two distinct loops:
-- **The Inner Loop:** The Foreman and planner automate milestone generation and containerized implementation. Claude Code edits the target on the host and runs its tests inside the target's container, and the engine commits clean checkpoints.
+- **The Inner Loop:** The Foreman and planner automate milestone planning and containerized implementation. Claude Code edits the target on the host and runs its tests inside the target's container, and the engine commits clean checkpoints.
 - **The Outer Loop:** The human operator and the Framework Architect maintain the directives and read each build's retrospective. What a build had to infer, and the edge cases it met, are written back into the directives, so the next generation is built from a more complete source.
 
 | Path | Role |
