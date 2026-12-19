@@ -63,6 +63,8 @@ The real project is a to-do app, [`deltafoundry-ai/todo-cli`](https://github.com
 
 The to-do app began as a one-shot: Claude Code wrote it from a single prompt in 76 seconds, with the same model and effort as the builds, and its 22 tests pass. Seven plans and five builds later, its latest release has none of the eight problems a user could hit in the one-shot. The cycles took about 7 hours 15 minutes from plan to close, and the coding agent spent about 8 minutes of that writing the code and tests. The [replay report](https://github.com/deltafoundry-ai/todo-cli/blob/main/.ai/reports/REPORT_todo-replay.md) gives each finding and its cost, for you to weigh.
 
+For a smaller run, [Scripts: plan and build one directive](docs/scripts.md) takes one directive through the framework's scripts by hand, with no console, architect or reviewer.
+
 ## Key Concepts
 
 | Term | Meaning |
@@ -120,26 +122,37 @@ The diagram above is the **outer loop**, the tagline's last clause: each build's
 | `blueprints/personas/` | The agents' instructions as Markdown, plus `workflow.yaml` for runtime settings. |
 | `scaffold/` | The template a new target project is copied from. |
 
-**Planning.** A directive can have two files beside it: `<directive-name>.golden.md`, which gives the structure of the milestones, and `<directive-name>.contract.md`, which gives the exact requirements. `plan.py` gives every milestone the whole `.golden.md`. When the golden maps contract sections to milestones and names the sections every milestone shares, each milestone also receives the sections it covers plus the shared ones. The shared sections are required: a golden with coverage maps but no `**Global sections:**` line stops planning with an error. Without that map, no milestone prompt receives a contract excerpt, and the planner logs a warning; contract items that a golden routes with a `*Carry:*` line are still appended to their milestone files. Without a `.golden.md` file, the planner uses an outline embedded in the directive or drafts one itself.
+### Planning
+
+`plan.py` turns a directive into milestones. A directive takes one of two forms.
+
+- **One file**, like the one in the [scripts walkthrough](docs/scripts.md). The planner outlines the milestones, or takes the outline the directive includes, and writes each milestone from that outline, not from the directive's full text. This form has been tested far less than the split form, so your review of the milestones is the main check.
+- **Split into three files**, as the framework's own directives and the Quickstart's to-do app are: the directive, a `<name>.golden.md` that outlines the milestones, and a `<name>.contract.md` that holds the exact requirements. Every milestone receives the whole golden. When the golden maps contract sections to milestones, each milestone also receives the sections it covers, plus the sections every milestone shares. The golden lists those on a `**Global sections:**` line, and planning stops with an error if the golden maps sections but has no such line. Without a map, no milestone receives contract text, and the planner logs a warning. Even then, a contract item that the golden names on a `*Carry:*` line is copied into its milestone. The split form also lets the planner detect more losses (see [warnings](#planner-warnings)).
 
 **Reading the framework's own directives.** The directives in `.ai/_directives/` are the ones this repository is rebuilt from, and they are written for the agents that build from it rather than for a human reader. The planner reads them, and the coding agent receives parts of them inside each milestone. How long and dense they are is set by what measurably helps those agents carry each requirement into the milestones, not by what reads easily, so they hold the whole architecture as a working specification, not as documentation. They also carry markers from the project's development record: build names such as `cde-42-8`, amendment numbers such as `#251`, and `@incident:` tags point to builds, reviews and notes that are not published. Some of these markers do work for the planner. Its instructions treat an `@incident:` passage as one to keep word for word, and an `@produces:` tag marks a requirement whose arrival in the milestones is measured by the operator console's `deltactl eval anchors` (a separate tool, not in this repository); the planner removes `@produces:` tags before the model writes each milestone. The rest stay until a measured comparison shows that removing them doesn't make planning worse.
 
 Milestones are written in parallel, with up to three attempts at each. A response cut off at the output limit is not retried. Planning is all-or-nothing: if any milestone fails, none of the milestone files are kept (the plan file and the archived prompts stay). New milestones are numbered after any that already exist.
 
+<a id="planner-warnings"></a>
+
 The planner logs a warning for each loss it can detect, some before the milestones are written and the rest after:
 - **Universal checks:** It scans every milestone the run writes for fragile assertions: a test that pins a placeholder method to `NotImplementedError`, which breaks as soon as a later milestone implements the real method; a test that asserts a name is absent, which breaks when a later milestone adds it; and a scoped absence checked by searching the source rather than by behavior, which breaks when a later milestone uses the name for something else.
 - **Golden and contract checks:** When a `.golden.md` is provided, it warns if a milestone drops a test its golden entry names, and if a milestone refers the coding agent to directive text that the milestone file does not include, since the coding agent reads only its milestone. When the golden also maps the contract's sections to milestones, it warns about any `.contract.md` section that no milestone receives, except the sections the golden lists under `**Gate sections:**`. Before any milestone is written, it warns when removing the `@produces:` tags would change a regex literal or a code span in the text the planner reads.
 
-**Building.** For each unprocessed milestone, `foreman.py`:
+### Building
 
-1. **Implements.** Phase 1 runs Claude Code in the target directory with the coding-agent persona. It writes the code and tests, runs them in the target's container, and stops without committing.
-2. **Finalizes.** Phase 2 is a separate Claude Code invocation that writes the retrospective entry.
-3. **Commits.** The engine itself writes the single `feat: MILESTONE_<N> - <title>` commit and checks that it is at `HEAD`. The title comes from the milestone's heading, cut to 60 characters; without a heading the subject is `feat: MILESTONE_<N>`. Neither phase commits.
-4. **Checkpoints.** The engine records the milestone in `.ai/foreman_state.json` and amends the commit to include it, so a re-run starts after it.
+For each milestone not yet built, `foreman.py` takes four steps:
+
+1. **Implements.** The first pass, Phase 1, runs Claude Code in the target project with the coding agent's instructions. It writes the code and tests, runs them in the target's container, and stops without committing.
+2. **Finalizes.** The second pass, Phase 2, is a separate Claude Code invocation that writes the retrospective entry.
+3. **Commits.** The Foreman itself writes the milestone's single commit, `feat: MILESTONE_<N> - <title>`, and checks that it is at `HEAD`. The title comes from the milestone's heading, cut to 60 characters; without a heading, the subject is `feat: MILESTONE_<N>`. Neither pass commits.
+4. **Checkpoints.** The Foreman records the milestone in `.ai/foreman_state.json` and amends the commit to include that file, so a re-run starts after the milestone.
 
 Transient API errors are retried up to three times, waiting 10, 30 and 90 seconds by default. The Foreman waits out a usage limit only when Claude Code states a relative reset time, such as "resets in 20 minutes", that falls within 60 minutes by default (`usage_limit_wait_cap_minutes` in `workflow.yaml`), and at most twice for each Claude Code call. Any other usage limit, including a clock time like "resets at 3pm", pauses the build with the checkpoint untouched. Each milestone's start and end are appended to `.claude/<thread-id>.jsonl` in the target.
 
-**Where things run.** The three scripts run on your machine. The Foreman has to, because it launches Claude Code, which the container does not have. The framework's own tests run in the framework container. The coding agent runs the target's tests inside the target's container.
+### Where things run
+
+The three scripts run on your machine. The Foreman has to, because it launches Claude Code, which the framework's container doesn't have. The framework's own tests run in that container, and the coding agent runs the target's tests in the target's container.
 
 **Model providers.** The planner is tied to Google Gemini in code; `gemini_model` in `workflow.yaml` chooses the model, not the provider. Supporting another planner provider means changing `agents/engineering.py`, which names the provider, and adding a branch to `llm_factory.py`, which raises `Unknown provider` for anything but `google` and `gemini`. The coding agent is always Claude Code.
 
