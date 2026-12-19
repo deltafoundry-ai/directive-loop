@@ -6,18 +6,82 @@ Spec-driven development with an outer loop. Directives generate the specs, AI ag
   <img src="assets/directive-spec-code.svg" alt="Directives, Specs, Code Loop" width="640" />
 </p>
 
-## Quickstart
+Directive Loop builds your project's code from its directives. A directive is a Markdown document that you write and maintain, and it is the source of truth for the project. It pins down the exact interfaces, values and forbidden approaches, and leaves the rest open on purpose. From there, AI agents do the work. A planner turns the directives into milestones, an ordered series of specifications, and a coding agent writes and tests the code for each milestone in turn. When the code has to change, the change goes into the directive, and the milestones are planned again from it.
+
+Coding agents are now fast enough that writing the code for a milestone is a bounded, mechanical step. Like a continuous-integration job, it runs within set limits, and it can be run again whenever its input changes. The hard work moves to either side of that step: deciding exactly what to build, and checking that what was built is what was decided. Both depend on the directive. The coding agent works only from its milestone, so the directive the milestones come from has to say precisely what is wanted. And the planner never sees the code, so a fix made only in the code is missing from the next plan.
+
+> [!NOTE]
+> When the code and the directive disagree, the code is wrong, even if it runs. The fix goes into the directive.
+
+You take each build through six steps, on a project that has its own repository and a Project Architect: a Claude Code session, with instructions written for your project, that maintains the directives with you.
+
+1. **Plan.** The planner turns the directives into milestones. Each draws a bounding box for the coding agent: what it requires, what it forbids, and the tests that must pass. Inside the box, the agent is free to choose.
+2. **Review the plan.** Turning directives into milestones is not exact, so a separate agent, the Adversarial Reviewer, reads the milestones against the directives. You and the architect then fix the milestones, or amend the directives and plan again.
+3. **Build.** The build runner hands each milestone to the coding agent in two passes. The first writes the code and its tests, with stand-ins for anything outside the code, and runs them. The second writes a retrospective entry that declares every choice the agent made beyond the milestone's text. The build runner then commits the milestone, and the agent can pause the build for your review.
+4. **Verify.** The directive's gate runs the same code against the real thing: an AI model, other programs, the machine's own settings. The architect runs what it can from its terminal, and you run the rest by hand.
+5. **Review the build.** The reviewer reads the built code and tests the tests, breaking copies of the code on purpose to see whether the tests notice.
+6. **Amend.** You and the architect amend the directives from the findings, and the next build is planned from them. Not every declared choice becomes an amendment: the bounding box leaves some free on purpose.
+
+```mermaid
+sequenceDiagram
+    actor O as Operator
+    participant A as Project Architect
+    participant P as Planner
+    participant R as Adversarial Reviewer
+    participant B as Coding agent
+
+    O->>P: plan the directives
+    P-->>A: milestones
+    A->>R: brief
+    R-->>A: plan review
+    Note over O,A: fix the milestones, or amend the directives and plan again
+    O->>B: run the build
+    B-->>A: code, tests, retrospectives
+    Note over O,A: verification gates
+    A->>R: brief
+    R-->>A: build review, with mutation testing
+    Note over O,A: amend the directives
+```
+
+Five roles share the work, as the table below shows. The framework starts the planner and the coding agent when you plan and build. You start the architect and the reviewer yourself, each in its own Claude Code session, and you carry the work between them. The agents never start each other, and they hand work on only as files. The reviewer works from the architect's written brief. At both reviews, the decisions are yours.
+
+| Role | Its job | Started by | Its instructions |
+|---|---|---|---|
+| You, the operator | Decide what is built, and what changes after each review | — | — |
+| Project Architect | Maintains the directives with you, writes the reviewer's brief, runs the gate | You, in Claude Code | Written for your project |
+| Planner (a Gemini model) | Turns the directives into milestones | The framework, when you plan | Supplied by the framework |
+| Coding agent (Claude Code) | Builds and tests each milestone | The build runner, when you build | Supplied by the framework |
+| Adversarial Reviewer | Reviews the plan and the build | You, in Claude Code | Supplied by the framework |
+
+No person reviews the code line by line. Your attention goes to the directives, and to the evidence each build produces: the two reviews, the gate, and the choices the coding agent declared. Where the evidence shows a gap, you and the architect close it in the directives, and the next build is checked the same way.
+
+In the Quickstart below, you take one build of a real project through all six steps, and see that evidence for yourself.
+
+## Quickstart: build the to-do app
+
+The example is [`deltafoundry-ai/todo-cli`](https://github.com/deltafoundry-ai/todo-cli): a small
+command-line to-do list in Python, kept with its directive and its own Project Architect. You make
+your own copy, then take one build through the whole cycle, from the plan to a tagged release.
+Each build rebuilds the app's code and tests from the directive, and the two reviews and the gate
+check what was built.
+
+You start every step yourself. After each step, the console names the next one and whose it is: yours, the architect's or the reviewer's. The architect and the reviewer each take their step in a Claude Code session, which you leave when the step is done. In our run, the build took about 1 hour 20 minutes from its creation to its close. The coding agent spent about two minutes of that writing the code and tests for both milestones. The longest step was the build review, at about 21 minutes.
 
 **Prerequisites**
 
 - Docker with Docker Compose
-- Python 3.13 and [Poetry](https://python-poetry.org/) 2.0 or later, on the machine that will run builds
-- A Google API key. The planner always uses Google Gemini to write the milestones.
-- The Claude Code command-line tool, signed in to your Claude subscription (run `claude` once and log in), on the same machine. The coding agent uses that subscription, so usage and limits are the subscription's.
+- Python 3.13 and [Poetry](https://python-poetry.org/) 2.0 or later
+- Git, and a GitHub account for your copy of the to-do app
+- A Google API key. The planner always uses a Gemini model to write the milestones.
+- The Claude Code command-line tool, signed in to your Claude subscription (run `claude` once and
+  log in). The coding agent, the architect and the reviewer all run in Claude Code, so usage and
+  limits are the subscription's.
 
-**Set up and check the install**
+### 1. Install Directive Loop and its console
 
 ```bash
+git clone https://github.com/deltafoundry-ai/directive-loop.git
+cd directive-loop
 poetry install
 cp .env.example .env        # then set GOOGLE_API_KEY and HOST_PROJECT_ROOT
 mkdir -p data               # the container mounts it; create it as yourself first
@@ -25,65 +89,158 @@ docker compose up -d --build
 docker compose exec -T delta pytest /app/modules --timeout=20 < /dev/null
 ```
 
-`HOST_PROJECT_ROOT` is the absolute path of this checkout on your machine. Set it in `.env`, not by exporting it in your shell, and before `docker compose up`: nothing checks it, and if it is empty the container mounts the wrong paths. A healthy install ends with every test passing. The three scripts below run on your machine, from this directory. Tests run in the container.
+`HOST_PROJECT_ROOT` is the full path of this checkout (run `pwd` here to see it). In `.env`:
 
-**Run your first build**
+```
+HOST_PROJECT_ROOT=/Users/you/directive-loop
+```
 
-1. Create a target project. It is a new Git repository under `data/`. Always pass `--no-runtime`; the next step starts its container.
+> [!WARNING]
+> Set `HOST_PROJECT_ROOT` in `.env` before `docker compose up`, and don't `export` it in your shell,
+> where it would override `.env`. Nothing checks the value: if it is empty or wrong, the container
+> quietly mounts the wrong folders.
 
-   ```bash
-   poetry run python3 modules/orchestrator/scripts/init.py --name my-app --no-runtime
-   ```
+A healthy install ends with every test passing. Then install `deltactl`, the console that runs each
+step of the cycle, and point it at this checkout:
 
-2. Start the target's container. Set `HOST_PROJECT_ROOT` in `data/my-app/.env` to the absolute path of `data/my-app` on your machine, then:
+```bash
+cd ..
+git clone https://github.com/deltafoundry-ai/deltactl.git
+cd deltactl && python3 -m venv .venv && .venv/bin/pip install -e . && cd ..
+export PATH="$PWD/deltactl/.venv/bin:$PATH"
+export DELTA_FRAMEWORK_ROOT="$PWD/directive-loop"
+deltactl --help              # its last lines name the framework root it will use
+```
 
-   ```bash
-   (cd data/my-app && docker compose up -d --build)
-   ```
+### 2. Make your copy of the to-do app
 
-3. Write a directive to `data/my-directive.md`, then plan. A directive is a Markdown file. The planner requires no particular headings, but it needs enough to build from: a goal, a scope, exact requirements and acceptance criteria. This one is small enough to try:
+On GitHub, open [`deltafoundry-ai/todo-cli`](https://github.com/deltafoundry-ai/todo-cli) and
+choose **Use this template**, then clone your new repository beside the other two:
 
-   ```markdown
-   # Directive: Slugify
+```bash
+git clone https://github.com/<you>/todo-cli.git
+cd todo-cli
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' && .venv/bin/pytest
+cd ..
+```
 
-   ## Goal
-   Add a function that turns a title into a URL-safe slug.
+The copy holds the app, its directive in `.ai/_directives/`, its Project Architect in
+`blueprints/personas/`, and in `.ai/reports/` the records of every build that made it. Those
+records are worked examples of what your own build will produce.
 
-   ## Scope
-   Backend only: `modules/core/` of the target. No new dependencies.
+From here on, run every `deltactl` command from the `directive-loop` folder:
 
-   ## Requirements
-   - `slugify(title: str) -> str` in `modules/core/src/app/core/slugify.py`.
-   - Lowercase the text. Treat only the ASCII letters and digits as alphanumeric. Replace each run of other characters with one hyphen, and strip leading and trailing hyphens.
-   - Raise `ValueError` when the result would be empty.
-   - Standard library only, with full type hints.
-   - Unit tests in `modules/core/tests/test_slugify.py` cover ordinary titles, repeated punctuation and the error case.
+```bash
+cd directive-loop
+```
 
-   ## Acceptance criteria
-   1. `from app.core.slugify import slugify` succeeds.
-   2. `slugify("Hello, World!")` returns `"hello-world"`.
-   3. The tests pass in the target's container.
-   ```
+### 3. Meet the architect
 
-   The planner prints a thread ID and writes milestone files to `data/my-app/.ai/milestones/`:
+```bash
+deltactl session architect --project ../todo-cli
+```
 
-   ```bash
-   poetry run python3 modules/orchestrator/scripts/plan.py --directive data/my-directive.md --build my-app
-   ```
+This opens a Claude Code session with your copy's Project Architect. Ask it what the directive
+prescribes, or ask for a change: it drafts the amendment, you decide, and it commits it. A first
+run can leave the directive as it is: the build then rebuilds the app from the directive alone.
 
-4. Review the milestones before you build them. Read any warnings the planner printed (for a directive like this one, each names the milestone it concerns), then read each `data/my-app/.ai/milestones/MILESTONE_<N>.md` against your directive. Look for a requirement that is missing, a test the directive asked for that the milestone dropped, or a value the directive never stated. Fix a loss by editing the milestone file: the build hands the coding agent the file as it is on disk. If the same loss keeps coming back, add the missing detail to the directive so the next plan carries it.
+If you intend to release your build, ask the architect to raise the version now. A build keeps the
+version it starts with.
 
-   For a directive written as one file, like this one, the planner works from an outline of the milestones, either one embedded in the directive or one it drafts, and generates each milestone from that outline, not from the directive's full text. It can check only the milestone text, so your review is the main check. The framework's own directives are each split into a contract and a milestone outline, which also lets the planner warn about dropped tests and requirements that reach no milestone (see [Architecture](#architecture)); the one-file form has been tested far less. To see why a milestone came out as it did, `data/my-app/.ai/synthesis/` holds the prompt it was generated from: `MILESTONE_<N>.prompt.md`, with the system prompt every milestone shares in `SYSTEM.md`.
+### 4. Create a build and plan it
 
-5. Build the milestones, using the thread ID from step 3. Add `--dry-run` to preview the order without building anything:
+```bash
+deltactl init todo-1 --source ../todo-cli
+deltactl plan --build todo-1 --directive ../todo-cli/.ai/_directives/SD_01_Todo_CLI.md
+```
 
-   ```bash
-   poetry run python3 modules/orchestrator/scripts/foreman.py --thread <thread-id> --build my-app
-   ```
+`init` creates the build, a new Git repository at `data/todo-1`, from your copy's template. `plan`
+has the planner turn the directive into milestones, in `data/todo-1/.ai/milestones/`. Read them:
+they are what the coding agent will work from.
 
-Each finished milestone appears as a commit in `data/my-app` with the subject `feat: MILESTONE_<N> - <title>`.
+### 5. Let `next` lead
 
-> **Safety.** The build runner starts Claude Code with permission prompts turned off (`--dangerously-skip-permissions`), inside the target project's directory on your machine. Run it only where you are comfortable giving an AI agent write access.
+```bash
+deltactl next --build todo-1
+```
+
+`next` reads what the build has left behind and prints each stage, which ones are done, whose step
+comes next, and the command that starts it. Run it after every step below. A role's session started
+out of turn is refused.
+
+Each session below is one step. When the role says its step is done, leave the session (`/exit`):
+you are back in the same terminal, where you run `next` again.
+
+### 6. Review the plan
+
+```bash
+deltactl session architect --build todo-1    # it records the planner's warnings and writes the reviewer's brief
+deltactl session reviewer --plan todo-1      # the Adversarial Reviewer reads the milestones against the directive
+deltactl session architect --build todo-1    # it answers each finding with you
+```
+
+The reviewer's report lands in your copy's `.ai/reports/` as `AR_MODE1_PREREVIEW_todo-1.md`. A
+finding can mean fixing a milestone, or amending the directive and planning again.
+
+### 7. Build
+
+```bash
+deltactl run --build todo-1 --model <model> --effort high
+```
+
+Each milestone is coded, tested and committed in `data/todo-1`, with the subject
+`feat: MILESTONE_<N> - <title>`. For this app, writing the code takes about two minutes. Watch it from another
+terminal with `deltactl follow todo-1`. A new terminal doesn't have step 1's settings: in it, go to
+the folder that holds the three checkouts and run the two `export` lines again, then
+`cd directive-loop`.
+
+> [!CAUTION]
+> The build runner starts Claude Code with permission prompts turned off
+> (`--dangerously-skip-permissions`), inside the build's directory on your machine. Run it only
+> where you are comfortable giving an AI agent write access.
+
+### 8. Check and review the build
+
+```bash
+deltactl session architect --build todo-1    # it writes and runs the gate, and prepares the review
+deltactl session reviewer --build todo-1     # the build review
+```
+
+The gate runs the built app against the directive's own checks, and its report is
+`GATE_SD_01_Todo_CLI_todo-1.md`. The build review reads the code and tests the tests, by planting
+small bugs and checking that a test fails. This is the longest step.
+
+### 9. Close the build, then release it
+
+```bash
+deltactl session architect --build todo-1    # the close packet, then promotion and the release
+```
+
+The close packet answers each review finding and each choice the coding agent declared: amended,
+declined, or deferred. You decide each amendment. Then, in the same session, the architect promotes
+the build into your copy with `deltactl promote satellite`, checks the promoted tree, and releases
+it with `deltactl promote release`, each command with its dry run first. If `next` still names the
+architect afterwards, start its session again.
+
+Promotion commits the build's code to your copy's `main`, and the release commits the published
+files to a `release` branch, tagged (here `v0.2.0`, the version from step 3). The architect never
+pushes. Publishing is yours:
+
+```bash
+deltactl promote publish --tag v0.2.0 --remote origin --repo ../todo-cli --dry-run
+deltactl promote publish --tag v0.2.0 --remote origin --repo ../todo-cli
+git -C ../todo-cli push origin main
+```
+
+`publish` pushes the release branch and its tag together. It doesn't push `main`, so on GitHub your
+copy's default branch shows the template until you push `main` yourself.
+
+The next build starts from the amended directive.
+
+The to-do app began as a one-shot: Claude Code wrote it from a single prompt in 76 seconds, with the same model and effort as the builds, and its 22 tests pass. Seven plans and five builds later, its latest release has none of the eight problems a user could hit in the one-shot. The cycles took about 7 hours 15 minutes from plan to close, and the coding agent spent about 8 minutes of that writing the code and tests. The [replay report](https://github.com/deltafoundry-ai/todo-cli/blob/main/.ai/reports/REPORT_todo-replay.md) gives each finding and its cost, for you to weigh.
+
+**Your own project.** Directive Loop has no tool yet that sets up a project like this one, with its
+own directive and Project Architect.
 
 ## Key Concepts
 
