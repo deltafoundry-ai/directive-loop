@@ -80,49 +80,37 @@ The to-do app began as a one-shot: Claude Code wrote it from a single prompt in 
 
 ## Architecture
 
+In each build, the console runs two of the framework's scripts in turn:
+
+```
+directive
+   │  deltactl plan → plan.py (a Gemini model)
+   ▼
+.ai/milestones/MILESTONE_<N>.md
+   │  deltactl run → foreman.py (Claude Code, two passes)
+   ▼
+a commit and a .ai/RETROSPECTIVE.md entry per milestone
+```
+
+The pipeline above is the **inner loop**: one build, the part the framework runs for you. In the tagline's words, directives generate the specs and AI agents build the code. The Foreman takes the milestones in order, and for each one the coding agent writes the code and its tests, runs them in the build's container and writes its retrospective entry. The Foreman then commits the milestone.
+
 ```mermaid
-flowchart TB
-    subgraph OuterRing ["OUTER LAYER: Intent & Looping Directives"]
-        direction TB
-        Operator["Human Operator<br/>(Director / Governance)"]
-        PA["Framework Architect<br/>(Claude Code — edits directives)"]
-        Directive["Directives (.md)<br/>Source of Truth"]
+flowchart TD
+    DIR[("Directive")]
+    MS["Milestones"]
+    BLD["Built code, tests<br/>and retrospective entries"]
+    FND["Findings and<br/>declared choices"]
+    NEXT(["Promoted: the project's next generation"])
 
-        Operator -->|"directs"| PA
-        PA -->|"maintains"| Directive
-
-        subgraph MiddleRing ["MIDDLE LAYER: The Bounding Box"]
-            direction TB
-            LSE["Lead Systems Engineer<br/>(Stateless Gemini — plans specs)"]
-            Spec["The Spec / Milestones<br/>(Prescriptions & Proscriptions)"]
-
-            LSE -->|"synthesizes"| Spec
-
-            subgraph InnerCore ["INNER CORE: Isolated Execution"]
-                direction TB
-                CodingAgent["Coding Agent<br/>(Claude Code — isolated)"]
-                Code["Code & Tests<br/>(Containerized Target App)"]
-
-                CodingAgent -->|"builds inside box"| Code
-            end
-
-            Spec -->|"bounds"| InnerCore
-        end
-
-        Directive -->|"input"| LSE
-    end
-
-    Code -.->|"evidence & discoveries refine"| Directive
+    DIR -->|"inner loop: plan"| MS
+    MS -->|"Adversarial Reviewer: plan review<br/>you and the architect: fix the milestones<br/>inner loop: build"| BLD
+    MS -.->|"or amend the directive and plan again"| DIR
+    BLD -->|"Project Architect: the gate, with you<br/>Adversarial Reviewer: build review"| FND
+    FND -->|"close packet: you decide each amendment,<br/>the architect commits it"| DIR
+    FND -->|"the architect promotes the build"| NEXT
 ```
 
-```
-directive ──► plan.py ──► .ai/milestones/MILESTONE_<N>.md ──► foreman.py ──► commits + retrospective
-              (Gemini)                                          (Claude Code, two passes per milestone)
-```
-
-The system separates construction into two distinct loops:
-- **The Inner Loop:** The Foreman and planner automate milestone planning and containerized implementation. Claude Code edits the target on the host and runs its tests inside the target's container, and the engine commits clean checkpoints.
-- **The Outer Loop:** The human operator and the Framework Architect maintain the directives and read each build's retrospective. What a build had to infer, and the edge cases it met, are written back into the directives, so the next generation is built from a more complete source.
+The diagram above is the **outer loop**, the tagline's last clause: each build's findings refine the directives. The directive changes at two points. After the plan review, you and the architect can amend it and plan again (the dashed path). After the build review, the close packet answers each finding and each declared choice, and you decide each amendment. The next build is planned from the directive as amended, and a build that the architect promotes is kept as the project's next generation. The to-do app was planned seven times: two plans took the dashed path, and the other five were built and promoted, so the app has five generations.
 
 | Path | Role |
 |---|---|
