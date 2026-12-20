@@ -127,17 +127,7 @@ The diagram above is the **outer loop**, the tagline's last clause: each build's
 `plan.py` turns a directive into milestones. A directive takes one of two forms.
 
 - **One file**, like the one in the [scripts walkthrough](docs/scripts.md). The planner outlines the milestones, or takes the outline the directive includes, and writes each milestone from that outline, not from the directive's full text. This form has been tested far less than the split form, so your review of the milestones is the main check.
-- **Split into three files**, as the framework's own directives and the Quickstart's to-do app are: the directive, a `<name>.golden.md` that outlines the milestones, and a `<name>.contract.md` that holds the exact requirements. Every milestone receives the whole golden. When the golden maps contract sections to milestones, each milestone also receives the sections it covers, plus the sections every milestone shares. The golden lists those on a `**Global sections:**` line, and planning stops with an error if the golden maps sections but has no such line. Without a map, no milestone receives contract text, and the planner logs a warning. Even then, a contract item that the golden names on a `*Carry:*` line is copied into its milestone. The split form also lets the planner detect more losses (see [warnings](#planner-warnings)).
-
-**Reading the framework's own directives.** The directives in `.ai/_directives/` are the ones this repository is rebuilt from, and they are written for the agents that build from it rather than for a human reader. The planner reads them, and the coding agent receives parts of them inside each milestone. How long and dense they are is set by what measurably helps those agents carry each requirement into the milestones, not by what reads easily, so they hold the whole architecture as a working specification, not as documentation. They also carry markers from the project's development record: build names such as `cde-42-8`, amendment numbers such as `#251`, and `@incident:` tags point to builds, reviews and notes that are not published. Some of these markers do work for the planner. Its instructions treat an `@incident:` passage as one to keep word for word, and an `@produces:` tag marks a requirement whose arrival in the milestones is measured by the operator console's `deltactl eval anchors` (a separate tool, not in this repository); the planner removes `@produces:` tags before the model writes each milestone. The rest stay until a measured comparison shows that removing them doesn't make planning worse.
-
-Milestones are written in parallel, with up to three attempts at each. A response cut off at the output limit is not retried. Planning is all-or-nothing: if any milestone fails, none of the milestone files are kept (the plan file and the archived prompts stay). New milestones are numbered after any that already exist.
-
-<a id="planner-warnings"></a>
-
-The planner logs a warning for each loss it can detect, some before the milestones are written and the rest after:
-- **Universal checks:** It scans every milestone the run writes for fragile assertions: a test that pins a placeholder method to `NotImplementedError`, which breaks as soon as a later milestone implements the real method; a test that asserts a name is absent, which breaks when a later milestone adds it; and a scoped absence checked by searching the source rather than by behavior, which breaks when a later milestone uses the name for something else.
-- **Golden and contract checks:** When a `.golden.md` is provided, it warns if a milestone drops a test its golden entry names, and if a milestone refers the coding agent to directive text that the milestone file does not include, since the coding agent reads only its milestone. When the golden also maps the contract's sections to milestones, it warns about any `.contract.md` section that no milestone receives, except the sections the golden lists under `**Gate sections:**`. Before any milestone is written, it warns when removing the `@produces:` tags would change a regex literal or a code span in the text the planner reads.
+- **Split into three files**, as the framework's own directives and the Quickstart's to-do app are: the directive, a `<name>.golden.md` that outlines the milestones, and a `<name>.contract.md` that holds the exact requirements. Every milestone receives the whole golden. When the golden maps contract sections to milestones, each milestone also receives the sections it covers, plus the sections every milestone shares. The golden lists those on a `**Global sections:**` line, and planning stops with an error if the golden maps sections but has no such line. Without a map, no milestone receives contract text, and the planner logs a warning. Even then, a contract item that the golden names on a `*Carry:*` line is copied into its milestone. The split form also lets the planner detect more losses (see [warnings](docs/commands.md#planner-warnings)).
 
 ### Building
 
@@ -148,91 +138,59 @@ For each milestone not yet built, `foreman.py` takes four steps:
 3. **Commits.** The Foreman itself writes the milestone's single commit, `feat: MILESTONE_<N> - <title>`, and checks that it is at `HEAD`. The title comes from the milestone's heading, cut to 60 characters; without a heading, the subject is `feat: MILESTONE_<N>`. Neither pass commits.
 4. **Checkpoints.** The Foreman records the milestone in `.ai/foreman_state.json` and amends the commit to include that file, so a re-run starts after the milestone.
 
-Transient API errors are retried up to three times, waiting 10, 30 and 90 seconds by default. The Foreman waits out a usage limit only when Claude Code states a relative reset time, such as "resets in 20 minutes", that falls within 60 minutes by default (`usage_limit_wait_cap_minutes` in `workflow.yaml`), and at most twice for each Claude Code call. Any other usage limit, including a clock time like "resets at 3pm", pauses the build with the checkpoint untouched. Each milestone's start and end are appended to `.claude/<thread-id>.jsonl` in the target.
-
 ### Where things run
 
 The three scripts run on your machine. The Foreman has to, because it launches Claude Code, which the framework's container doesn't have. The framework's own tests run in that container, and the coding agent runs the target's tests in the target's container.
 
-**Model providers.** The planner is tied to Google Gemini in code; `gemini_model` in `workflow.yaml` chooses the model, not the provider. Supporting another planner provider means changing `agents/engineering.py`, which names the provider, and adding a branch to `llm_factory.py`, which raises `Unknown provider` for anything but `google` and `gemini`. The coding agent is always Claude Code.
+## Command Reference
 
-## API Reference
-
-All three scripts live in `modules/orchestrator/scripts/`. Run them from the repository root on your machine, with `poetry run python3`.
-
-### `init.py` — create a target project
-
-```
-init.py --name NAME [--template TEMPLATE] [--source PATH] [--no-runtime]
-```
-
-Copies the template to `data/<name>/`, fills in the project name, copies in `blueprints/` and `scaffold/`, creates an empty `.env`, and runs `git init` without committing. Always pass `--no-runtime`. Without it, `init.py` tries to start the target's container, and on a new project that exits `1` because the `.env` it just created is empty. Set `HOST_PROJECT_ROOT` in the target's `.env`, then start the container yourself. The default template is `epoch-framework`. `--source` takes the template, `blueprints/` and `scaffold/` from another repository's root instead of this one, and records that root in the target's `.ai/source_root`.
-
-```bash
-poetry run python3 modules/orchestrator/scripts/init.py --name my-app --no-runtime
-```
-
-### `plan.py` — turn a directive into milestones
-
-```
-plan.py --directive PATH --build NAME [--dry-run]
-```
-
-Writes `MILESTONE_<N>.md` files and `MILESTONE_PLAN_<directive>.md` to `data/<name>/.ai/milestones/`, archives the prompts it used under `.ai/synthesis/`, and prints `Thread: <uuid>`. `--dry-run` validates the inputs and creates the milestones directory without calling any model. A directive whose file name starts with `SD_` and a number must have a `.golden.md` file beside it. Both `plan.py` and `foreman.py` refuse `--project`, the flag before version 2.0.0: it exits `2` with `did you mean --build <name>?`.
-
-```bash
-poetry run python3 modules/orchestrator/scripts/plan.py --directive data/my-directive.md --build my-app
-```
-
-### `foreman.py` — build the milestones
-
-```
-foreman.py --thread UUID --build NAME [options]
-```
-
-Runs every milestone after the checkpoint, in order, and stops at the first problem.
-
-| Option | Default | Meaning |
-|---|---|---|
-| `--thread`, `--thread-id` | required | Thread UUID. An unknown UUID is added to the thread store. |
-| `--build` | required | The target project's name: its directory under `data/`. |
-| `--container` | `<build>-delta-1` | Container name recorded in the event log. It does not choose where tests run. |
-| `--model` | `claude_model` in `workflow.yaml` | Claude model for both phases. |
-| `--phase1-model` | the `--model` value | Model for Phase 1 only. |
-| `--phase1-model-map` | none | JSON file mapping milestone numbers (or `"default"`) to Phase 1 models. |
-| `--effort` | `claude_effort` in `workflow.yaml` | One of `low`, `medium`, `high`, `xhigh`, `max`. |
-| `--phase1-effort` | the `--effort` value | Effort level for Phase 1 only. |
-| `--timeout` | `foreman_timeout` in `workflow.yaml` | Seconds allowed for each Claude Code invocation. |
-| `--dry-run` | off | Print the milestones that would run and exit. |
-
-| Exit code | Meaning |
-|---|---|
-| `0` | All milestones are complete, or none were left to run. |
-| `1` | A phase failed, the commit check failed, or an invocation timed out. The checkpoint stays on the last good milestone. An invalid thread UUID, a build directory that does not exist, an invalid build name or a bad `--phase1-model-map` also exits `1`, before anything runs. |
-| `2` | Paused, not failed: a usage limit, or an operator review the agent requested. Re-run the same command to resume. An option the parser rejects, such as `--project` or a missing `--build`, also exits `2`, before anything runs. |
-
-```bash
-poetry run python3 modules/orchestrator/scripts/foreman.py --thread 123e4567-e89b-12d3-a456-426614174000 --build my-app
-```
-
-Add `--dry-run` to list the milestones that would run.
+The [command reference](docs/commands.md) gives the usage, options and exit codes of `init.py`, `plan.py` and `foreman.py`, with the planner's warnings and the Foreman's retries.
 
 ## Configuration
 
-The framework reads its keys from `.env` at the repository root, and its models, timeouts and retry policy from `blueprints/personas/workflow.yaml`. Only `GOOGLE_API_KEY` and `HOST_PROJECT_ROOT` are required; Claude needs no key. `workflow.yaml` holds the current values. A missing `GOOGLE_API_KEY` or required `workflow.yaml` key raises an error instead of falling back. `HOST_PROJECT_ROOT` is not checked: set it before `docker compose up`.
+The framework reads its keys from `.env` at the root of your checkout, and its models, timeouts and retry policy from `blueprints/personas/workflow.yaml`, which holds their current values. `.env` needs two keys:
 
-## Development
+- `GOOGLE_API_KEY`, for the planner. A missing key raises an error, and `GEMINI_API_KEY` alone isn't enough.
+- `HOST_PROJECT_ROOT`, the full path of your checkout, which the framework's container uses to mount it. Nothing checks this one (see the [Quickstart's step 1](docs/quickstart.md#1-install-directive-loop-and-its-console)).
 
-The framework's tests run in the container. The three scripts run on your machine, because the Foreman needs your Claude Code login.
+Claude needs no key: the coding agent is Claude Code, signed in to your Claude subscription. A required setting missing from `workflow.yaml` also raises an error, instead of falling back to a default.
+
+**A target's own `.env`.** Each target project has its own `.env`, which `init.py` creates empty. Before you start the target's container, set `HOST_PROJECT_ROOT` there to the target's own full path.
+
+**Which checkout.** When `DELTA_FRAMEWORK_ROOT` is set, the three scripts create and find target projects in the checkout it names, whatever the current directory. The console reads the same variable, which is why the [Quickstart's step 1](docs/quickstart.md#1-install-directive-loop-and-its-console) sets it.
+
+**Model providers.** The planner always uses Google Gemini: `gemini_model` in `workflow.yaml` chooses which Gemini model, not the provider. Supporting another provider would take code changes in `agents/engineering.py`, which names the provider, and in `llm_factory.py`, which rejects any other with `Unknown provider`. The coding agent is always Claude Code.
+
+## Working on the framework itself
+
+Directive Loop is built by its own loop. Its code in `modules/` is built from the directives in `.ai/_directives/`, and each rebuild that is kept becomes a new generation.
+
+### Its directives
+
+The framework's directives are written for the agents that build from them, not for a human reader. The planner reads them, and the coding agent receives parts of them in each milestone. Their length and density are set by what measurably helps those agents carry each requirement into the milestones, so they read as a working specification of the whole system, not as documentation.
+
+They also carry markers from the project's development record. The markers point to builds, reviews and notes that are not published:
+
+- build names such as `cde-42-8`, and amendment numbers such as `#251`;
+- `@incident:` tags, which also tell the planner to keep the passage word for word;
+- `@produces:` tags, which mark a requirement whose arrival in the milestones is measured by `deltactl eval anchors`. That command belongs to the console, [deltactl](https://github.com/deltafoundry-ai/deltactl), which has its own repository. The planner removes these tags before the model writes each milestone.
+
+The markers stay until a measured comparison shows that removing them doesn't make planning worse.
+
+### Its tests
+
+The framework's tests run in its container, not on your machine:
 
 ```bash
 docker compose exec -T delta pytest /app/modules --timeout=20 < /dev/null                        # full suite
 docker compose exec -T delta pytest /app/modules/core/tests/test_persistence.py --timeout=20 < /dev/null   # one file
 ```
 
-Always pass `-T` and `< /dev/null`, or non-interactive shells can hang. Inside the container, address services at `127.0.0.1`, not `localhost`. The `modules/` directory is mounted into the container, so source edits take effect immediately. After changing `modules/core/pyproject.toml` or `modules/orchestrator/pyproject.toml`, or their lock files, rebuild with `docker compose up -d --build`. After changing the root `pyproject.toml`, re-run `poetry install`.
+- **Always pass `-T` and `< /dev/null`,** or the command can hang in a non-interactive shell.
+- **Inside the container,** address services at `127.0.0.1`, not `localhost`.
+- **Source edits take effect at once,** because `modules/` is mounted into the container. After changing `modules/core/pyproject.toml`, `modules/orchestrator/pyproject.toml` or their lock files, rebuild with `docker compose up -d --build`. After changing the root `pyproject.toml`, re-run `poetry install`, which installs the scripts' dependencies on your machine.
 
-Tests never call a live model or start a real build.
+No test calls a live model or starts a real build.
 
 ## License
 
