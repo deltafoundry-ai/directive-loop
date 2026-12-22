@@ -48,11 +48,14 @@ Two checks run in every plan. Before any milestone is written, the planner warns
 - a test that asserts a name doesn't exist, which breaks once a later milestone adds it;
 - a test that checks that a name is unused in part of the code by searching the source text, not by testing behavior, which breaks once a later milestone uses the name for something else.
 
-The other checks need a `.golden.md`. They look for anything lost between the directive and the milestones:
+The other checks need a `.golden.md`. The planner appends to each milestone its golden entry and the contract text that entry names, and the first three checks compare that appended text with what the model wrote. The checks look for anything lost or changed between the directive and the milestones:
 
-- a milestone leaves out a test that its golden entry names;
 - a milestone cites text that it says it carries but doesn't. The coding agent reads only its milestone, so it never sees that text;
+- a milestone line states a phrase plainly where the appended text states that phrase only after NOT, NEVER or "(not". The line may have lost the directive's negation;
+- a milestone gives a function a return type other than every one that the contract or the appended text states for that function. The warning lists the types they do state. Only the outer type is compared, so `list[str]` against `list[int]` is not flagged;
 - a `.contract.md` section reaches no milestone. This check runs only when the golden maps sections to milestones, and it skips the sections the golden lists under `**Gate sections:**`.
+
+**Where the warnings are kept.** Besides the terminal, each plan run writes every warning to `.ai/synthesis/WARNINGS.md` in the build, as it is given. Each directive gets its own section there, headed with the directive's file name and closed with the number of warnings, or with the error that stopped the run. A later plan run adds its sections after the earlier ones.
 
 ## `foreman.py`: build the milestones
 
