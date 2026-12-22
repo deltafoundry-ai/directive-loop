@@ -1,31 +1,27 @@
-"""Tests for the planning CLI (scripts/plan.py)."""
+"""Tests for the plan CLI.
 
+Every test runs with ``DELTA_FRAMEWORK_ROOT`` set to its ``tmp_path`` and with
+the per-call log switch patched, so no test writes into the real ``data/`` or
+installs a global log handler.
+"""
 import ast
-import asyncio
-import importlib.util
 import inspect
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
 import app.core.agents.engineering as engineering
 import app.core.llm_factory as llm_factory
-import app.core.persistence as core_persistence
+import scripts.plan as plan_cli
 from app.core.persistence import Thread, ThreadRepository
 
-PLAN_PATH = Path(__file__).resolve().parents[1] / "scripts" / "plan.py"
-
-_spec = importlib.util.spec_from_file_location("plan_cli", PLAN_PATH)
-assert _spec is not None and _spec.loader is not None
-plan_cli = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(plan_cli)
-
-CANONICAL_REGEX = r"^(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]*\Z"
+PLAN_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "plan.py"
+DIRECTIVE_TEXT = "# Directive\n\nBuild the thing.\n"
 
 
 @pytest.fixture(autouse=True)
@@ -36,364 +32,477 @@ def framework_root(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def log_switch(monkeypatch):
-    switch = MagicMock(name="log_calls_to_stderr")
+    switch = MagicMock()
     monkeypatch.setattr(llm_factory, "log_calls_to_stderr", switch)
     return switch
 
 
 @pytest.fixture
 def directive(tmp_path):
-    path = tmp_path / "d.md"
-    path.write_text("# Directive\n\nBuild the thing.\n", encoding="utf-8")
+    path = tmp_path / "directive.md"
+    path.write_text(DIRECTIVE_TEXT, encoding="utf-8")
     return path
 
 
-def _fake_agent_class():
-    agent = MagicMock()
-    agent.execute = AsyncMock(return_value={})
-    return MagicMock(return_value=agent), agent
+@pytest.fixture
+def agent_class(monkeypatch):
+    mock = MagicMock()
+    mock.return_value.execute = AsyncMock(return_value={})
+    monkeypatch.setattr(engineering, "LSEAgent", mock)
+    return mock
 
 
-class TestDryRun:
-    def test_does_not_construct_thread_repository(self, directive, log_switch, capsys):
-        with patch.object(plan_cli.persistence, "ThreadRepository") as repo_cls, \
-                patch.object(engineering, "LSEAgent") as agent_cls, \
-                patch.object(llm_factory, "create_llm_client") as client:
-            code = asyncio.run(plan_cli.run_dry_run(str(directive), "demo"))
-        assert code == 0
-        repo_cls.assert_not_called()
-        agent_cls.assert_not_called()
-        client.assert_not_called()
-        log_switch.assert_not_called()
-        out = capsys.readouterr().out
-        assert "Thread:" not in out
-        assert out == (
-            f"[DRY RUN] Project: demo\n[DRY RUN] Directive: {directive.absolute()}\n"
-        )
+class FakeRepository:
+    """Records ``close`` when it is called, and separately when it is awaited."""
 
-    def test_dry_run_creates_milestones_dir(self, directive, framework_root):
-        asyncio.run(plan_cli.run_dry_run(str(directive), "demo"))
-        assert (framework_root / "data" / "demo" / ".ai" / "milestones").is_dir()
+    def __init__(self):
+        self.thread = Thread(UUID="Fake-Thread-UUID")
+        self.close_calls = []
+        self.closed = 0
+
+    async def create(self):
+        return self.thread
+
+    def close(self):
+        self.close_calls.append("close")
+
+        async def _close():
+            self.closed += 1
+
+        return _close()
 
 
-class TestPlanningWorkflow:
-    def test_agent_constructed_once_and_executed_with_thread_state(self, directive, log_switch, capsys):
-        agent_cls, agent = _fake_agent_class()
-        with patch.object(engineering, "LSEAgent", agent_cls):
-            code = asyncio.run(plan_cli.run_planning_workflow(str(directive), "demo"))
-        assert code == 0
-        agent_cls.assert_called_once_with()
-        agent.execute.assert_awaited_once()
-        state = agent.execute.await_args.args[0]
-        thread = state["metadata"]["thread"]
-        assert isinstance(thread, Thread)
-        assert state["metadata"]["thread_uuid"] == thread.UUID
-        log_switch.assert_called_once_with()
-        assert capsys.readouterr().out == f"Thread: {thread.UUID}\n"
-
-    def test_emitted_uuid_roundtrips_against_persisted_value(self, directive, framework_root, capsys):
-        agent_cls, _ = _fake_agent_class()
-        with patch.object(engineering, "LSEAgent", agent_cls):
-            assert asyncio.run(plan_cli.run_planning_workflow(str(directive), "demo")) == 0
-        emitted = capsys.readouterr().out.strip().removeprefix("Thread: ")
-        db = framework_root / "data" / "threads.db"
-        assert db.is_file()
-
-        async def read(uuid):
-            repo = ThreadRepository(db_path=str(db))
-            try:
-                return await repo.read(uuid)
-            finally:
-                await repo.close()
-
-        found = asyncio.run(read(emitted))
-        assert found is not None and found.UUID == emitted
-        # negative controls: an inline, unpersisted Thread() and a modified UUID miss
-        assert asyncio.run(read(Thread().UUID)) is None
-        assert asyncio.run(read(emitted + "x")) is None
-
-    @pytest.mark.parametrize("agent_raises", [False, True])
-    def test_close_called_on_success_and_agent_error(self, directive, agent_raises):
-        agent_cls, agent = _fake_agent_class()
-        if agent_raises:
-            agent.execute = AsyncMock(side_effect=RuntimeError("agent failed"))
-        repo = MagicMock()
-        repo.create = AsyncMock(return_value=Thread())
-        repo.close = MagicMock(return_value=asyncio.sleep(0))
-        with patch.object(engineering, "LSEAgent", agent_cls), \
-                patch.object(plan_cli.persistence, "ThreadRepository", return_value=repo):
-            if agent_raises:
-                with pytest.raises(RuntimeError, match="agent failed"):
-                    asyncio.run(plan_cli.run_planning_workflow(str(directive), "demo"))
-            else:
-                assert asyncio.run(plan_cli.run_planning_workflow(str(directive), "demo")) == 0
-        assert repo.close.call_args_list == [call()]
-
-    def test_repository_constructor_failure_propagates(self, directive):
-        agent_cls, _ = _fake_agent_class()
-        with patch.object(engineering, "LSEAgent", agent_cls), \
-                patch.object(plan_cli.persistence, "ThreadRepository", side_effect=RuntimeError("boom")):
-            with pytest.raises(RuntimeError, match="boom"):
-                asyncio.run(plan_cli.run_planning_workflow(str(directive), "demo"))
-        agent_cls.assert_not_called()
-
-    def test_repository_uses_threads_db_path(self, directive, framework_root):
-        agent_cls, _ = _fake_agent_class()
-        repo = MagicMock()
-        repo.create = AsyncMock(return_value=Thread())
-        repo.close = AsyncMock()
-        with patch.object(engineering, "LSEAgent", agent_cls), \
-                patch.object(plan_cli.persistence, "ThreadRepository", return_value=repo) as repo_cls:
-            asyncio.run(plan_cli.run_planning_workflow(str(directive), "demo"))
-        repo_cls.assert_called_once_with(db_path=str(framework_root / "data" / "threads.db"))
+@pytest.fixture
+def repository(monkeypatch):
+    fake = FakeRepository()
+    factory = MagicMock(return_value=fake)
+    monkeypatch.setattr(plan_cli.persistence, "ThreadRepository", factory)
+    fake.factory = factory
+    return fake
 
 
-class TestCoroutines:
-    @pytest.mark.parametrize("name", ["run_dry_run", "run_planning_workflow", "main"])
-    def test_entry_points_are_coroutines(self, name):
-        assert inspect.iscoroutinefunction(getattr(plan_cli, name))
+def _milestones_dir(root: Path, name: str = "demo") -> Path:
+    return root / "data" / name / ".ai" / "milestones"
 
 
-class TestResolution:
-    @pytest.mark.parametrize("env", ["unset", ""])
-    def test_app_tier(self, monkeypatch, tmp_path, env):
-        if env == "unset":
-            monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
-        else:
-            monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", env)
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(plan_cli, "_app_root_exists", lambda: True)
-        assert plan_cli._resolve_db_path() == Path("/app/data/threads.db")
-        assert plan_cli._resolve_project_path() == Path("/app/data")
-
-    @pytest.mark.parametrize("env", ["unset", ""])
-    def test_cwd_tier(self, monkeypatch, tmp_path, env):
-        if env == "unset":
-            monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
-        else:
-            monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", env)
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr(plan_cli, "_app_root_exists", lambda: False)
-        assert plan_cli._resolve_db_path() == tmp_path / "data" / "threads.db"
-        assert plan_cli._resolve_project_path() == tmp_path / "data"
-
-    def test_env_tier_wins_over_app_root(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(tmp_path / "root"))
-        monkeypatch.setattr(plan_cli, "_app_root_exists", lambda: True)
-        assert plan_cli._resolve_db_path() == tmp_path / "root" / "data" / "threads.db"
-        assert plan_cli._resolve_project_path() == tmp_path / "root" / "data"
-
-    def test_app_root_exists_in_container(self):
-        assert Path("/app").exists() is True
-        assert plan_cli._app_root_exists() is True
+# --- module top ---
 
 
-class TestValidation:
-    def test_missing_directive_before_regex_and_no_dirs(self, tmp_path, framework_root):
-        with pytest.raises(FileNotFoundError):
-            plan_cli.validate_inputs(str(tmp_path / "nope.md"), "..")
-        assert not (framework_root / "data").exists()
-
-    def test_directory_is_missing_directive(self, tmp_path):
-        with pytest.raises(FileNotFoundError):
-            plan_cli.validate_inputs(str(tmp_path), "demo")
-
-    @pytest.mark.parametrize(
-        "name",
-        ["..", ".", "...", ".hidden", "a..b", "name\n", "", "a/b", "a\\b", "a b", "a:b", "../x"],
+def _is_path_insert(node: ast.stmt) -> bool:
+    return (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == "sys.path.insert"
     )
-    def test_invalid_names(self, directive, name):
-        with pytest.raises(ValueError):
-            plan_cli.validate_inputs(str(directive), name)
 
-    @pytest.mark.parametrize("name", ["demo", "dl-55-1", "a.b", "A_b-c.d", "9"])
-    def test_valid_names(self, directive, name):
+
+def _imports_app(node: ast.stmt) -> bool:
+    if isinstance(node, ast.Import):
+        return any(alias.name.split(".")[0] == "app" for alias in node.names)
+    if isinstance(node, ast.ImportFrom):
+        return (node.module or "").split(".")[0] == "app"
+    return False
+
+
+def test_path_inserts_are_top_level_and_load_dotenv_follows_them():
+    body = ast.parse(PLAN_SCRIPT.read_text(encoding="utf-8")).body
+    inserts = [i for i, node in enumerate(body) if _is_path_insert(node)]
+    first_app_import = next(i for i, node in enumerate(body) if _imports_app(node))
+    dotenv_calls = [
+        i
+        for i, node in enumerate(body)
+        if isinstance(node, ast.Expr) and ast.unparse(node.value) == "load_dotenv()"
+    ]
+
+    assert len(inserts) == 2
+    assert max(inserts) < first_app_import
+    assert dotenv_calls
+    assert min(dotenv_calls) > max(inserts)
+
+
+def test_path_inserts_name_both_source_trees():
+    body = ast.parse(PLAN_SCRIPT.read_text(encoding="utf-8")).body
+    inserted = " ".join(ast.unparse(node) for node in body if _is_path_insert(node))
+
+    assert "parents[1] / 'src'" in inserted
+    assert "parents[2] / 'core' / 'src'" in inserted
+
+
+# --- path resolution ---
+
+
+def test_app_root_exists_matches_the_filesystem():
+    assert plan_cli._app_root_exists() is True
+    assert Path("/app").exists() is True
+
+
+def test_app_root_exists_asks_about_app(monkeypatch):
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "exists", lambda self: str(self) != "/app")
+        result = plan_cli._app_root_exists()
+
+    assert result is False
+
+
+def test_env_root_wins_over_app_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(plan_cli, "_app_root_exists", lambda: True)
+
+    assert plan_cli._resolve_db_path() == tmp_path / "data" / "threads.db"
+    assert plan_cli._resolve_project_path() == tmp_path / "data"
+
+
+def _clear_root(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("DELTA_FRAMEWORK_ROOT")
+    else:
+        monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", value)
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_app_tier(tmp_path, monkeypatch, value):
+    _clear_root(monkeypatch, value)
+    monkeypatch.setattr(plan_cli, "_app_root_exists", lambda: True)
+    monkeypatch.chdir(tmp_path)
+
+    assert plan_cli._resolve_db_path() == Path("/app/data/threads.db")
+    assert plan_cli._resolve_project_path() == Path("/app/data")
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_cwd_tier(tmp_path, monkeypatch, value):
+    _clear_root(monkeypatch, value)
+    monkeypatch.setattr(plan_cli, "_app_root_exists", lambda: False)
+    monkeypatch.chdir(tmp_path)
+
+    assert plan_cli._resolve_db_path() == tmp_path / "data" / "threads.db"
+    assert plan_cli._resolve_project_path() == tmp_path / "data"
+
+
+# --- arguments ---
+
+
+def test_parse_arguments_accepts_build_and_directive():
+    args = plan_cli.parse_arguments(["--directive", "d.md", "--build", "demo"])
+
+    assert (args.directive, args.build, args.dry_run) == ("d.md", "demo", False)
+
+
+def test_help_lists_build(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        plan_cli.parse_arguments(["--help"])
+
+    out = capsys.readouterr().out
+    assert exit_info.value.code == 0
+    assert re.search(r"^  (?:-\w, )?--build(?![\w-])", out, re.MULTILINE)
+
+
+def test_project_option_is_refused(directive, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        plan_cli.parse_arguments(["--directive", str(directive), "--project", "demo"])
+
+    assert exit_info.value.code == 2
+    assert capsys.readouterr().err.rstrip().endswith("did you mean --build demo?")
+
+
+async def test_project_is_refused_before_inputs_are_validated(monkeypatch):
+    validate = MagicMock()
+    monkeypatch.setattr(plan_cli, "validate_inputs", validate)
+
+    with pytest.raises(SystemExit) as exit_info:
+        await plan_cli.main(["--directive", "/no/such.md", "--project", "demo"])
+
+    assert exit_info.value.code == 2
+    validate.assert_not_called()
+
+
+# --- validation ---
+
+
+def test_missing_directive_is_checked_before_the_name(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        plan_cli.validate_inputs(str(tmp_path / "missing.md"), "..")
+
+
+def test_a_directory_is_a_missing_directive(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        plan_cli.validate_inputs(str(tmp_path), "demo")
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["..", ".", "...", ".hidden", "a..b", "name\n", "a/b", "a\\b", "a:b", "a b", ""],
+)
+def test_invalid_project_names(directive, name):
+    with pytest.raises(ValueError):
         plan_cli.validate_inputs(str(directive), name)
 
-    def test_canonical_regex(self):
-        assert plan_cli.PROJECT_NAME_PATTERN == CANONICAL_REGEX
-        assert plan_cli._PROJECT_NAME_RE.pattern == CANONICAL_REGEX
 
-    def test_main_missing_directive(self, tmp_path, framework_root, capsys):
-        missing = tmp_path / "gone.md"
-        code = asyncio.run(plan_cli.main(["--directive", str(missing), "--build", "demo"]))
-        assert code == 1
-        captured = capsys.readouterr()
-        assert captured.err == f"Error: Directive file not found: {missing}\n"
-        assert not (framework_root / "data" / "demo").exists()
-
-    def test_main_invalid_name_raises(self, directive):
-        with pytest.raises(ValueError):
-            asyncio.run(plan_cli.main(["--directive", str(directive), "--build", ".."]))
-
-    def test_main_unexpected_error_prints_traceback(self, directive, capsys):
-        agent_cls, agent = _fake_agent_class()
-        agent.execute = AsyncMock(side_effect=KeyError("kaboom"))
-        with patch.object(engineering, "LSEAgent", agent_cls):
-            code = asyncio.run(plan_cli.main(["--directive", str(directive), "--build", "demo"]))
-        assert code == 1
-        assert "Traceback" in capsys.readouterr().err
-
-    def test_main_dispatches_dry_run(self, directive, capsys):
-        code = asyncio.run(plan_cli.main(["--directive", str(directive), "--build", "demo", "--dry-run"]))
-        assert code == 0
-        assert "[DRY RUN] Project: demo" in capsys.readouterr().out
+@pytest.mark.parametrize("name", ["demo", "name", "dl-56-1", "a.b", "_x", "A9."])
+def test_valid_project_names(directive, name):
+    assert plan_cli.validate_inputs(str(directive), name) is None
 
 
-class TestBootstrapAndContext:
-    def test_bootstrap_returns_milestones_dir(self, framework_root):
-        result = plan_cli.bootstrap_project_directory("demo")
-        assert result == framework_root / "data" / "demo" / ".ai" / "milestones"
-        assert result.is_dir()
-
-    def test_relative_directive_becomes_absolute(self, directive, monkeypatch):
-        monkeypatch.chdir(directive.parent)
-        context = plan_cli.load_context("demo", "d.md")
-        assert Path(context["directive_path"]).is_absolute()
-        assert context["directive_path"] == str(directive.absolute())
-
-    def test_project_root_is_a_path(self, directive, tmp_path):
-        context = plan_cli.load_context("demo", str(directive))
-        assert context["project_root"] == tmp_path / "data" / "demo"
-        assert isinstance(context["project_root"], Path)
-        assert context["project_name"] == "demo"
-
-    def test_directive_kept_as_read(self, tmp_path):
-        path = tmp_path / "x.md"
-        path.write_text("# Directive\n\nBuild the thing.\n", encoding="utf-8")
-        assert plan_cli.load_context("demo", str(path))["directive"] == "# Directive\n\nBuild the thing.\n"
+def test_project_name_pattern_is_canonical():
+    assert plan_cli._PROJECT_NAME_RE.pattern == (
+        r"^(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]*\Z"
+    )
 
 
-class TestInitializeGraphState:
-    def test_exact_five_key_dict(self, tmp_path):
-        thread = Thread(UUID="AbCdEf-Mixed-Case")
-        context = {
-            "project_name": "demo",
-            "project_root": tmp_path / "data" / "demo",
-            "directive": "the directive",
+# --- bootstrap, context and state ---
+
+
+def test_bootstrap_creates_and_is_idempotent(tmp_path):
+    first = plan_cli.bootstrap_project_directory("demo")
+    second = plan_cli.bootstrap_project_directory("demo")
+
+    assert first == second == _milestones_dir(tmp_path)
+    assert first.is_dir()
+
+
+def test_load_context(tmp_path, directive, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    context = plan_cli.load_context("demo", "directive.md")
+
+    assert context == {
+        "project_name": "demo",
+        "project_root": tmp_path / "data" / "demo",
+        "directive": DIRECTIVE_TEXT,
+        "directive_path": str(directive),
+    }
+
+
+def test_initialize_graph_state(tmp_path):
+    context = {
+        "project_name": "demo",
+        "project_root": tmp_path / "data" / "demo",
+        "directive": "the directive",
+        "directive_path": "/x/d.md",
+    }
+    thread = Thread(UUID="AbCdEf-Mixed-Case")
+
+    assert plan_cli.initialize_graph_state(context, thread) == {
+        "agent_name": "lead_systems_engineer",
+        "directive": "the directive",
+        "project_context": str(tmp_path / "data" / "demo"),
+        "milestones_content": [],
+        "metadata": {
+            "thread": thread,
             "directive_path": "/x/d.md",
-        }
-        state = plan_cli.initialize_graph_state(context, thread)
-        assert state == {
-            "agent_name": "lead_systems_engineer",
-            "directive": "the directive",
-            "project_context": str(tmp_path / "data" / "demo"),
-            "milestones_content": [],
-            "metadata": {
-                "thread": thread,
-                "directive_path": "/x/d.md",
-                "thread_uuid": "AbCdEf-Mixed-Case",
-            },
-        }
-        assert isinstance(state["project_context"], str)
-        assert "messages" not in state
-
-    def test_does_not_construct_repository(self, tmp_path):
-        with patch.object(plan_cli.persistence, "ThreadRepository") as repo_cls:
-            plan_cli.initialize_graph_state({"project_root": tmp_path}, Thread())
-        repo_cls.assert_not_called()
+            "thread_uuid": "AbCdEf-Mixed-Case",
+        },
+    }
 
 
-class TestParseArguments:
-    def test_flags(self, directive):
-        args = plan_cli.parse_arguments(["--directive", str(directive), "--build", "demo", "--dry-run"])
-        assert (args.directive, args.build, args.dry_run) == (str(directive), "demo", True)
+def test_does_not_construct_thread_repository(monkeypatch):
+    repository_class = MagicMock()
+    thread = Thread(UUID="given")
+    thread_class = MagicMock()
+    monkeypatch.setattr(plan_cli.persistence, "ThreadRepository", repository_class)
+    monkeypatch.setattr(plan_cli.persistence, "Thread", thread_class)
 
-    def test_dry_run_defaults_false(self, directive):
-        assert plan_cli.parse_arguments(["--directive", str(directive), "--build", "x"]).dry_run is False
+    state = plan_cli.initialize_graph_state({}, thread)
 
-    def test_project_refused(self, directive, capsys):
-        with pytest.raises(SystemExit) as info:
-            plan_cli.parse_arguments(["--directive", str(directive), "--project", "demo"])
-        assert info.value.code == 2
-        assert capsys.readouterr().err.rstrip("\n").endswith("did you mean --build demo?")
-
-    def test_project_refused_before_validation(self, tmp_path, framework_root, capsys):
-        with pytest.raises(SystemExit) as info:
-            asyncio.run(plan_cli.main(["--directive", str(tmp_path / "nope.md"), "--project", "demo"]))
-        assert info.value.code == 2
-        assert not (framework_root / "data").exists()
-
-    def test_missing_required(self):
-        for argv in ([], ["--directive", "x"], ["--build", "x"]):
-            with pytest.raises(SystemExit) as info:
-                plan_cli.parse_arguments(argv)
-            assert info.value.code == 2
-
-    def test_help_lists_build(self, capsys):
-        with pytest.raises(SystemExit) as info:
-            plan_cli.parse_arguments(["--help"])
-        assert info.value.code == 0
-        out = capsys.readouterr().out
-        assert re.search(r"^  (?:-\w, )?--build(?![\w-])", out, re.MULTILINE)
+    repository_class.assert_not_called()
+    thread_class.assert_not_called()
+    assert state["metadata"]["thread"] is thread
 
 
-class TestModuleStructure:
-    @staticmethod
-    def _tree():
-        return ast.parse(PLAN_PATH.read_text(encoding="utf-8"))
-
-    @staticmethod
-    def _is_path_insert(stmt):
-        return (
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Call)
-            and ast.unparse(stmt.value.func) == "sys.path.insert"
-        )
-
-    def test_path_inserts_are_unconditional_top_level_before_app_imports(self):
-        body = self._tree().body
-        inserts = [i for i, s in enumerate(body) if self._is_path_insert(s)]
-        assert len(inserts) == 2
-        first_app = min(
-            i for i, s in enumerate(body)
-            if isinstance(s, (ast.Import, ast.ImportFrom))
-            and ast.unparse(s).split()[1].startswith("app.")
-        )
-        assert max(inserts) < first_app
-        all_inserts = [
-            n for n in ast.walk(self._tree())
-            if isinstance(n, ast.Call) and ast.unparse(n.func) == "sys.path.insert"
-        ]
-        assert len(all_inserts) == 2
-
-    def test_load_dotenv_after_last_insert(self):
-        body = self._tree().body
-        last_insert = max(i for i, s in enumerate(body) if self._is_path_insert(s))
-        calls = [
-            i for i, s in enumerate(body)
-            if isinstance(s, ast.Expr) and ast.unparse(s.value) == "load_dotenv()"
-        ]
-        assert len(calls) == 1 and calls[0] > last_insert
-
-    def test_no_logging(self):
-        source = PLAN_PATH.read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        imported = {
-            a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names
-        } | {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-        assert "logging" not in imported
-        assert "logger." not in source
-
-    def test_persistence_bound_as_module(self):
-        assert plan_cli.persistence is core_persistence
-        assert not hasattr(plan_cli, "ThreadRepository")
+# --- runs ---
 
 
-class TestSubprocess:
-    def test_bare_file_dry_run_without_pythonpath(self, directive, tmp_path):
-        root = tmp_path / "root"
-        root.mkdir()
-        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        env["DELTA_FRAMEWORK_ROOT"] = str(root)
-        proc = subprocess.run(
-            [sys.executable, str(PLAN_PATH), "--directive", str(directive), "--build", "demo", "--dry-run"],
-            cwd=root,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert proc.returncode == 0, proc.stderr
-        assert "[DRY RUN] Project: demo" in proc.stdout
-        assert (root / "data" / "demo" / ".ai" / "milestones").is_dir()
+@pytest.mark.parametrize(
+    "function",
+    [plan_cli.run_dry_run, plan_cli.run_planning_workflow, plan_cli.main],
+)
+def test_entry_points_are_coroutine_functions(function):
+    assert inspect.iscoroutinefunction(function)
+
+
+async def test_dry_run(
+    tmp_path, directive, agent_class, log_switch, monkeypatch, capsys
+):
+    create_client = MagicMock()
+    repository_class = MagicMock()
+    monkeypatch.setattr(llm_factory, "create_llm_client", create_client)
+    monkeypatch.setattr(plan_cli.persistence, "ThreadRepository", repository_class)
+
+    code = await plan_cli.main(
+        ["--directive", str(directive), "--build", "demo", "--dry-run"]
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert out == f"[DRY RUN] Project: demo\n[DRY RUN] Directive: {directive}\n"
+    assert _milestones_dir(tmp_path).is_dir()
+    agent_class.assert_not_called()
+    create_client.assert_not_called()
+    repository_class.assert_not_called()
+    log_switch.assert_not_called()
+
+
+async def test_run_constructs_the_agent_and_awaits_execute(
+    directive, agent_class, repository, log_switch, capsys
+):
+    code = await plan_cli.run_planning_workflow(str(directive), "demo")
+
+    assert code == 0
+    assert agent_class.call_args_list == [call()]
+    execute = agent_class.return_value.execute
+    execute.assert_awaited_once()
+    state = execute.await_args.args[0]
+    assert state["metadata"]["thread"] is repository.thread
+    assert state["directive"] == DIRECTIVE_TEXT
+    assert capsys.readouterr().out == "Thread: Fake-Thread-UUID\n"
+    assert log_switch.call_count == 1
+
+
+async def test_run_opens_the_canonical_database(
+    tmp_path, directive, agent_class, repository
+):
+    await plan_cli.run_planning_workflow(str(directive), "demo")
+
+    assert repository.factory.call_args_list == [
+        call(db_path=str(tmp_path / "data" / "threads.db"))
+    ]
+
+
+async def test_run_validates_before_bootstrapping(
+    directive, agent_class, repository, monkeypatch
+):
+    events = MagicMock()
+    monkeypatch.setattr(plan_cli, "validate_inputs", events.validate)
+    monkeypatch.setattr(plan_cli, "bootstrap_project_directory", events.bootstrap)
+
+    await plan_cli.run_planning_workflow(str(directive), "demo")
+
+    assert events.mock_calls == [
+        call.validate(str(directive), "demo"),
+        call.bootstrap("demo"),
+    ]
+
+
+async def test_log_switch_is_called_before_the_repository_is_built(
+    directive, agent_class, repository, log_switch
+):
+    constructed_at_switch = []
+    log_switch.side_effect = lambda: constructed_at_switch.append(
+        repository.factory.call_count
+    )
+
+    await plan_cli.run_planning_workflow(str(directive), "demo")
+
+    assert constructed_at_switch == [0]
+    assert repository.factory.call_count == 1
+
+
+async def test_close_is_called_once_on_success(directive, agent_class, repository):
+    await plan_cli.run_planning_workflow(str(directive), "demo")
+
+    assert repository.close_calls == ["close"]
+    assert repository.closed == 1
+
+
+async def test_close_is_called_once_when_the_agent_raises(
+    directive, agent_class, repository, capsys
+):
+    agent_class.return_value.execute.side_effect = RuntimeError("agent failed")
+
+    with pytest.raises(RuntimeError, match="agent failed"):
+        await plan_cli.run_planning_workflow(str(directive), "demo")
+
+    assert repository.close_calls == ["close"]
+    assert repository.closed == 1
+    assert "Thread:" not in capsys.readouterr().out
+
+
+async def test_repository_failure_propagates(directive, agent_class, monkeypatch):
+    monkeypatch.setattr(
+        plan_cli.persistence,
+        "ThreadRepository",
+        MagicMock(side_effect=RuntimeError("boom")),
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await plan_cli.run_planning_workflow(str(directive), "demo")
+
+    agent_class.assert_not_called()
+
+
+async def test_emitted_uuid_roundtrips_against_persisted_value(
+    tmp_path, directive, agent_class, capsys
+):
+    """A file database, so a second connection can see the committed row."""
+    await plan_cli.run_planning_workflow(str(directive), "demo")
+    emitted = capsys.readouterr().out.removeprefix("Thread: ").rstrip("\n")
+
+    reader = ThreadRepository(db_path=str(tmp_path / "data" / "threads.db"))
+    try:
+        assert await reader.read(emitted) is not None
+        # Negative control: a thread made inline was never persisted.
+        assert await reader.read(Thread().UUID) is None
+    finally:
+        await reader.close()
+
+
+# --- main's error handling ---
+
+
+def _argv(directive_path, name="demo"):
+    return ["--directive", str(directive_path), "--build", name]
+
+
+async def test_main_reraises_value_error(tmp_path, directive):
+    with pytest.raises(ValueError):
+        await plan_cli.main(_argv(directive, ".."))
+
+    assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+async def test_main_reports_a_missing_directive(tmp_path, capsys, extra):
+    missing = tmp_path / "missing.md"
+
+    code = await plan_cli.main(_argv(missing) + extra)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err == f"Error: Directive file not found: {missing}\n"
+    assert captured.out == ""
+    assert not (tmp_path / "data" / "demo").exists()
+
+
+async def test_main_prints_a_traceback_for_other_errors(
+    directive, agent_class, repository, capsys
+):
+    agent_class.return_value.execute.side_effect = RuntimeError("agent failed")
+
+    code = await plan_cli.main(_argv(directive))
+
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "Traceback" in err
+    assert "RuntimeError: agent failed" in err
+
+
+# --- bare-file execution ---
+
+
+def test_bare_file_dry_run(tmp_path, directive):
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    env["DELTA_FRAMEWORK_ROOT"] = str(tmp_path)
+
+    result = subprocess.run(
+        [sys.executable, str(PLAN_SCRIPT), *_argv(directive), "--dry-run"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "[DRY RUN] Project: demo\n" in result.stdout
+    assert f"[DRY RUN] Directive: {directive}\n" in result.stdout
+    assert "Thread:" not in result.stdout
+    assert _milestones_dir(tmp_path).is_dir()

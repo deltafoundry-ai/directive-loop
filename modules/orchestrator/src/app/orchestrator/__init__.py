@@ -1,5 +1,8 @@
-"""Delta Orchestrator - Workflow Management"""
+"""Delta Orchestrator - Workflow Management
 
+Public symbols are resolved on first access and never cached, so importing the
+package loads nothing and a patch on the defining module takes effect at once.
+"""
 import importlib
 from typing import Any
 
@@ -19,11 +22,12 @@ __all__ = sorted(_LAZY_IMPORTS)
 
 
 def __getattr__(name: str) -> Any:
+    """Resolve an exported symbol from its defining module."""
     if name in _LAZY_IMPORTS:
-        module = importlib.import_module(_LAZY_IMPORTS[name])
-        return getattr(module, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        return getattr(importlib.import_module(_LAZY_IMPORTS[name]), name)
+    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
 
 def __dir__() -> list[str]:
+    """List the module's own names together with the lazy exports."""
     return sorted(set(globals()) | set(_LAZY_IMPORTS))

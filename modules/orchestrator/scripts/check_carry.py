@@ -1,5 +1,9 @@
-"""Carry check CLI: resolve a directive's golden ``*Carry:*`` references against its contract."""
+"""Carry check CLI: resolve a directive's carry references before planning.
 
+Usage::
+
+    python modules/orchestrator/scripts/check_carry.py --directive <file>
+"""
 import argparse
 import sys
 from pathlib import Path
@@ -11,27 +15,28 @@ from app.core.agents.engineering import _carry_resolutions  # noqa: E402
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the CLI arguments (``None`` reads ``sys.argv[1:]``)."""
+    """Parse the command line; ``None`` reads ``sys.argv[1:]``."""
     parser = argparse.ArgumentParser(
-        description="Check that a directive's carried references resolve against its contract."
+        description="Check a directive's carry references against its contract."
     )
-    parser.add_argument("--directive", required=True, help="Path to the directive markdown file")
+    parser.add_argument("--directive", required=True, help="path to the directive file")
     return parser.parse_args(argv)
 
 
 def check_carry(directive_path: str) -> int:
-    """Print each resolved reference and its items; return the process exit code."""
-    directive = Path(directive_path)
-    if not directive.is_file():
+    """Report every resolved reference. Return 1 on a missing or bad input."""
+    if not Path(directive_path).is_file():
         print(f"Error: Directive file not found: {directive_path}", file=sys.stderr)
         return 1
-    golden = directive.with_suffix(".golden.md")
-    contract = directive.with_suffix(".contract.md")
-    if not golden.exists():
+
+    golden = Path(directive_path).with_suffix(".golden.md")
+    contract = Path(directive_path).with_suffix(".contract.md")
+    if not golden.is_file():
         print(f"Error: Golden sidecar not found: {golden}", file=sys.stderr)
         return 1
     golden_text = golden.read_text(encoding="utf-8")
-    contract_text = contract.read_text(encoding="utf-8") if contract.exists() else ""
+    contract_text = contract.read_text(encoding="utf-8") if contract.is_file() else ""
+
     try:
         resolutions = _carry_resolutions(golden_text, contract_text)
     except RuntimeError as exc:
@@ -40,8 +45,8 @@ def check_carry(directive_path: str) -> int:
 
     references = 0
     warnings = 0
-    for ordinal in sorted(resolutions):
-        for ref, _text, items in resolutions[ordinal]:
+    for ordinal, resolved in sorted(resolutions.items()):
+        for ref, _text, items in resolved:
             references += 1
             print(f"Golden bullet {ordinal}: {ref}")
             for number, lines, lazy in items:
@@ -58,7 +63,7 @@ def check_carry(directive_path: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the check; return the process exit code."""
+    """Run the CLI and return its exit code."""
     return check_carry(parse_arguments(argv).directive)
 
 

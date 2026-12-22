@@ -1,5 +1,8 @@
-"""Workflow configuration loader: fail-loud accessors over blueprints/personas/workflow.yaml."""
+"""Fail-loud accessors for ``<blueprints dir>/personas/workflow.yaml``.
 
+The file is read on every call. No accessor has a hardcoded fallback or an
+environment-variable override for a configured value.
+"""
 import logging
 from collections import namedtuple
 from typing import Any
@@ -17,9 +20,10 @@ RecoveryConfig = namedtuple(
 
 
 def load_workflow_config() -> dict:
-    """Return the parsed workflow.yaml mapping whole, or {} when absent, empty or not a mapping.
+    """Return the parsed ``workflow.yaml`` mapping.
 
-    A malformed file raises yaml.YAMLError to the caller.
+    Returns ``{}`` when PyYAML is unavailable, or the file is missing, empty or
+    not a mapping. Malformed YAML raises ``yaml.YAMLError``.
     """
     try:
         import yaml
@@ -28,7 +32,7 @@ def load_workflow_config() -> dict:
 
     blueprints_dir = resolve_blueprints_dir()
     workflow_path = blueprints_dir / "personas" / "workflow.yaml"
-    if not workflow_path.is_file():
+    if not workflow_path.exists():
         return {}
 
     parsed = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
@@ -37,7 +41,7 @@ def load_workflow_config() -> dict:
     if not isinstance(parsed, dict):
         logger.warning(
             "workflow.yaml at %s parsed to %s, not a mapping; treating it as empty.",
-            str(workflow_path),
+            workflow_path,
             type(parsed).__name__,
         )
         return {}
@@ -45,6 +49,7 @@ def load_workflow_config() -> dict:
 
 
 def _require_workflow_key(key: str) -> Any:
+    """Return ``defaults.<key>``, raising ``ValueError`` if it is missing or empty."""
     defaults = load_workflow_config().get("defaults") or {}
     if key not in defaults or defaults[key] is None or defaults[key] == "":
         raise ValueError(
@@ -54,15 +59,29 @@ def _require_workflow_key(key: str) -> Any:
     return defaults[key]
 
 
+def _require_workflow_int(key: str) -> int:
+    """Return ``defaults.<key>`` as an int, raising ``ValueError`` otherwise."""
+    value = _require_workflow_key(key)
+    if isinstance(value, bool):
+        raise ValueError(f"Expected int for defaults.{key}, got bool: {value}")
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        raise ValueError(f"Invalid integer for defaults.{key}: {value}")
+
+
 def get_default_claude_model() -> str:
+    """Return ``defaults.claude_model``."""
     return _require_workflow_key("claude_model")
 
 
 def get_default_gemini_model() -> str:
+    """Return ``defaults.gemini_model``."""
     return _require_workflow_key("gemini_model")
 
 
 def get_default_claude_effort() -> str | None:
+    """Return the optional ``defaults.claude_effort``, or ``None`` when unset."""
     value = (load_workflow_config().get("defaults") or {}).get("claude_effort")
     if value is None or value == "":
         return None
@@ -74,7 +93,9 @@ def get_default_claude_effort() -> str | None:
 
 
 def get_foreman_timeout() -> int:
+    """Return ``defaults.foreman_timeout`` in seconds."""
     value = _require_workflow_key("foreman_timeout")
+    # bool is a subclass of int, so int(True) would silently give 1.
     if isinstance(value, bool):
         raise ValueError(f"Expected int for defaults.foreman_timeout, got bool: {value}")
     try:
@@ -83,17 +104,8 @@ def get_foreman_timeout() -> int:
         raise ValueError(f"Invalid integer for defaults.foreman_timeout: {value}")
 
 
-def _require_workflow_int(key: str) -> int:
-    value = _require_workflow_key(key)
-    if isinstance(value, bool):
-        raise ValueError(f"Expected int for defaults.{key}, got bool: {value}")
-    try:
-        return int(value)
-    except (ValueError, TypeError):
-        raise ValueError(f"Invalid integer for defaults.{key}: {value}")
-
-
 def get_recovery_config() -> RecoveryConfig:
+    """Return the build-recovery settings."""
     return RecoveryConfig(
         api_retry_max=_require_workflow_int("api_retry_max"),
         api_retry_base_delay_seconds=_require_workflow_int("api_retry_base_delay_seconds"),

@@ -1,6 +1,9 @@
+"""Tests for ``app.core.agents.engineering``. The LLM factory is always mocked."""
 import ast
+import asyncio
 import inspect
 import logging
+import re
 import textwrap
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,248 +11,311 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-import app.core.agents.engineering as engineering
-from app.core.llm_factory import LLMResult
+from app.core import LSEAgent
+from app.core.agents import engineering
 from app.core.agents.engineering import (
-    LSEAgent,
-    _NoRetryError,
     _extract_golden_path,
     _load_lse_persona,
     _normalize_section_id,
     _parse_plan,
 )
+from app.core.llm_factory import LLMResult
+
+EM = "\N{EM DASH}"
+EN = "\N{EN DASH}"
+PERSONA_TEXT = "persona \N{EM DASH} text\n"
 
 
 @pytest.fixture
-def persona_dir(tmp_path, monkeypatch):
+def blueprints(tmp_path, monkeypatch):
     personas = tmp_path / "personas"
     personas.mkdir()
-    (personas / "LEAD_SYSTEMS_ENGINEER.md").write_text("PERSONA TEXT é", encoding="utf-8")
+    (personas / "LEAD_SYSTEMS_ENGINEER.md").write_text(PERSONA_TEXT, encoding="utf-8")
+    (personas / "workflow.yaml").write_text(
+        "defaults:\n  gemini_model: test-gemini-model\n", encoding="utf-8"
+    )
     monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", str(tmp_path))
-    monkeypatch.setattr(engineering, "get_default_gemini_model", lambda: "test-model")
     return tmp_path
 
 
 @pytest.fixture
-def agent(persona_dir):
-    with patch.object(engineering.llm_factory, "create_llm_client") as factory:
-        factory.return_value.generate = AsyncMock()
-        yield LSEAgent()
-
-
-class TestConstruction:
-    def test_factory_called_once_with_exact_kwargs(self, persona_dir):
-        with patch.object(engineering.llm_factory, "create_llm_client") as factory:
-            a = LSEAgent()
-        factory.assert_called_once_with(
-            provider="google", model=a._model, max_output_tokens=65536
+def factory():
+    with patch("app.core.llm_factory.create_llm_client") as mocked:
+        mocked.return_value.generate = AsyncMock(
+            return_value=LLMResult(
+                text="  1. **M1 - A**: a\n",
+                finish_reason="STOP",
+                output_tokens=1,
+                reasoning_tokens=0,
+            )
         )
-        assert a._llm is factory.return_value
+        yield mocked
 
-    def test_model_from_config_loader(self, persona_dir):
-        with patch.object(engineering, "get_default_gemini_model", return_value="m-x") as g, \
-                patch.object(engineering.llm_factory, "create_llm_client") as factory:
-            a = LSEAgent()
-        g.assert_called_once_with()
-        assert a._model == "m-x"
-        assert factory.call_args.kwargs["model"] == "m-x"
 
-    def test_persona_loaded_once_as_str(self, persona_dir):
-        with patch.object(engineering.llm_factory, "create_llm_client"):
-            a = LSEAgent()
-        assert a._persona == "PERSONA TEXT é"
+@pytest.fixture
+def agent(blueprints, factory):
+    return LSEAgent()
 
-    def test_llm_config_not_forwarded(self, persona_dir):
-        with patch.object(engineering.llm_factory, "create_llm_client") as factory:
-            LSEAgent(llm_config={"model": "other", "timeout": 1})
-        assert set(factory.call_args.kwargs) == {"provider", "model", "max_output_tokens"}
-        assert factory.call_args.kwargs["model"] != "other"
 
-    def test_missing_persona_raises_naming_path(self, tmp_path):
-        with patch.object(engineering, "resolve_blueprints_dir", return_value=tmp_path), \
-                patch.object(engineering.llm_factory, "create_llm_client") as factory:
-            with pytest.raises(RuntimeError) as exc:
-                LSEAgent()
-        expected = tmp_path / "personas" / "LEAD_SYSTEMS_ENGINEER.md"
-        assert str(exc.value).startswith(f"LSE persona file not found: {expected}")
-        factory.assert_not_called()
+def _state(**extra):
+    return {"agent_name": "lse", "metadata": {}, **extra}
 
-    def test_persona_resolution_honours_blueprints_env(self, persona_dir):
-        assert _load_lse_persona() == "PERSONA TEXT é"
 
-    def test_load_persona_single_return_and_raise(self):
-        tree = ast.parse(textwrap.dedent(inspect.getsource(_load_lse_persona)))
-        nodes = list(ast.walk(tree))
-        assert sum(isinstance(n, ast.Return) for n in nodes) == 1
-        assert sum(isinstance(n, ast.Raise) for n in nodes) == 1
+# Construction and persona loading
 
-    def test_module_logger_is_name_derived(self):
-        assert engineering.logger is logging.getLogger("app.core.agents.engineering")
+
+def test_missing_persona_raises_naming_path(tmp_path, monkeypatch, factory):
+    monkeypatch.setattr(engineering, "resolve_blueprints_dir", lambda: tmp_path)
+    expected = tmp_path / "personas" / "LEAD_SYSTEMS_ENGINEER.md"
+
+    with pytest.raises(RuntimeError) as excinfo:
+        LSEAgent()
+
+    assert str(excinfo.value).startswith(f"LSE persona file not found: {expected}")
+    factory.assert_not_called()
+
+
+def test_persona_is_loaded_once_from_the_blueprints_dir(blueprints, factory):
+    with patch.object(engineering, "_load_lse_persona", wraps=_load_lse_persona) as load:
+        agent = LSEAgent()
+
+    load.assert_called_once_with()
+    assert agent._persona == PERSONA_TEXT
+
+
+def test_load_lse_persona_ast_single_exit():
+    tree = ast.parse(textwrap.dedent(inspect.getsource(_load_lse_persona)))
+    nodes = list(ast.walk(tree))
+
+    assert sum(isinstance(node, ast.Return) for node in nodes) == 1
+    assert sum(isinstance(node, ast.Raise) for node in nodes) == 1
+
+
+def test_llm_client_factory_call_contract(agent, factory):
+    assert agent._model == "test-gemini-model"
+    factory.assert_called_once_with(
+        provider="google", model=agent._model, max_output_tokens=65536
+    )
+
+
+def test_missing_gemini_model_raises_value_error(blueprints, factory, monkeypatch):
+    def missing():
+        raise ValueError("no model")
+
+    monkeypatch.setattr(engineering, "get_default_gemini_model", missing)
+    agent = LSEAgent.__new__(LSEAgent)
+
+    with pytest.raises(ValueError, match="no model"):
+        agent.__init__()
+
+    assert not hasattr(agent, "_model")
+    factory.assert_not_called()
+
+
+def _is_placeholder(node: ast.stmt) -> bool:
+    if isinstance(node, ast.Pass):
+        return True
+    if isinstance(node, ast.Expr):
+        return isinstance(node.value, ast.Constant) and node.value.value is Ellipsis
+    if isinstance(node, ast.Raise):
+        exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+        return isinstance(exc, ast.Name) and exc.id == "NotImplementedError"
+    return False
+
+
+def _placeholder_functions(source: str) -> list[str]:
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+        if all(_is_placeholder(statement) for statement in body):
+            found.append(node.name)
+    return found
 
 
 def test_no_placeholder_function_bodies():
-    tree = ast.parse(Path(engineering.__file__).read_text(encoding="utf-8"))
+    source = Path(engineering.__file__).read_text(encoding="utf-8")
 
-    def is_placeholder(body):
-        stmts = [
-            s for s in body
-            if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
-                    and isinstance(s.value.value, str))
-        ]
-        if len(stmts) != 1:
-            return not stmts
-        s = stmts[0]
-        if isinstance(s, ast.Pass):
-            return True
-        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) \
-                and s.value.value is Ellipsis:
-            return True
-        if isinstance(s, ast.Raise):
-            exc = s.exc.func if isinstance(s.exc, ast.Call) else s.exc
-            return isinstance(exc, ast.Name) and exc.id == "NotImplementedError"
-        return False
+    assert _placeholder_functions(source) == []
 
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            assert not is_placeholder(node.body), node.name
+
+def test_placeholder_scan_detects_each_form():
+    source = (
+        "def a():\n    pass\n"
+        "def b():\n    ...\n"
+        "async def c():\n    raise NotImplementedError\n"
+        "def d():\n    '''Doc.'''\n    raise NotImplementedError('later')\n"
+        "def e():\n    '''Doc only.'''\n"
+        "class F:\n    pass\n"
+        "def g():\n    return 1\n"
+    )
+
+    assert sorted(_placeholder_functions(source)) == ["a", "b", "c", "d", "e"]
+
+
+def test_module_logger_is_named_after_the_module():
+    assert engineering.logger is logging.getLogger("app.core.agents.engineering")
+
+
+# Shared helpers
 
 
 class TestSharedHelpers:
     def test_directive_path(self, agent):
-        state = {"agent_name": "x", "metadata": {"directive_path": "a/b/d.md"}}
-        assert agent._directive_path(state) == Path("a/b/d.md")
+        state = _state()
+        state["metadata"]["directive_path"] = "/dir/spec.md"
+
+        assert agent._directive_path(state) == Path("/dir/spec.md")
 
     def test_sidecar(self, agent):
-        assert agent._sidecar(Path("a/b/d.md"), ".contract.md") == Path("a/b/d.contract.md")
-
-    def test_normalize_section_id(self):
-        assert _normalize_section_id(" § 4.7.1 ") == "4.7.1"
-        assert _normalize_section_id("4.7") == "4.7"
-        assert _normalize_section_id("§4.3") == "4.3"
-
-
-class TestGeneratePlan:
-    async def test_logs_planning_mode_at_info(self, agent, caplog):
-        agent._llm.generate.return_value = MagicMock(text="1. A")
-        with caplog.at_level(logging.INFO, logger=engineering.logger.name):
-            await agent._generate_plan({"agent_name": "x", "metadata": {}, "directive": "D"})
-        records = [r for r in caplog.records if r.getMessage() == "Generating milestone plan in planning mode."]
-        assert len(records) == 1
-        assert records[0].levelno == logging.INFO
-
-    async def test_log_precedes_generate(self, agent, caplog):
-        order = []
-
-        async def gen(system, prompt):
-            order.append("generate")
-            return MagicMock(text="t")
-
-        agent._llm.generate.side_effect = gen
-        handler = logging.Handler()
-        handler.emit = lambda r: order.append("log")
-        engineering.logger.addHandler(handler)
-        old = engineering.logger.level
-        engineering.logger.setLevel(logging.INFO)
-        try:
-            await agent._generate_plan({"agent_name": "x", "metadata": {}, "directive": "D"})
-        finally:
-            engineering.logger.removeHandler(handler)
-            engineering.logger.setLevel(old)
-        assert order == ["log", "generate"]
-
-    async def test_prompt_assembly_three_sections_in_order(self, agent):
-        agent._llm.generate.return_value = MagicMock(text="plan text")
-        out = await agent._generate_plan(
-            {"agent_name": "x", "metadata": {}, "directive": "MY DIRECTIVE"}
+        assert agent._sidecar(Path("/dir/spec.md"), ".golden.md") == Path(
+            "/dir/spec.golden.md"
         )
-        assert out == "plan text"
-        system, human = agent._llm.generate.call_args.args
-        assert system == agent._persona
-        a = human.index("# Directive Content")
-        b = human.index("# Supplementary Context")
-        c = human.index("# Output Instructions")
-        assert a < b < c
-        assert "MY DIRECTIVE" in human[a:b]
-        assert engineering._PLANNING_FORMAT_OVERRIDE in human[b:c]
-        assert "List each milestone as: N. **MN - Title**: Brief description of scope." in human[c:]
-        assert "# Directive\n" not in human
+
+
+def test_normalize_section_id_strips_section_and_whitespace():
+    assert _normalize_section_id(" \N{SECTION SIGN} 4.7.1 ") == "4.7.1"
+    assert _normalize_section_id("4.7.1") == "4.7.1"
+
+
+# Golden Path extraction
 
 
 class TestExtractGoldenPath:
+    def test_extracts_golden_path(self):
+        text = (
+            "# Title\n\n## Distilled Wisdom (v2)\n\nintro\n\n### Golden Path (M1)\n"
+            "1. one\n2. two\n\n### Other\nnot this\n\n## Next\nnor this\n"
+        )
+
+        assert _extract_golden_path(text) == "1. one\n2. two"
+
+    def test_h2_terminates_golden_path(self):
+        text = "## Distilled Wisdom\n### Golden Path\nbody\n## Next\nmore\n"
+
+        assert _extract_golden_path(text) == "body"
+
     def test_missing_wisdom(self):
-        assert _extract_golden_path("# D\n### Golden Path\nbody\n") is None
+        assert _extract_golden_path("## Other\n### Golden Path\nbody\n") is None
 
     def test_missing_golden_path(self):
-        assert _extract_golden_path("## Distilled Wisdom\nfoo\n") is None
+        assert _extract_golden_path("## Distilled Wisdom\nbody\n") is None
 
     def test_next_section_immediately_after_wisdom(self):
-        text = "## Distilled Wisdom\n## Other\n### Golden Path\nbody\n"
+        text = "## Distilled Wisdom\n## Next\n### Golden Path\nbody\n"
+
         assert _extract_golden_path(text) is None
 
-    def test_golden_path_after_next_section_not_found(self):
-        text = "## Distilled Wisdom\nx\n## Other\n### Golden Path\nbody\n"
-        assert _extract_golden_path(text) is None
+    def test_h1_terminates_golden_path(self):
+        text = "## Distilled Wisdom\n### Golden Path\nbody\n# Top\nmore\n"
 
-    def test_prefix_heading_match(self):
-        text = "## Distilled Wisdom (v2)\n### Golden Path: steps\nbody\n"
         assert _extract_golden_path(text) == "body"
 
-    def test_h1_ends_body(self):
-        assert _extract_golden_path("## Distilled Wisdom\n### Golden Path\nbody\n# Top\nmore\n") == "body"
-
-    def test_h4_does_not_end_body(self):
+    def test_h4_does_not_terminate_golden_path(self):
         text = "## Distilled Wisdom\n### Golden Path\nbody\n#### Sub\nmore\n"
+
         assert _extract_golden_path(text) == "body\n#### Sub\nmore"
 
-    def test_empty_body_is_none(self):
-        assert _extract_golden_path("## Distilled Wisdom\n### Golden Path\n### Pitfalls\n...") is None
+    def test_empty_or_whitespace_body_returns_none(self):
+        assert _extract_golden_path("## Distilled Wisdom\n### Golden Path\n  \n\t\n") is None
+        assert _extract_golden_path("## Distilled Wisdom\n### Golden Path\n# Top\n") is None
 
-    def test_h2_ends_body(self):
-        text = "## Distilled Wisdom\n### Golden Path\nbody\n## Next\nmore\n"
-        assert _extract_golden_path(text) == "body"
+
+# Plan parsing
 
 
 class TestParsePlan:
-    def test_em_dash(self):
-        assert _parse_plan("1. Title — Scope") == [(1, "Title", "Scope")]
+    def test_standard_entries(self):
+        assert _parse_plan("1. **M1 - A**: a") == [(1, "M1 - A", "a")]
 
-    def test_en_dash(self):
-        assert _parse_plan("1. Title – Scope") == [(1, "Title", "Scope")]
-
-    def test_bold_then_split(self):
+    def test_bold_wrapping_separator(self):
         assert _parse_plan("12. **M12 - Derive: Sidecars and routing.**") == [
             (12, "M12 - Derive", "Sidecars and routing.")
         ]
 
+    def test_em_dash(self):
+        assert _parse_plan(f"1. Title {EM} Scope") == [(1, "Title", "Scope")]
+
+    def test_en_dash(self):
+        assert _parse_plan(f"1. Title {EN} Scope") == [(1, "Title", "Scope")]
+
     def test_first_separator_only(self):
-        assert _parse_plan("1. A: b: c — d") == [(1, "A", "b: c — d")]
+        assert _parse_plan(f"1. A: b: c {EM} d") == [(1, "A", f"b: c {EM} d")]
 
-    def test_no_separator(self):
-        assert _parse_plan("1. Just a title") == [(1, "Just a title", "")]
+    def test_leading_list_marker_strip(self):
+        text = f"-1. A {EM} a\n**2. B** {EM} b\n- 3. C {EM} c"
 
-    def test_single_marker_strip(self):
-        assert _parse_plan("-1. A — a\n**2. B** — b\n- 3. C — c") == [(3, "C", "c")]
+        assert _parse_plan(text) == [(3, "C", "c")]
+        assert _parse_plan(f"* 5. E {EM} e") == [(5, "E", "e")]
 
-    def test_prose_lines_skipped(self):
-        text = "Here is the plan:\n\n1. **M1 - A**: a\n\nThat is all.\n"
+    def test_skips_indented_sublists_and_non_entry_lines(self):
+        text = (
+            "Here is the plan:\n\n"
+            "1. **M1 - A**: a\n"
+            "   1. nested: no\n"
+            "\t2. tabbed: no\n"
+            "  - 3. marked: no\n"
+            "continuation text\n"
+            "\nThat is all.\n"
+        )
+
         assert _parse_plan(text) == [(1, "M1 - A", "a")]
 
-    def test_indented_lines_skipped(self):
-        text = "1. **M1 - A**: a\n   2. nested — x\n\t3. tabbed — y\n2. **M2 - B**: b"
-        assert _parse_plan(text) == [(1, "M1 - A", "a"), (2, "M2 - B", "b")]
+    def test_entry_without_separator(self):
+        assert _parse_plan("1. Standalone Title") == [(1, "Standalone Title", "")]
 
-    def test_continuation_not_joined(self):
-        assert _parse_plan("1. A: scope\ncontinued text\n") == [(1, "A", "scope")]
-
-    def test_empty(self):
-        assert _parse_plan("") == []
+    def test_bare_hyphen_is_not_a_separator(self):
+        assert _parse_plan("1. M1 - Title") == [(1, "M1 - Title", "")]
 
 
-# ---------------------------------------------------------------------------
-# Milestone 11: _render_milestone_prompt, _PROMPT_CONTRACT, tag stripping
-# ---------------------------------------------------------------------------
+# Plan generation
 
-EXPECTED_PROMPT_CONTRACT = (
+
+async def test_prompt_assembly_three_sections_in_order(agent):
+    await agent._generate_plan(_state(directive="BUILD THE THING"))
+
+    system, human_content = agent._llm.generate.await_args.args
+    assert system == PERSONA_TEXT
+    assert human_content == (
+        "# Directive Content\n\n"
+        "BUILD THE THING\n\n"
+        "# Supplementary Context\n\n"
+        "For this planning step ONLY, output a brief numbered list. "
+        "Do NOT generate full milestone specifications.\n\n"
+        "# Output Instructions\n\n"
+        "List each milestone as: N. **MN - Title**: Brief description of scope."
+    )
+
+
+async def test_generate_plan_returns_the_result_text_unchanged(agent):
+    assert await agent._generate_plan(_state(directive="d")) == "  1. **M1 - A**: a\n"
+
+
+async def test_logs_planning_mode_at_info(agent, caplog):
+    message = "Generating milestone plan in planning mode."
+    logged_before_call = []
+
+    async def generate(system, prompt):
+        logged_before_call.append(message in caplog.messages)
+        return LLMResult(text="", finish_reason="STOP", output_tokens=0, reasoning_tokens=0)
+
+    agent._llm.generate = generate
+    with caplog.at_level(logging.INFO, logger=engineering.logger.name):
+        await agent._generate_plan(_state(directive="d"))
+
+    assert (engineering.logger.name, logging.INFO, message) in caplog.record_tuples
+    assert logged_before_call == [True]
+
+
+# Milestone prompt rendering
+
+# This file's own copies of the prompt literals, so a drift in the module is caught.
+PRECEDENCE_RULE = (
+    "Precedence Rule: When Plan Context and Contract disagree on a prescription, "
+    "follow the Contract."
+)
+PROMPT_CONTRACT = (
     "## VERBATIM FIDELITY (CRITICAL)\n\n"
     "Reproduce EVERY prescriptive token exactly as the source states it: function and "
     "method signatures, string and numeric literals, regex patterns, filenames, table "
@@ -267,8 +333,8 @@ EXPECTED_PROMPT_CONTRACT = (
     "## ENUMERATION-ARITY PRESERVATION (CRITICAL)\n\n"
     "Every enumeration reaches the milestone at its full arity. The surfaces below are "
     "the authoritative list:\n"
-    "- Acceptance-criteria lists (§7.1): carry the contract's acceptance criteria; do "
-    "NOT rewrite them into new per-milestone criteria.\n"
+    "- Acceptance-criteria lists (\N{SECTION SIGN}7.1): carry the contract's acceptance "
+    "criteria; do NOT rewrite them into new per-milestone criteria.\n"
     "- Numbered case-ladders: render every path; do NOT merge branches whose outcomes "
     "coincide.\n"
     '- Test-coverage enumerations: an N-case "Tests must cover" list reaches the '
@@ -276,2814 +342,3813 @@ EXPECTED_PROMPT_CONTRACT = (
     "- Tables and file inventories: a markdown TABLE is an enumeration; reproduce EVERY "
     "ROW, even when only VERIFYING the listed items.\n"
 )
-EXPECTED_PRECEDENCE = (
-    "Precedence Rule: When Plan Context and Contract disagree on a prescription, "
-    "follow the Contract."
-)
+ARITY_SURFACES = [
+    (
+        "Acceptance-criteria lists (\N{SECTION SIGN}7.1)",
+        "do NOT rewrite them into new per-milestone criteria",
+    ),
+    ("Numbered case-ladders", "do NOT merge branches whose outcomes coincide"),
+    ("Test-coverage enumerations", "do NOT compress it to a sentence"),
+    (
+        "Tables and file inventories",
+        "reproduce EVERY ROW, even when only VERIFYING the listed items",
+    ),
+]
+# Tags are spelled as two literals so that tag stripping never rewrites these fixtures.
 TAG = "@" "produces:"
 
 
-class TestPromptContract:
-    def test_prompt_contract_equals_literal(self):
-        assert engineering._PROMPT_CONTRACT == EXPECTED_PROMPT_CONTRACT
+def _plan_section(content: str) -> str:
+    start = content.index("# Directive Content\n\n") + len("# Directive Content\n\n")
+    return content[start : content.index("\n\n# Supplementary Context")]
 
-    def test_precedence_rule_literal(self):
-        assert engineering._PRECEDENCE_RULE == EXPECTED_PRECEDENCE
 
-    @pytest.mark.parametrize(
-        "surface,negation",
-        [
-            ("Acceptance-criteria lists (§7.1)", "do NOT rewrite them into new per-milestone criteria"),
-            ("Numbered case-ladders", "do NOT merge branches whose outcomes coincide"),
-            ("Test-coverage enumerations", "do NOT compress it to a sentence"),
-            ("Tables and file inventories", "reproduce EVERY ROW, even when only VERIFYING the listed items"),
-        ],
+def test_prompt_contract_equals_the_literal():
+    assert engineering._PROMPT_CONTRACT == PROMPT_CONTRACT
+    assert engineering._PRECEDENCE_RULE == PRECEDENCE_RULE
+
+
+@pytest.mark.parametrize("surface, second_half", ARITY_SURFACES)
+def test_prompt_contract_arity_surface_carries_its_prohibition(surface, second_half):
+    lines = [
+        line
+        for line in engineering._PROMPT_CONTRACT.split("\n")
+        if line.startswith("- ") and surface in line
+    ]
+
+    assert len(lines) == 1
+    assert second_half in lines[0]
+
+
+def test_rendered_prompt_carries_the_four_blocks_and_their_bodies(agent):
+    _, content = agent._render_milestone_prompt(1, "T", "D", "PLAN")
+
+    for header in (
+        "VERBATIM FIDELITY",
+        "AMENDMENT-BLOCK PRESERVATION",
+        "BINARY PROHIBITION SURFACES",
+        "ENUMERATION-ARITY PRESERVATION",
+    ):
+        assert f"## {header} (CRITICAL)" in content
+    for body in ("exception class names", "amendment provenance", "rejected alternative"):
+        assert body in content
+    for surface, second_half in ARITY_SURFACES:
+        assert surface in content
+        assert second_half in content
+    assert content.endswith(engineering._PROMPT_CONTRACT)
+
+
+def test_rendered_prompt_with_excerpt_is_the_assembled_literal(agent):
+    system, content = agent._render_milestone_prompt(3, "T", "D", "PLAN", "EXCERPT")
+
+    assert system is agent._persona
+    assert system == PERSONA_TEXT
+    assert content == (
+        "# Directive Content\n\n"
+        "PLAN\n\n"
+        "# Supplementary Context\n\n"
+        "Milestone Number: 3\n"
+        "Milestone Title: T\n"
+        "Milestone Description: D\n"
+        "\n## Contract\n\n"
+        "In-scope Contract Excerpt \N{EM DASH} the authoritative source for every "
+        "prescription below:\n\n"
+        "```markdown\n"
+        "EXCERPT\n"
+        "```\n\n"
+        f"{PRECEDENCE_RULE}\n"
+        "\n"
+        "# Output Instructions\n\n"
+        "Generate the complete technical specification for Milestone 3 (T).\n\n"
+        f"{PROMPT_CONTRACT}"
     )
-    def test_arity_surface_line(self, surface, negation):
-        lines = [
-            ln for ln in engineering._PROMPT_CONTRACT.splitlines()
-            if ln.startswith("- ") and surface in ln
-        ]
-        assert len(lines) == 1
-        assert negation in lines[0]
-
-    def test_headers_and_body_substrings_in_rendered(self, agent):
-        _, content = agent._render_milestone_prompt(1, "T", "D", "PLAN")
-        for header in (
-            "## VERBATIM FIDELITY (CRITICAL)",
-            "## AMENDMENT-BLOCK PRESERVATION (CRITICAL)",
-            "## BINARY PROHIBITION SURFACES (CRITICAL)",
-            "## ENUMERATION-ARITY PRESERVATION (CRITICAL)",
-        ):
-            assert header in content
-        for sub in ("exception class names", "amendment provenance", "rejected alternative"):
-            assert sub in content
-
-    def test_human_content_ends_with_prompt_contract(self, agent):
-        _, content = agent._render_milestone_prompt(1, "T", "D", "PLAN", "EX")
-        assert content.endswith(EXPECTED_PROMPT_CONTRACT)
 
 
-class TestRenderMilestonePrompt:
-    def test_non_empty_excerpt_assembled_literal(self, agent):
-        system, content = agent._render_milestone_prompt(3, "T", "D", "PLAN", "EXCERPT")
-        assert system == agent._persona
-        expected = (
-            "# Directive Content\n\n"
-            "PLAN\n\n"
-            "# Supplementary Context\n\n"
-            "Milestone Number: 3\n"
-            "Milestone Title: T\n"
-            "Milestone Description: D\n"
-            "\n## Contract\n\n"
-            "In-scope Contract Excerpt — the authoritative source for every "
-            "prescription below:\n\n"
-            "```markdown\nEXCERPT\n```\n\n"
-            f"{EXPECTED_PRECEDENCE}\n"
-            "\n"
-            "# Output Instructions\n\n"
-            "Generate the complete technical specification for Milestone 3 (T).\n\n"
-            + EXPECTED_PROMPT_CONTRACT
-        )
-        assert content == expected
+def test_rendered_prompt_without_excerpt_is_the_assembled_literal(agent):
+    system, content = agent._render_milestone_prompt(3, "T", "D", "PLAN", "")
 
-    def test_empty_excerpt_assembled_literal(self, agent):
-        _, content = agent._render_milestone_prompt(3, "T", "D", "PLAN", "")
-        expected = (
-            "# Directive Content\n\n"
-            "PLAN\n\n"
-            "# Supplementary Context\n\n"
-            "Milestone Number: 3\n"
-            "Milestone Title: T\n"
-            "Milestone Description: D\n"
-            "\n"
-            "# Output Instructions\n\n"
-            "Generate the complete technical specification for Milestone 3 (T).\n\n"
-            + EXPECTED_PROMPT_CONTRACT
-        )
-        assert content == expected
-        assert "## Contract" not in content
-        assert "Precedence Rule" not in content
-        assert "```markdown" not in content
-
-    def test_default_excerpt_is_empty(self, agent):
-        assert agent._render_milestone_prompt(3, "T", "D", "PLAN") == \
-            agent._render_milestone_prompt(3, "T", "D", "PLAN", "")
-
-    def test_plan_text_verbatim_header_counts(self, agent):
-        plan = "## VERBATIM FIDELITY (CRITICAL)\nbody"
-        _, content = agent._render_milestone_prompt(1, "T", "D", plan, "EX")
-        head = content[: content.index("# Supplementary Context")]
-        assert head.count("## VERBATIM FIDELITY (CRITICAL)") == 1
-        assert content.count("## VERBATIM FIDELITY (CRITICAL)") == 2
-
-    def test_pure_no_io_no_llm(self, agent):
-        boom = MagicMock(side_effect=OSError("io forbidden"))
-        with patch.object(Path, "read_text", boom), \
-                patch.object(Path, "write_text", boom), \
-                patch("builtins.open", boom):
-            result = agent._render_milestone_prompt(2, "T", "D", "PLAN", "EXCERPT")
-        assert isinstance(result, tuple) and len(result) == 2
-        assert all(isinstance(x, str) for x in result)
-        agent._llm.generate.assert_not_called()
-
-    def test_tags_stripped_from_both_inputs(self, agent):
-        plan = f"- keep this {TAG} SD-01/a rule\n@incident: cde-1-1 x\n"
-        excerpt = f"line {TAG} SD-02/b stays\n@incident: cde-2-2 y"
-        _, content = agent._render_milestone_prompt(1, "T", "D", plan, excerpt)
-        assert "@" "produces" not in content
-        assert "SD-01/a" not in content and "SD-02/b" not in content
-        assert "- keep this rule\n" in content
-        assert "line stays\n" in content
-        assert "@incident: cde-1-1 x" in content
-        assert "@incident: cde-2-2 y" in content
-
-    def test_wrapped_tag_in_excerpt(self, agent):
-        excerpt = f"Rule one {TAG}\nSD-09/z\nnext prescription"
-        _, content = agent._render_milestone_prompt(1, "T", "D", "P", excerpt)
-        assert "@" "produces" not in content
-        assert "SD-09/z" not in content
-        assert "next prescription" in content
-        assert "Rule one" in content
-
-    def test_prescription_naming_token_survives(self, agent):
-        excerpt = f"The tag is `{TAG}`\nprose after it"
-        _, content = agent._render_milestone_prompt(1, "T", "D", "P", excerpt)
-        assert f"`{TAG}`\nprose after it" in content
+    assert system == PERSONA_TEXT
+    assert content == (
+        "# Directive Content\n\n"
+        "PLAN\n\n"
+        "# Supplementary Context\n\n"
+        "Milestone Number: 3\n"
+        "Milestone Title: T\n"
+        "Milestone Description: D\n"
+        "\n"
+        "# Output Instructions\n\n"
+        "Generate the complete technical specification for Milestone 3 (T).\n\n"
+        f"{PROMPT_CONTRACT}"
+    )
+    assert agent._render_milestone_prompt(3, "T", "D", "PLAN") == (system, content)
 
 
-class TestStripProducesTags:
-    def test_no_tag_returns_same_object(self):
-        text = "abc  \n\tdef \n"
-        assert engineering._strip_produces_tags(text) is text
+def test_render_is_pure(agent):
+    failure = AssertionError("I/O is not allowed")
+    with patch.object(Path, "read_text", side_effect=failure), patch.object(
+        Path, "write_text", side_effect=failure
+    ), patch("builtins.open", side_effect=failure):
+        result = agent._render_milestone_prompt(2, "T", "D", "PLAN", "EXCERPT")
 
-    def test_single_line_regex_pattern_and_sub(self):
-        assert engineering._PRODUCES_TAG_RE.pattern == (
-            r"`?@" r"produces:\s*[^\s`]+`?[ \t]?"
-        )
-        assert engineering._PRODUCES_TAG_RE.sub("", "x @" "produces: SD-03/x[1] y") == "x y"
-
-    def test_wrapped_regex_pattern(self):
-        assert engineering._WRAPPED_PRODUCES_TAG_RE.pattern == (
-            r"[ \t]*`?@" r"produces:[ \t]*\n[ \t]*[A-Za-z0-9_./-]+`?[ \t]?"
-        )
-
-    def test_wrapped_own_line(self):
-        assert engineering._strip_produces_tags("- " + TAG + "\nSD-03/x.y\nnext\n") == "-\n\nnext\n"
-
-    def test_own_line_tag_leaves_two_blank_lines(self):
-        assert engineering._strip_produces_tags("text\n" + TAG + "\nSD-03/x\nmore") == "text\n\n\nmore"
-
-    def test_orphaned_bullets_dropped(self):
-        text = f"keep\n- {TAG} SD-01/a\n1. {TAG} SD-02/b\nend"
-        assert engineering._strip_produces_tags(text) == "keep\nend"
-
-    @pytest.mark.parametrize("marker", ["*", "+", "-", "12."])
-    def test_orphaned_marker_variants(self, marker):
-        text = f"a\n{marker} {TAG} SD-01/a\nb"
-        assert engineering._strip_produces_tags(text) == "a\nb"
-
-    def test_tagged_line_keeps_prescription_and_eol(self):
-        text = f"- Do the thing {TAG} SD-01/a  \nnext\n"
-        assert engineering._strip_produces_tags(text) == "- Do the thing\nnext\n"
-
-    def test_incident_not_stripped(self):
-        text = f"@incident: cde-1-1 foo\n- x {TAG} SD-01/a\n"
-        assert engineering._strip_produces_tags(text) == "@incident: cde-1-1 foo\n- x\n"
-
-    def test_untagged_whitespace_preserved(self, agent):
-        fenced = "```\ncode  \n\tindented\t\n```\n"
-        plan = f"Prose line {TAG} SD-01/a here\n{fenced}tail \t\n"
-        _, content = agent._render_milestone_prompt(1, "T", "D", plan)
-        assert "Prose line here\n" in content
-        assert fenced + "tail \t\n" in content
-
-    def test_fixture_c_line_survives_in_strip(self):
-        text = f"uses `{TAG}`\nprose\n"
-        assert engineering._strip_produces_tags(text) == text
+    assert isinstance(result, tuple) and len(result) == 2
+    agent._llm.generate.assert_not_called()
 
 
-class TestNoPlaceholderBodies:
-    def test_no_placeholder_function_bodies(self):
-        tree = ast.parse(Path(engineering.__file__).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            body = [
-                s for s in node.body
-                if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
-                        and isinstance(s.value.value, str))
-            ]
-            if len(body) != 1:
-                continue
-            stmt = body[0]
-            placeholder = (
-                isinstance(stmt, ast.Pass)
-                or (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
-                    and stmt.value.value is Ellipsis)
-                or (isinstance(stmt, ast.Raise) and (
-                    (isinstance(stmt.exc, ast.Name) and stmt.exc.id == "NotImplementedError")
-                    or (isinstance(stmt.exc, ast.Call) and isinstance(stmt.exc.func, ast.Name)
-                        and stmt.exc.func.id == "NotImplementedError")))
-            )
-            assert not placeholder, node.name
+def test_plan_header_stays_single_in_the_plan_section(agent):
+    header = "## VERBATIM FIDELITY (CRITICAL)"
+
+    _, content = agent._render_milestone_prompt(1, "T", "D", f"{header}\nbody")
+
+    assert content[: content.index("# Supplementary Context")].count(header) == 1
 
 
-GOLDEN_DIRECTIVE = (
-    "# Title\n\n## Distilled Wisdom\n### Golden Path\n1. **M1 - A**: do a\n2. **M2 - B**: do b\n"
+def test_render_strips_tags_from_plan_and_excerpt_and_keeps_incidents(agent):
+    plan = (
+        f"Keep the plan guard. {TAG} SD-01/plan.guard (`@incident: cde-1-1`)\n"
+        f"Plan rule two (`{TAG} SD-01/two`) holds.\n"
+    )
+    excerpt = (
+        f"Raise on a missing file. `{TAG} SD-02/raise` `@incident: cde-2-2`\n"
+        f"- (`@incident: cde-3-3`) Excerpt rule three. {TAG} SD-02/three\n"
+    )
+
+    _, content = agent._render_milestone_prompt(1, "T", "D", plan, excerpt)
+
+    assert "@" "produces" not in content
+    assert "Keep the plan guard. (`@incident: cde-1-1`)\n" in content
+    assert "Plan rule two holds.\n" in content
+    assert "Raise on a missing file. `@incident: cde-2-2`\n" in content
+    assert "- (`@incident: cde-3-3`) Excerpt rule three.\n" in content
+
+
+def test_render_strips_a_wrapped_tag(agent):
+    wrapped = f"Annotated prescription. {TAG} \n   SD-03/wrapped.id\nAfter.\n"
+
+    _, content = agent._render_milestone_prompt(1, "T", "D", wrapped, wrapped)
+
+    assert "@" "produces" not in content
+    assert "SD-03/wrapped.id" not in content
+    assert content.count("Annotated prescription.\n\nAfter.\n") == 2
+
+
+@pytest.mark.parametrize(
+    "mention",
+    [
+        f"The syntax is `{TAG}`\nfollowed by prose.\n",
+        f"A hard break after `{TAG}`  \nfollowed by prose.\n",
+        f"- `{TAG}`\nfollowed by prose.\n",
+    ],
 )
-EMBEDDED_BODY = "1. **M1 - A**: do a\n2. **M2 - B**: do b"
+def test_strip_keeps_a_syntax_mention(mention):
+    assert engineering._strip_produces_tags(mention) == mention
 
 
-def _state(directive_path, directive="# Plain directive\n\nNo golden path here.\n"):
-    return {"directive": directive, "metadata": {"directive_path": str(directive_path)}}
+def test_untagged_lines_come_back_byte_for_byte(agent):
+    untagged = (
+        "```python\n"
+        "def f():   \n"
+        "        return 1   \n"
+        "\t\tx = 2\t\n"
+        "```\n"
+        "Windows line\r\n"
+        "- \n"
+        "end  "
+    )
+    plan = f"Tagged prose. {TAG} SD-04/x\n{untagged}"
+
+    _, content = agent._render_milestone_prompt(1, "T", "D", plan)
+
+    assert _plan_section(content) == f"Tagged prose.\n{untagged}"
 
 
-def _records(caplog, startswith):
-    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(startswith)]
+def test_strip_returns_untagged_text_unchanged():
+    text = "trailing   \n\n- \n`@incident: x`\t\n"
+
+    assert engineering._strip_produces_tags(text) == text
+
+
+def test_single_line_tag_pattern():
+    assert engineering._PRODUCES_TAG_RE.pattern == (
+        "`?@" r"produces:\s*[^\s`]+`?[ \t]?"
+    )
+    assert engineering._PRODUCES_TAG_RE.sub("", f"x {TAG} SD-03/x[1] y") == "x y"
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (f"a guard ({TAG} SD-01/x). A default\n", "a guard. A default\n"),
+        (f"call ({TAG} A/b {TAG} C/d), then\n", "call, then\n"),
+        (f"x ({TAG} A/b and more)\n", "x (and more)\n"),
+        (f"f() (see 4) {TAG} A/b\n", "f() (see 4)\n"),
+        (f"keep\n   ({TAG} A/b)\nend\n", "keep\nend\n"),
+    ],
+)
+def test_strip_parenthesized_tags(text, expected):
+    assert engineering._strip_produces_tags(text) == expected
+
+
+def test_strip_drops_emptied_list_items():
+    text = f"keep\n- {TAG} SD-01/a\n1. {TAG} SD-02/b\nend"
+
+    assert engineering._strip_produces_tags(text) == "keep\nend"
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (f"text\n{TAG}\nSD-03/x.y\nmore", "text\n\n\nmore"),
+        (f"- {TAG}\nSD-03/x.y\nnext\n", "-\n\nnext\n"),
+    ],
+)
+def test_strip_wrapped_tag_spacing(text, expected):
+    assert engineering._strip_produces_tags(text) == expected
+
+
+# Stage 6.5 sidecar derivation and routing
+
+EMBEDDED_BODY = "1. **M1 - Embedded**: from the directive"
+EMBEDDED_DIRECTIVE = (
+    f"# Directive\n\n## Distilled Wisdom\n\n### Golden Path\n{EMBEDDED_BODY}\n"
+)
+PLAIN_DIRECTIVE = "# Directive\n\nBuild the thing.\n"
+# Non-ASCII text, so a read in another encoding changes the value.
+CONTRACT_TEXT = "contract \N{EM DASH} text\n"
+GOLDEN_TEXT = "golden \N{EM DASH} text\n"
+GENERATED_PLAN = "1. **M1 - Generated**: by the model"
 
 
 class TestDeriveStage65Sidecars:
-    async def test_d3_sd_class_without_golden_raises(self, agent, tmp_path):
-        path = tmp_path / "SD_03a_Planning_Engine.md"
-        path.write_text("x", encoding="utf-8")
-        with pytest.raises(RuntimeError) as exc:
-            await agent._derive_stage65_sidecars(_state(path, GOLDEN_DIRECTIVE))
-        assert "SD_03a_Planning_Engine.golden.md" in str(exc.value)
-        assert "Framework Architect close packet" in str(exc.value)
-
-    async def test_d3_raises_even_with_frozen_sidecar_and_does_not_plan(self, agent, tmp_path):
-        path = tmp_path / "SD_01_Foundation.md"
-        path.write_text("x", encoding="utf-8")
-        (tmp_path / "SD_01_Foundation.frozen.md").write_text("frozen", encoding="utf-8")
-        with pytest.raises(RuntimeError) as exc:
-            await agent._derive_stage65_sidecars(_state(path, GOLDEN_DIRECTIVE))
-        assert "SD_01_Foundation.golden.md" in str(exc.value)
-        assert "Framework Architect close packet" in str(exc.value)
-        agent._llm.generate.assert_not_called()
-
-    async def test_sd_class_with_golden_does_not_raise(self, agent, tmp_path):
-        path = tmp_path / "SD_01_Foundation.md"
-        (tmp_path / "SD_01_Foundation.golden.md").write_text("G", encoding="utf-8")
-        assert await agent._derive_stage65_sidecars(_state(path)) == ("", "G", "G")
-
-    @pytest.mark.parametrize("stem", ["SD-DOCS", "CUSTOM_TASK", "FEATURE_X"])
-    async def test_non_sd_class_falls_through_to_tier5(self, agent, tmp_path, stem):
-        agent._llm.generate.return_value = MagicMock(text="1. **M1 - X**: y")
-        out = await agent._derive_stage65_sidecars(_state(tmp_path / f"{stem}.md"))
-        assert out == ("", "", "1. **M1 - X**: y")
-
-    async def test_non_sd_class_falls_through_to_tier4(self, agent, tmp_path):
-        out = await agent._derive_stage65_sidecars(
-            _state(tmp_path / "SD-DOCS.md", GOLDEN_DIRECTIVE)
-        )
-        assert out == ("", "", EMBEDDED_BODY)
-
-    async def test_tier3_triple_and_log_equality(self, agent, tmp_path, caplog):
-        path = tmp_path / "CUSTOM_TASK.md"
-        contract_path = tmp_path / "CUSTOM_TASK.contract.md"
-        golden_path = tmp_path / "CUSTOM_TASK.golden.md"
-        contract_path.write_text("CONTRACT é", encoding="utf-8")
-        golden_path.write_text("GOLDEN é", encoding="utf-8")
-        with caplog.at_level(logging.INFO, logger=engineering.__name__):
-            out = await agent._derive_stage65_sidecars(_state(path, GOLDEN_DIRECTIVE))
-        assert out == ("CONTRACT é", "GOLDEN é", "GOLDEN é")
-        assert _records(caplog, "Stage 6.5 Tier 3") == [
-            f"Stage 6.5 Tier 3: routing on golden path sidecar {golden_path}."
-        ]
-        assert _records(caplog, "Stage 6.5: loaded") == [
-            f"Stage 6.5: loaded contract sidecar {contract_path}."
-        ]
-        assert _records(caplog, "Stage 6.5 Tier 4") == []
-        assert _records(caplog, "Stage 6.5 Tier 5") == []
-        agent._llm.generate.assert_not_called()
-
-    async def test_tier3_wins_over_embedded_golden(self, agent, tmp_path):
-        path = tmp_path / "CUSTOM_TASK.md"
-        (tmp_path / "CUSTOM_TASK.golden.md").write_text("SIDECAR", encoding="utf-8")
-        out = await agent._derive_stage65_sidecars(_state(path, GOLDEN_DIRECTIVE))
-        assert out == ("", "SIDECAR", "SIDECAR")
-
-    async def test_tier4_keeps_contract_and_logs(self, agent, tmp_path, caplog):
-        path = tmp_path / "CUSTOM_TASK.md"
-        (tmp_path / "CUSTOM_TASK.contract.md").write_text("CONTRACT", encoding="utf-8")
-        with caplog.at_level(logging.INFO, logger=engineering.__name__):
-            out = await agent._derive_stage65_sidecars(_state(path, GOLDEN_DIRECTIVE))
-        assert out == ("CONTRACT", "", EMBEDDED_BODY)
-        agent._llm.generate.assert_not_called()
-        assert _records(caplog, "Stage 6.5 Tier 4") == [
-            "Stage 6.5 Tier 4: routing on the embedded Golden Path in CUSTOM_TASK.md."
-        ]
-        assert _records(caplog, "Stage 6.5 Tier 5") == []
-
-    async def test_tier5_keeps_contract_and_logs(self, agent, tmp_path, caplog):
-        path = tmp_path / "CUSTOM_TASK.md"
-        (tmp_path / "CUSTOM_TASK.contract.md").write_text("CONTRACT", encoding="utf-8")
+    @pytest.fixture
+    def generate_plan(self, agent):
         with patch.object(
-            LSEAgent, "_generate_plan", new=AsyncMock(return_value="PLAN")
-        ) as gen, caplog.at_level(logging.INFO, logger=engineering.__name__):
-            state = _state(path)
-            out = await agent._derive_stage65_sidecars(state)
-        gen.assert_awaited_once_with(state)
-        assert out == ("CONTRACT", "", "PLAN")
-        assert out[0] != ""
-        assert _records(caplog, "Stage 6.5 Tier 5") == [
-            "Stage 6.5 Tier 5: no golden path for CUSTOM_TASK.md; generating a plan."
+            agent, "_generate_plan", AsyncMock(return_value=GENERATED_PLAN)
+        ) as mocked:
+            yield mocked
+
+    @staticmethod
+    def _directive_state(directive_path, directive=PLAIN_DIRECTIVE):
+        return {
+            "directive": directive,
+            "metadata": {"directive_path": str(directive_path)},
+        }
+
+    @staticmethod
+    def _write(path, text):
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    @staticmethod
+    async def _derive_logged(agent, state, caplog):
+        with caplog.at_level(logging.INFO, logger=engineering.logger.name):
+            return await agent._derive_stage65_sidecars(state)
+
+    @staticmethod
+    def _stage_lines(caplog):
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.getMessage().startswith("Stage 6.5")
         ]
-        assert _records(caplog, "Stage 6.5 Tier 4") == []
 
-    async def test_missing_contract_returns_empty_and_no_log(self, agent, tmp_path, caplog):
-        path = tmp_path / "CUSTOM_TASK.md"
-        (tmp_path / "CUSTOM_TASK.golden.md").write_text("G", encoding="utf-8")
-        with caplog.at_level(logging.INFO, logger=engineering.__name__):
-            out = await agent._derive_stage65_sidecars(_state(path))
-        assert out[0] == ""
-        assert "Stage 6.5: loaded contract sidecar" not in caplog.text
+    def test_is_a_coroutine_method(self):
+        assert inspect.iscoroutinefunction(LSEAgent._derive_stage65_sidecars)
 
-    async def test_directive_is_content_never_a_path(self, agent, tmp_path, monkeypatch):
-        decoy = tmp_path / "decoy.md"
-        decoy.write_text(GOLDEN_DIRECTIVE, encoding="utf-8")
-        directive_str = str(decoy)
-        path = tmp_path / "CUSTOM_TASK.md"
-        agent._llm.generate.return_value = MagicMock(text="LLM PLAN")
-        built: list = []
-        real_path = engineering.Path
+    async def test_missing_metadata_key_raises_value_error(self, agent, generate_plan):
+        with pytest.raises(ValueError, match="empty name"):
+            await agent._derive_stage65_sidecars({"directive": "content"})
 
-        class SpyPath(type(real_path())):
-            def __new__(cls, *args, **kwargs):
-                built.append(args)
-                return real_path(*args, **kwargs)
+        generate_plan.assert_not_called()
 
-        monkeypatch.setattr(engineering, "Path", SpyPath)
-        out = await agent._derive_stage65_sidecars(_state(path, directive_str))
-        assert out == ("", "", "LLM PLAN")
-        assert all(directive_str not in map(str, args) for args in built)
-        assert built
-        sent = agent._llm.generate.call_args.args[1]
-        assert directive_str in sent
-        assert "do a" not in sent
+    @pytest.mark.parametrize("metadata", [{"directive_path": ""}, {}])
+    async def test_an_absent_directive_path_raises_before_any_tier(
+        self, agent, generate_plan, metadata
+    ):
+        state = {"directive": EMBEDDED_DIRECTIVE, "metadata": metadata}
 
-    async def test_missing_metadata_key_raises_value_error(self, agent):
-        with pytest.raises(ValueError):
-            await agent._derive_stage65_sidecars({"directive": "text"})
+        with patch.object(Path, "exists") as exists, patch.object(
+            Path, "read_text"
+        ) as read_text, patch.object(engineering, "_extract_golden_path") as extract:
+            with pytest.raises(ValueError, match="empty name"):
+                await agent._derive_stage65_sidecars(state)
 
-    @pytest.mark.parametrize("metadata", [{}, {"directive_path": ""}])
-    async def test_an_absent_directive_path_raises_before_any_tier(self, agent, metadata):
-        with pytest.raises(ValueError):
+        exists.assert_not_called()
+        read_text.assert_not_called()
+        extract.assert_not_called()
+        generate_plan.assert_not_called()
+
+    async def test_missing_directive_raises_key_error(self, agent):
+        with pytest.raises(KeyError, match="directive"):
             await agent._derive_stage65_sidecars(
-                {"directive": GOLDEN_DIRECTIVE, "metadata": metadata}
+                {"metadata": {"directive_path": "/path/to/directive.md"}}
             )
-        agent._llm.generate.assert_not_called()
 
-    async def test_missing_directive_key_raises_key_error(self, agent, tmp_path):
-        with pytest.raises(KeyError):
-            await agent._derive_stage65_sidecars(
-                {"metadata": {"directive_path": str(tmp_path / "X.md")}}
-            )
-        with pytest.raises(KeyError):
+    async def test_missing_directive_is_read_before_the_path(self, agent):
+        with pytest.raises(KeyError, match="directive"):
             await agent._derive_stage65_sidecars({})
 
-    async def test_empty_golden_body_falls_to_tier5(self, agent, tmp_path, caplog):
-        directive = "## Distilled Wisdom\n### Golden Path\n   \n"
-        assert _extract_golden_path(directive) is None
-        agent._llm.generate.return_value = MagicMock(text="PLAN")
-        with caplog.at_level(logging.INFO, logger=engineering.__name__):
-            out = await agent._derive_stage65_sidecars(
-                _state(tmp_path / "CUSTOM_TASK.md", directive)
-            )
-        assert out == ("", "", "PLAN")
-        assert _records(caplog, "Stage 6.5 Tier 4") == []
-        assert len(_records(caplog, "Stage 6.5 Tier 5")) == 1
+    @pytest.mark.parametrize("directive", [PLAIN_DIRECTIVE, EMBEDDED_DIRECTIVE])
+    @pytest.mark.parametrize("stray_suffixes", [(), (".frozen.md", ".contract.md")])
+    async def test_sd_class_without_golden_sidecar_fails_loud(
+        self, agent, generate_plan, tmp_path, directive, stray_suffixes
+    ):
+        path = self._write(tmp_path / "SD_03a_Test.md", directive)
+        for suffix in stray_suffixes:
+            self._write(tmp_path / f"SD_03a_Test{suffix}", "stray")
+
+        with pytest.raises(RuntimeError) as excinfo:
+            await agent._derive_stage65_sidecars(self._directive_state(path, directive))
+
+        assert "SD_03a_Test.golden.md" in str(excinfo.value)
+        assert "Framework Architect close packet" in str(excinfo.value)
+        generate_plan.assert_not_called()
+
+    async def test_sd_class_with_golden_sidecar_routes_on_it(
+        self, agent, generate_plan, tmp_path
+    ):
+        self._write(tmp_path / "SD_03a_Test.golden.md", GOLDEN_TEXT)
+        state = self._directive_state(tmp_path / "SD_03a_Test.md")
+
+        result = await agent._derive_stage65_sidecars(state)
+
+        assert result == ("", GOLDEN_TEXT, GOLDEN_TEXT)
+        generate_plan.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "name", ["SD-DOCS.md", "CUSTOM_DIRECTIVE.md", "SD_DOCS.md", "OLD_SD_03.md"]
+    )
+    async def test_non_sd_class_falls_through_to_tier_5(
+        self, agent, generate_plan, tmp_path, name
+    ):
+        state = self._directive_state(tmp_path / name)
+
+        result = await agent._derive_stage65_sidecars(state)
+
+        assert result == ("", "", GENERATED_PLAN)
+        generate_plan.assert_awaited_once_with(state)
+
+    async def test_tier_3_log_lines_and_contract(
+        self, agent, generate_plan, tmp_path, caplog
+    ):
+        path = tmp_path / "spec.md"
+        contract_path = self._write(tmp_path / "spec.contract.md", CONTRACT_TEXT)
+        golden_path_file = self._write(tmp_path / "spec.golden.md", GOLDEN_TEXT)
+
+        result = await self._derive_logged(agent, self._directive_state(path), caplog)
+
+        assert result == (CONTRACT_TEXT, GOLDEN_TEXT, GOLDEN_TEXT)
+        assert self._stage_lines(caplog) == [
+            f"Stage 6.5: loaded contract sidecar {contract_path}.",
+            f"Stage 6.5 Tier 3: routing on golden path sidecar {golden_path_file}.",
+        ]
+        assert {record.levelno for record in caplog.records} == {logging.INFO}
+        generate_plan.assert_not_called()
+
+    async def test_tier_3_wins_over_an_embedded_golden_path(
+        self, agent, generate_plan, tmp_path
+    ):
+        self._write(tmp_path / "spec.golden.md", GOLDEN_TEXT)
+        state = self._directive_state(tmp_path / "spec.md", EMBEDDED_DIRECTIVE)
+
+        result = await agent._derive_stage65_sidecars(state)
+
+        assert result == ("", GOLDEN_TEXT, GOLDEN_TEXT)
+        generate_plan.assert_not_called()
+
+    async def test_tier_4_log_line_without_a_contract(
+        self, agent, generate_plan, tmp_path, caplog
+    ):
+        state = self._directive_state(tmp_path / "spec.md", EMBEDDED_DIRECTIVE)
+
+        result = await self._derive_logged(agent, state, caplog)
+
+        assert result == ("", "", EMBEDDED_BODY)
+        assert self._stage_lines(caplog) == [
+            "Stage 6.5 Tier 4: routing on the embedded Golden Path in spec.md."
+        ]
+        generate_plan.assert_not_called()
+
+    async def test_tier_4_keeps_the_contract(self, agent, generate_plan, tmp_path):
+        self._write(tmp_path / "spec.contract.md", CONTRACT_TEXT)
+        state = self._directive_state(tmp_path / "spec.md", EMBEDDED_DIRECTIVE)
+
+        result = await agent._derive_stage65_sidecars(state)
+
+        assert result == (CONTRACT_TEXT, "", EMBEDDED_BODY)
+        generate_plan.assert_not_called()
+        agent._llm.generate.assert_not_called()
+
+    async def test_tier_5_log_line_without_a_contract(
+        self, agent, generate_plan, tmp_path, caplog
+    ):
+        state = self._directive_state(tmp_path / "spec.md")
+
+        result = await self._derive_logged(agent, state, caplog)
+
+        assert result == ("", "", GENERATED_PLAN)
+        assert self._stage_lines(caplog) == [
+            "Stage 6.5 Tier 5: no golden path for spec.md; generating a plan."
+        ]
+        generate_plan.assert_awaited_once_with(state)
+
+    async def test_tier_5_keeps_the_contract(self, agent, tmp_path):
+        self._write(tmp_path / "spec.contract.md", CONTRACT_TEXT)
+        state = self._directive_state(tmp_path / "spec.md")
+
+        result = await agent._derive_stage65_sidecars(state)
+
+        assert result == (CONTRACT_TEXT, "", "  1. **M1 - A**: a\n")
+        agent._llm.generate.assert_awaited_once()
+
+    async def test_sidecar_reads_are_utf_8(self, agent, tmp_path):
+        self._write(tmp_path / "spec.contract.md", CONTRACT_TEXT)
+        self._write(tmp_path / "spec.golden.md", GOLDEN_TEXT)
+        state = self._directive_state(tmp_path / "spec.md")
+
+        with patch.object(
+            Path, "read_text", autospec=True, side_effect=Path.read_text
+        ) as read_text:
+            await agent._derive_stage65_sidecars(state)
+
+        assert [(call.args, call.kwargs) for call in read_text.call_args_list] == [
+            ((tmp_path / "spec.contract.md",), {"encoding": "utf-8"}),
+            ((tmp_path / "spec.golden.md",), {"encoding": "utf-8"}),
+        ]
+
+    async def test_directive_content_is_consumed_without_filesystem_access(
+        self, agent, generate_plan, tmp_path
+    ):
+        path = self._write(tmp_path / "spec.md", PLAIN_DIRECTIVE)
+        state = self._directive_state(path, EMBEDDED_DIRECTIVE)
+
+        with patch.object(engineering, "Path", wraps=Path) as path_class, patch.object(
+            Path, "read_text"
+        ) as read_text, patch("builtins.open") as opened:
+            result = await agent._derive_stage65_sidecars(state)
+
+        assert result == ("", "", EMBEDDED_BODY)
+        path_class.assert_called_once_with(str(path))
+        read_text.assert_not_called()
+        opened.assert_not_called()
+
+    async def test_directive_string_naming_a_file_is_still_content(
+        self, agent, generate_plan, tmp_path
+    ):
+        other = self._write(tmp_path / "other.md", EMBEDDED_DIRECTIVE)
+        metadata_path = tmp_path / "spec.md"
+        state = self._directive_state(metadata_path, str(other))
+
+        with patch.object(engineering, "Path", wraps=Path) as path_class, patch.object(
+            Path, "read_text"
+        ) as read_text, patch("builtins.open") as opened:
+            result = await agent._derive_stage65_sidecars(state)
+
+        assert result == ("", "", GENERATED_PLAN)
+        path_class.assert_called_once_with(str(metadata_path))
+        read_text.assert_not_called()
+        opened.assert_not_called()
+
+    async def test_the_metadata_file_is_not_read_for_the_directive(
+        self, agent, generate_plan, tmp_path
+    ):
+        path = self._write(tmp_path / "spec.md", PLAIN_DIRECTIVE)
+        state = self._directive_state(path, EMBEDDED_DIRECTIVE)
+
+        result = await agent._derive_stage65_sidecars(state)
+
+        assert result == ("", "", EMBEDDED_BODY)
+        generate_plan.assert_not_called()
+        agent._llm.generate.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
-# M13: _compute_scope_map / _mask_code
-# ---------------------------------------------------------------------------
+# Stage 6.5 code masking
 
-_FALLBACK_WARNING = (
-    "Stage 6.5: a contract is present but the golden path carries no "
-    "'(Covers Contract ...)' coverage maps; falling back to the pre-Stage-6.5 shape "
-    "and injecting no contract excerpt. An unscoped whole-contract blob is not a "
-    "substitute for a scoped one — add coverage maps to the golden path to enable scoping."
+FENCE = "```"
+S = "\N{SECTION SIGN}"
+SHIPPED_GOLDEN = (
+    Path(__file__).resolve().parents[3]
+    / "blueprints"
+    / "fixtures"
+    / "SD_90_Gate_Golden.golden.md"
 )
-_NS = engineering.__name__
-
-
-def _golden(globals_line="**Global sections:** §1", *bullets):
-    lines = []
-    if globals_line is not None:
-        lines.append(globals_line)
-        lines.append("")
-    for i, b in enumerate(bullets, 1):
-        lines.append(f"{i}. **M{i}** {b}")
-    return "\n".join(lines) + "\n"
-
-
-def _scope(agent, golden, plan=None, contract="contract"):
-    return agent._compute_scope_map(plan, contract, golden)
 
 
 class TestMaskCode:
-    def test_fence_masks_following_heading(self):
-        text = "## 1 A\n```\n## 2 B\n"
-        out = engineering._mask_code(text)
-        assert out.splitlines()[0] == "## 1 A"
-        assert out.splitlines()[2].strip() == ""
-        assert len(out) == len(text)
-        assert out.count("\n") == text.count("\n")
+    def test_fence_lines_are_blanked_too(self):
+        text = f"## 1 A\n{FENCE}\n## 2 B\n{FENCE}\n"
 
-    def test_tilde_is_not_a_fence(self):
-        text = "~~~\nkeep\n~~~\n"
+        assert engineering._mask_code(text) == "## 1 A\n   \n      \n   \n"
+
+    def test_unterminated_fence_masks_to_the_end(self):
+        text = f"## 1 A\n{FENCE}\n## 2 B\n"
+
+        assert engineering._mask_code(text) == "## 1 A\n   \n      \n"
+
+    def test_indented_fence_with_info_string_toggles(self):
+        text = f"a\n  {FENCE}`python\nb\n  {FENCE}\nc"
+
+        assert engineering._mask_code(text) == f"a\n{' ' * 12}\n \n     \nc"
+
+    def test_tildes_are_not_a_fence(self):
+        text = "~~~\nkept\n~~~\n"
+
         assert engineering._mask_code(text) == text
 
-    def test_inline_span_blanked_offsets_preserved(self):
-        text = "a `b c` d ``x y`` e\n"
-        out = engineering._mask_code(text)
-        assert len(out) == len(text)
-        assert out == "a       d         e\n"
-
-    def test_unpaired_backtick_does_not_pair_across_lines(self):
-        text = "one ` tick\ntwo `span` here\n"
-        out = engineering._mask_code(text)
-        assert out.splitlines()[0] == "one ` tick"
-        assert out.splitlines()[1] == "two        here"
-
-
-class TestComputeScopeMap:
-    @pytest.mark.parametrize("contract", ["", "  \n"])
-    def test_empty_contract_returns_empty_without_warning(self, agent, caplog, contract):
-        with caplog.at_level(logging.DEBUG, logger=_NS):
-            assert agent._compute_scope_map(None, contract, "no maps") == {}
-        assert caplog.records == []
-
-    def test_no_coverage_maps_falls_back_with_verbatim_warning(self, agent, caplog):
-        with caplog.at_level(logging.DEBUG, logger=_NS):
-            out = _scope(agent, "**Global sections:** §1\n1. **M1** nothing\n")
-        assert out == {}
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert [r.getMessage() for r in warnings] == [_FALLBACK_WARNING]
-
-    def test_missing_global_sections_raises_runtime_error(self, agent):
-        with pytest.raises(RuntimeError) as exc:
-            _scope(agent, "1. **M1** (Covers Contract §4.1)\n")
-        assert str(exc.value) == (
-            "Stage 6.5 golden path carries coverage maps but no "
-            "'**Global sections:**' header."
-        )
-
-    def test_per_milestone_scope_isolation(self, agent):
-        golden = _golden(
-            "**Global sections:** §1 + §2",
-            "(Covers Contract §4.1 + §4.2)",
-            "(Covers Contract §5.1)",
-        )
-        out = _scope(agent, golden)
-        assert out == {1: ["1", "2", "4.1", "4.2"], 2: ["1", "2", "5.1"]}
-        assert not set(out[1]) & {"5.1"}
-        assert not set(out[2]) & {"4.1", "4.2"}
-
-    def test_range_expansion(self, agent):
-        golden = _golden("**Global sections:** §1-§3", "(Covers Contract §4.7.1-4.7.3)")
-        assert _scope(agent, golden) == {
-            1: ["1", "2", "3", "4.7.1", "4.7.2", "4.7.3"]
-        }
-
     @pytest.mark.parametrize(
-        "payload,expected",
+        "text, expected",
         [
-            ("§4.7.1–4.7.3", ["4.7.1", "4.7.2", "4.7.3"]),
-            ("§4–6", ["4", "5", "6"]),
-            ("§4.7.1—4.7.3", ["4.7.1", "4.7.2", "4.7.3"]),
-            ("§4.7.1-3", ["4.7.1", "4.7.2", "4.7.3"]),
-            ("§4-6", ["4", "5", "6"]),
+            ("a `bc` d", "a      d"),
+            ("a ``bc`` d", "a        d"),
+            ("`x` y `z`", "    y    "),
+            ("lone ` tick\nkeep `me`", "lone ` tick\nkeep     "),
+            ("open `\nkeep\n` close", "open `\nkeep\n` close"),
         ],
     )
-    def test_dash_forms(self, agent, payload, expected):
-        out = _scope(agent, _golden("**Global sections:** §1", f"(Covers Contract {payload})"))
-        assert out == {1: ["1"] + expected}
+    def test_inline_spans_are_blanked_within_a_line(self, text, expected):
+        assert engineering._mask_code(text) == expected
 
-    def test_en_dash_separator(self, agent):
-        en = _scope(agent, _golden("**Global sections:** §1", "(Covers Contract §4.7.1–4.7.3)"))
-        hy = _scope(agent, _golden("**Global sections:** §1", "(Covers Contract §4.7.1-4.7.3)"))
-        assert en == hy == {1: ["1", "4.7.1", "4.7.2", "4.7.3"]}
-        assert _scope(agent, _golden("**Global sections:** §1", "(Covers Contract §4–6)")) == {
-            1: ["1", "4", "5", "6"]
-        }
+    def test_length_and_line_breaks_are_preserved(self):
+        text = f"a `b`\r\n{FENCE}\r\nc\r\n{FENCE}\r\nd \N{EM DASH} e"
 
-    def test_em_dash_separator(self, agent):
-        out = _scope(agent, _golden("**Global sections:** §1", "(Covers Contract §4.7.1—4.7.3)"))
-        assert out == {1: ["1", "4.7.1", "4.7.2", "4.7.3"]}
+        masked = engineering._mask_code(text)
 
-    def test_globals_plus_separator_leads_every_list(self, agent):
-        golden = _golden(
-            "**Global sections:** §1 + §2",
-            "(Covers Contract §4.1)",
-            "(Covers Contract §5.1)",
-        )
-        out = _scope(agent, golden)
-        assert out[1][:2] == ["1", "2"] and out[2][:2] == ["1", "2"]
+        assert len(masked) == len(text)
+        assert masked == "a    \r\n   \r\n \r\n   \r\nd \N{EM DASH} e"
 
-    def test_coverage_map_plus_and_comma_separators(self, agent):
-        golden = _golden("**Global sections:** §1", "(Covers Contract §4.8.1 + §4.8.2, §4.10)")
-        assert _scope(agent, golden) == {1: ["1", "4.8.1", "4.8.2", "4.10"]}
-
-    def test_plus_joining_id_and_range(self, agent):
-        golden = _golden("**Global sections:** §1", "(Covers Contract §4.6 + §4.7.1-4.7.3)")
-        assert _scope(agent, golden)[1][1:] == ["4.6", "4.7.1", "4.7.2", "4.7.3"]
-
-    def test_ranged_globals_header(self, agent):
-        golden = _golden(
-            "**Global sections:** §1-§3 + §6",
-            "(Covers Contract §4.1)",
-            "(Covers Contract §4.2)",
-        )
-        out = _scope(agent, golden)
-        assert out[1][:4] == ["1", "2", "3", "6"]
-        assert out[2][:4] == ["1", "2", "3", "6"]
-
-    def test_globals_first_then_declaration_order_deduplicated_never_sorted(self, agent):
-        golden = _golden(
-            "**Global sections:** §9 + §2 + §9",
-            "(Covers Contract §7, §2, §4.1, §7, §3)",
-        )
-        assert _scope(agent, golden) == {1: ["9", "2", "7", "4.1", "3"]}
-
-    @pytest.mark.parametrize(
-        "payload,expected",
-        [
-            ("§4.7-§5.2", ["4.7", "5.2"]),
-            ("§4-5.2", ["4", "5.2"]),
-            ("§4.3.1-4.4", ["4.3.1", "4.4"]),
-            ("§4.7.3-4.7.1", ["4.7.3", "4.7.1"]),
-            ("§4.1-4.2-4.3", ["4.1", "4.2", "4.3"]),
-            ("§4-", ["4"]),
-            ("§2 — always in scope", ["2", "always in scope"]),
-            ("see note — later", ["see note", "later"]),
-            ("§4.1 re-run", ["4.1 re", "run"]),
-        ],
-    )
-    def test_malformed_and_non_id_dash_chunks_yield_both_parts(self, agent, payload, expected):
-        out = _scope(agent, _golden("**Global sections:** §1", f"(Covers Contract {payload})"))
-        assert out == {1: ["1"] + expected}
-
-    def test_empty_range_part_kept(self, agent):
-        out = _scope(agent, _golden("**Global sections:** §1", "(Covers Contract §4.1–§)"))
-        assert out == {1: ["1", "4.1", ""]}
-
-    def test_a_coverage_map_wrapped_across_lines_contributes_no_sections(self, agent):
-        golden = "**Global sections:** §1\n\n1. **M1** text (Covers Contract §4.1\n   + §4.2)\n"
-        assert engineering._COVERAGE_MAP_RE.search(golden) is not None
-        assert _scope(agent, golden, plan=[]) == {}
-
-    def test_marker_with_no_payload_gives_fallback(self, agent, caplog):
-        with caplog.at_level(logging.WARNING, logger=_NS):
-            out = _scope(agent, "1. **M1** x (Covers Contract )\n")
-        assert out == {}
-        assert [r.getMessage() for r in caplog.records] == [_FALLBACK_WARNING]
-
-    def test_marker_with_non_id_payload_present_with_globals(self, agent):
-        out = _scope(agent, _golden("**Global sections:** §1", "(Covers Contract see note)"))
-        assert out == {1: ["1"]}
-
-    def test_unmapped_bullet_absent_and_pre_bullet_map_ignored(self, agent):
-        golden = (
-            "**Global sections:** §1\n"
-            "preamble (Covers Contract §9)\n"
-            "1. **M1** no map\n"
-            "## Heading\n"
-            "2. **M2** (Covers Contract §4.1)\n"
-            "Unindented note (Covers Contract §4.2)\n"
-        )
-        assert _scope(agent, golden) == {2: ["1", "4.1", "4.2"]}
-
-    def test_indented_continuation_and_indented_number_attribute_to_parent(self, agent):
-        golden = (
-            "**Global sections:** §1\n"
-            "1. **M1**\n"
-            "   continuation (Covers Contract §4.1)\n"
-            "   2. indented (Covers Contract §4.2)\n"
-        )
-        out = _scope(agent, golden)
-        assert out == {1: ["1", "4.1", "4.2"]}
-        assert 2 not in out
-
-    def test_tolerant_plan_entries(self, agent):
-        golden = _golden("**Global sections:** §1", "(Covers Contract §4.1)")
-        expected = {1: ["1", "4.1"]}
-        assert _scope(agent, golden, plan=None) == expected
-        bad = [5, None, ("x", "t", "s"), (), (1, "t", "s"), ("2", "t", "s")]
-        assert _scope(agent, golden, plan=bad) == expected
-
-    def test_logs_scope_map_summary(self, agent, caplog):
-        golden = (
-            "**Global sections:** §1-§3\n"
-            "1. **M1** (Covers Contract §4.1)\n"
-            "2. **M2** unmapped\n"
-            "3. **M3** (Covers Contract §4.2)\n"
-        )
-        with caplog.at_level(logging.INFO, logger=_NS):
-            out = _scope(agent, golden)
-        assert sorted(out) == [1, 3]
-        infos = [r for r in caplog.records if r.levelno == logging.INFO]
-        assert [r.getMessage() for r in infos] == [
-            "Stage 6.5: computed a scope map for 2 milestone(s) over 3 global section(s)."
-        ]
-
-    def test_logs_uncovered_plan_ordinals_in_plan_order(self, agent, caplog):
-        golden = _golden("**Global sections:** §1", "(Covers Contract §4.1)")
-        plan = [(3, "c", ""), (1, "a", ""), (2, "b", "")]
-        with caplog.at_level(logging.DEBUG, logger=_NS):
-            _scope(agent, golden, plan=plan)
-        debugs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
-        assert debugs == [
-            "Stage 6.5: plan entries [3, 2] carry no coverage map and are generated "
-            "from plan context alone."
-        ]
-        caplog.clear()
-        with caplog.at_level(logging.DEBUG, logger=_NS):
-            _scope(agent, golden, plan=[(1, "a", "")])
-        assert not [r for r in caplog.records if "carry no coverage map" in r.getMessage()]
-
-    def test_code_masking_properties(self, agent, caplog):
-        # (1) quoted indented line in backticks is an example, not structure
-        golden = (
-            "**Global sections:** §1\n"
-            "1. **M1** (Covers Contract §4.3) quotes `   2. indented (Covers Contract §4.2)`\n"
-        )
-        assert _scope(agent, golden) == {1: ["1", "4.3"]}
-        # (2) only map is in backticks, no globals -> fallback warning, not RuntimeError
-        with caplog.at_level(logging.WARNING, logger=_NS):
-            assert _scope(agent, "1. **M1** `(Covers Contract §4.1)`\n") == {}
-        assert [r.getMessage() for r in caplog.records] == [_FALLBACK_WARNING]
-        # (3) fenced example opens no bullet; indented map after fence goes to bullet 1
-        golden = (
-            "**Global sections:** §1\n"
-            "1. **M1** (Covers Contract §4.1)\n"
-            "```\n"
-            "2. example (Covers Contract §4.2)\n"
-            "```\n"
-            "   after fence (Covers Contract §4.4)\n"
-        )
-        assert _scope(agent, golden) == {1: ["1", "4.1", "4.4"]}
-        # (4) globals header inside a fence is not the header
-        golden = (
-            "```\n**Global sections:** §9\n```\n"
-            "**Global sections:** §1\n"
-            "1. **M1** (Covers Contract §4.1)\n"
-        )
-        assert _scope(agent, golden) == {1: ["1", "4.1"]}
-        # (5) an unpaired backtick does not break the next line's span masking
-        golden = (
-            "**Global sections:** §1\n"
-            "1. **M1** has one ` tick (Covers Contract §4.1)\n"
-            "2. **M2** with `span` (Covers Contract §4.2)\n"
-        )
-        assert _scope(agent, golden) == {1: ["1", "4.1"], 2: ["1", "4.2"]}
-
-    def test_unterminated_fence_masks_to_end(self, agent):
-        golden = (
-            "**Global sections:** §1\n"
-            "1. **M1** (Covers Contract §4.1)\n"
-            "```\n"
-            "   (Covers Contract §4.2)\n"
-        )
-        assert _scope(agent, golden) == {1: ["1", "4.1"]}
-
-    def test_empty_contract_with_no_globals_returns_empty(self, agent):
-        assert agent._compute_scope_map(None, "", "1. **M1** (Covers Contract §4.1)\n") == {}
+    def test_empty_text(self):
+        assert engineering._mask_code("") == ""
 
 
-# ---------------------------------------------------------------------------
-# M14: _slice_to_excerpts
-# ---------------------------------------------------------------------------
+# Stage 6.5 scoping and partition
 
-_SLICE_LOG = "Stage 6.5: sliced %d scoped contract excerpt(s) from a %d-heading contract."
-
-_EIGHT_HEADINGS = (
-    "## 1 One\none\n"
-    "## 2 Two\ntwo\n"
-    "### 2.1 TwoOne\ntwo-one\n"
-    "## 3 Three\nthree\n"
-    "## 4 Four\nfour\n"
-    "### 4.1 FourOne\nfour-one\n"
-    "### 4.2 FourTwo\nfour-two\n"
-    "## 5 Five\nfive\n"
+FALLBACK_WARNING = (
+    "Stage 6.5: a contract is present but the golden path carries no "
+    "'(Covers Contract ...)' coverage maps; falling back to the pre-Stage-6.5 shape "
+    "and injecting no contract excerpt. An unscoped whole-contract blob is not a "
+    "substitute for a scoped one \N{EM DASH} add coverage maps to the golden path to "
+    "enable scoping."
 )
 
 
-def _slice(agent, scope_map, contract):
-    return agent._slice_to_excerpts(scope_map, contract)
+def _golden(*payloads: str, globals_payload: str = f"{S}1") -> str:
+    """Return a golden path with one mapped bullet per payload."""
+    bullets = "".join(
+        f"{number}. **M{number}** (Covers Contract {payload}).\n"
+        for number, payload in enumerate(payloads, start=1)
+    )
+    return f"**Global sections:** {globals_payload}\n\n{bullets}"
+
+
+class TestComputeScopeMap:
+    @pytest.fixture
+    def compute(self, agent, caplog):
+        def run(golden, plan_entries=(), contract="contract"):
+            with caplog.at_level(logging.DEBUG, logger=engineering.logger.name):
+                return agent._compute_scope_map(list(plan_entries), contract, golden)
+
+        return run
+
+    @staticmethod
+    def _logged(caplog):
+        return [(record.levelno, record.getMessage()) for record in caplog.records]
+
+    # Activation predicate
+
+    @pytest.mark.parametrize("contract", ["", "  \n"])
+    def test_empty_contract_returns_empty_without_warning(
+        self, compute, caplog, contract
+    ):
+        caplog.clear()
+
+        assert compute(_golden(f"{S}2"), contract=contract) == {}
+        assert self._logged(caplog) == []
+
+    def test_empty_contract_never_demands_the_globals_header(self, compute):
+        golden = f"1. A (Covers Contract {S}2)"
+
+        assert compute(golden, contract="") == {}
+
+    def test_no_coverage_maps_falls_back_with_verbatim_warning(self, compute, caplog):
+        assert compute("1. **M1**: no marker here\n") == {}
+
+        assert self._logged(caplog) == [(logging.WARNING, FALLBACK_WARNING)]
+        assert caplog.records[0].name == engineering.logger.name
+
+    def test_maps_without_a_globals_header_raise(self, compute):
+        with pytest.raises(RuntimeError) as excinfo:
+            compute(f"1. A (Covers Contract {S}2)")
+
+        assert str(excinfo.value) == (
+            "No '**Global sections:**' header found in golden path."
+        )
+
+    def test_a_marker_without_a_payload_is_not_a_map(self, compute, caplog):
+        assert compute("1. A (Covers Contract )") == {}
+
+        assert self._logged(caplog) == [(logging.WARNING, FALLBACK_WARNING)]
+
+    def test_a_marker_without_section_ids_yields_globals_only(self, compute):
+        assert compute(_golden("see note")) == {1: ["1"]}
+
+    def test_a_coverage_map_wrapped_across_lines_contributes_no_sections(
+        self, compute
+    ):
+        golden = f"**Global sections:** {S}1\n1. A (Covers Contract {S}2 +\n   {S}3)\n"
+
+        assert engineering._COVERAGE_MAP_RE.search(golden) is not None
+        assert compute(golden) == {}
+
+    # Scope lists
+
+    def test_per_milestone_scope_sets_are_isolated(self, compute):
+        golden = _golden(f"{S}4.1 + {S}4.2", f"{S}5.1", globals_payload=f"{S}1")
+
+        assert compute(golden) == {1: ["1", "4.1", "4.2"], 2: ["1", "5.1"]}
+
+    def test_globals_first_then_declaration_order_deduplicated_never_sorted(
+        self, compute
+    ):
+        golden = _golden(
+            f"{S}9, {S}2, {S}3, {S}9", globals_payload=f"{S}3 + {S}1 + {S}3"
+        )
+
+        assert compute(golden) == {1: ["3", "1", "9", "2"]}
+
+    def test_globals_plus_separator_leads_every_list(self, compute):
+        golden = _golden(f"{S}7", f"{S}8", globals_payload=f"{S}1 + {S}2")
+
+        assert compute(golden) == {1: ["1", "2", "7"], 2: ["1", "2", "8"]}
+
+    def test_coverage_map_plus_and_comma_separators(self, compute):
+        golden = _golden(f"{S}4.8.1 + {S}4.8.2, {S}4.10")
+
+        assert compute(golden) == {1: ["1", "4.8.1", "4.8.2", "4.10"]}
+
+    def test_plus_joining_a_plain_id_and_a_range(self, compute):
+        golden = _golden(f"{S}4.6 + {S}4.7.1-4.7.3")
+
+        assert compute(golden) == {1: ["1", "4.6", "4.7.1", "4.7.2", "4.7.3"]}
+
+    def test_ranged_globals_lead_every_list(self, compute):
+        golden = _golden(f"{S}7", f"{S}8", globals_payload=f"{S}1-{S}3 + {S}6")
+
+        assert compute(golden) == {
+            1: ["1", "2", "3", "6", "7"],
+            2: ["1", "2", "3", "6", "8"],
+        }
+
+    # Ranges
+
+    @pytest.mark.parametrize(
+        "payload, expected",
+        [
+            (f"{S}1-{S}3", ["1", "2", "3"]),
+            (f"{S}4{EN}6", ["4", "5", "6"]),
+            (f"{S}4.7.1-3", ["4.7.1", "4.7.2", "4.7.3"]),
+            (f"{S}4.7.1-4.7.3", ["4.7.1", "4.7.2", "4.7.3"]),
+            (f"{S}4.7.1{EN}4.7.3", ["4.7.1", "4.7.2", "4.7.3"]),
+            (f"{S}4.7.1{EM}4.7.3", ["4.7.1", "4.7.2", "4.7.3"]),
+            (f"{S}4.9-{S}4.11", ["4.9", "4.10", "4.11"]),
+        ],
+    )
+    def test_range_expansion(self, compute, payload, expected):
+        golden = _golden(payload, globals_payload=f"{S}99")
+
+        assert compute(golden) == {1: ["99", *expected]}
+
+    def test_en_dash_separator(self, compute):
+        golden = _golden(f"{S}4{EN}6", globals_payload=f"{S}5")
+
+        assert compute(golden) == {1: ["5", "4", "6"]}
+
+    def test_em_dash_separator(self, compute):
+        golden = _golden(f"{S}4.7.1{EM}4.7.3")
+
+        assert compute(golden) == {1: ["1", "4.7.1", "4.7.2", "4.7.3"]}
+
+    @pytest.mark.parametrize(
+        "payload, expected",
+        [
+            (f"{S}4.7-{S}5.2", ["4.7", "5.2"]),
+            (f"{S}4-5.2", ["4", "5.2"]),
+            (f"{S}4.7.3-4.7.1", ["4.7.3", "4.7.1"]),
+            (f"{S}4.3.1-4.4", ["4.3.1", "4.4"]),
+            (f"{S}4.1-4.x", ["4.1", "4.x"]),
+            (f"{S}4.1-4.2-4.3", ["4.1", "4.2", "4.3"]),
+            (f"{S}4-", ["4"]),
+            (f"{S}2 {EM} always in scope", ["2", "always in scope"]),
+            (f"see note {EM} later", ["see note", "later"]),
+            (f"{S}4.1 re-run", ["4.1 re", "run"]),
+        ],
+    )
+    def test_malformed_and_non_id_dash_chunks_yield_both_parts(
+        self, compute, payload, expected
+    ):
+        golden = _golden(payload, globals_payload=f"{S}99")
+
+        assert compute(golden) == {1: ["99", *expected]}
+
+    def test_a_bare_section_sign_end_is_kept_as_an_empty_token(self, compute):
+        assert compute(_golden(f"{S}4.1{EN}{S}")) == {1: ["1", "4.1", ""]}
+
+    # Line-by-line parsing
+
+    def test_indented_numbered_lines_are_continuations(self, compute):
+        golden = (
+            f"**Global sections:** {S}1\n"
+            "1. **M1**\n"
+            f"   continuation (Covers Contract {S}4.1)\n"
+            f"   2. indented (Covers Contract {S}4.2)\n"
+        )
+
+        assert compute(golden) == {1: ["1", "4.1", "4.2"]}
+
+    def test_only_bullet_lines_change_the_owner(self, compute):
+        golden = (
+            f"**Global sections:** {S}1\n(Covers Contract {S}9)\n1. First\n"
+            f"   continued (Covers Contract {S}2)\n## Heading\n"
+            f"   more (Covers Contract {S}3)\n2. No marker here\n"
+            f"3. Third (Covers Contract {S}4)\n"
+        )
+
+        assert compute(golden) == {1: ["1", "2", "3"], 3: ["1", "4"]}
+
+    def test_only_the_first_globals_header_is_read(self, compute):
+        golden = (
+            f"**Global sections:** {S}1\n**Global sections:** {S}9\n"
+            f"1. B (Covers Contract {S}2)"
+        )
+
+        assert compute(golden) == {1: ["1", "2"]}
+
+    def test_shipped_golden_fixture(self, compute):
+        golden = SHIPPED_GOLDEN.read_text(encoding="utf-8")
+
+        assert compute(golden) == {1: ["1", "2", "4.1"], 2: ["1", "2", "4.2"]}
+
+    # Code is masked before anything is read
+
+    def test_a_bullet_quoted_in_backticks_adds_nothing(self, compute):
+        golden = (
+            f"**Global sections:** {S}1\n"
+            f"1. A (Covers Contract {S}4.3) quotes "
+            f"`   2. indented (Covers Contract {S}4.2)`\n"
+        )
+
+        assert compute(golden) == {1: ["1", "4.3"]}
+
+    def test_a_map_only_in_backticks_is_no_map(self, compute, caplog):
+        golden = f"1. A `(Covers Contract {S}4.2)`\n"
+
+        assert compute(golden) == {}
+        assert self._logged(caplog) == [(logging.WARNING, FALLBACK_WARNING)]
+
+    def test_a_fenced_block_opens_no_bullet(self, compute):
+        golden = (
+            f"**Global sections:** {S}1\n1. A\n{FENCE}\n"
+            f"2. example (Covers Contract {S}4.2)\n{FENCE}\n"
+            f"   after (Covers Contract {S}4.5)\n"
+        )
+
+        assert compute(golden) == {1: ["1", "4.5"]}
+
+    def test_a_fenced_globals_line_is_not_the_header(self, compute):
+        golden = (
+            f"{FENCE}\n**Global sections:** {S}9\n{FENCE}\n"
+            f"**Global sections:** {S}1\n1. A (Covers Contract {S}2)\n"
+        )
+
+        assert compute(golden) == {1: ["1", "2"]}
+
+    def test_an_unpaired_backtick_does_not_reach_the_next_line(self, compute):
+        golden = (
+            f"**Global sections:** {S}1\n"
+            f"1. A ` (Covers Contract {S}2)\n"
+            f"2. B `code` (Covers Contract {S}3)\n"
+        )
+
+        assert compute(golden) == {1: ["1", "2"], 2: ["1", "3"]}
+
+    # plan_entries and logging
+
+    @pytest.mark.parametrize(
+        "plan_entries",
+        [None, [7, (1, "a", "b")], [("x", "a", "b"), (), [1]]],
+    )
+    def test_plan_entries_are_read_tolerantly(self, agent, plan_entries):
+        golden = _golden(f"{S}2", f"{S}3")
+
+        assert agent._compute_scope_map(plan_entries, "contract", golden) == {
+            1: ["1", "2"],
+            2: ["1", "3"],
+        }
+
+    def test_logs_uncovered_plan_ordinals_in_plan_order(self, compute, caplog):
+        plan = [(9, "i", ""), (1, "a", ""), (4, "d", "")]
+
+        result = compute(_golden(f"{S}2", f"{S}3"), plan_entries=plan)
+
+        assert list(result) == [1, 2]
+        assert (
+            logging.DEBUG,
+            "Stage 6.5: plan entries [9, 4] carry no coverage map and are generated "
+            "from plan context alone.",
+        ) in self._logged(caplog)
+
+    def test_a_fully_covered_plan_logs_no_uncovered_line(self, compute, caplog):
+        compute(_golden(f"{S}2", f"{S}3"), plan_entries=[(1, "a", ""), (2, "b", "")])
+
+        assert not [m for m in caplog.messages if "carry no coverage map" in m]
+
+    def test_logs_scope_map_summary(self, compute, caplog):
+        golden = (
+            f"**Global sections:** {S}1-{S}3\n"
+            f"1. A (Covers Contract {S}4)\n2. B (Covers Contract {S}5)\n3. C\n"
+        )
+
+        compute(golden)
+
+        assert self._logged(caplog) == [
+            (
+                logging.INFO,
+                "Stage 6.5: computed a scope map for 2 milestone(s) over 3 global "
+                "section(s).",
+            )
+        ]
+
+
+EIGHT_HEADINGS = (
+    "## 1 One\none-marker\n"
+    "## 2 Two\ntwo-marker\n"
+    "## 3 Three\nc\n"
+    "### 3.1 D\nd\n"
+    "### 3.2 E\ne\n"
+    "#### 3.2.1 F\nf\n"
+    "## 4 G\ng\n"
+    "## 5 H\nh\n"
+)
 
 
 class TestSliceToExcerpts:
-    def test_heading_regex_literal_and_multiline(self):
-        import re
+    @pytest.fixture
+    def slice_(self, agent, caplog):
+        caplog.set_level(logging.INFO, logger=engineering.__name__)
+        return agent._slice_to_excerpts
 
-        assert engineering._CONTRACT_HEADING_RE.pattern == r"^(#{2,4})\s+(\d+(?:\.\d+)*)"
-        assert engineering._CONTRACT_HEADING_RE.flags & re.MULTILINE
-
-    def test_single_mask_code_definition(self):
-        tree = ast.parse(Path(engineering.__file__).read_text(encoding="utf-8"))
-        defs = [
-            n for n in ast.walk(tree)
-            if isinstance(n, ast.FunctionDef) and n.name == "_mask_code"
+    @staticmethod
+    def _logged(caplog):
+        return [
+            (record.levelno, record.getMessage())
+            for record in caplog.records
+            if record.name == engineering.__name__
         ]
-        assert len(defs) == 1
 
-    def test_hash_inside_fence_is_not_a_heading(self, agent):
-        contract = "## 1 A\na\n```\n## 2 B\nfenced\n```\ntail\n## 3 C\nc\n"
-        assert _slice(agent, {1: ["1"]}, contract) == {
-            1: "## 1 A\na\n```\n## 2 B\nfenced\n```\ntail"
-        }
+    # Heading grammar
+
+    def test_contract_heading_regex_is_the_literal_with_multiline(self):
+        regex = engineering._CONTRACT_HEADING_RE
+
+        assert regex.pattern == r"^(#{2,4})\s+(\d+(?:\.\d+)*)"
+        assert regex.flags & re.MULTILINE
+
+    @pytest.mark.parametrize("hashes", ["##", "###", "####"])
+    def test_levels_two_to_four_are_headings(self, slice_, hashes):
+        contract = f"lead\n{hashes} 1 A\na\n"
+
+        assert slice_({1: ["1"]}, contract) == {1: f"{hashes} 1 A\na"}
+
+    @pytest.mark.parametrize("hashes", ["#", "#####"])
+    def test_other_levels_are_not_headings(self, slice_, hashes):
         with pytest.raises(RuntimeError):
-            _slice(agent, {1: ["2"]}, contract)
+            slice_({1: ["1"]}, f"lead\n{hashes} 1 A\na\n")
 
-    def test_masked_heading_case_slice_half(self, agent):
-        contract = "## 4 E\ne\n### 4.3 S\ns\n```\n### 4.2 X\n```\n"
-        out = _slice(agent, {1: ["4.3"]}, contract)
-        assert "### 4.3 S" in out[1]
+    def test_an_unnumbered_heading_is_not_a_span_boundary(self, slice_):
+        contract = "## 1 A\na\n## Appendix\nb\n### Notes\nc\n## 2 B\nd\n"
 
-    def test_an_unnumbered_heading_is_not_a_span_boundary(self, agent):
-        contract = "## 1 A\na\n## Appendix\nappx\n### Notes\nn\n## 2 B\nb\n"
-        assert _slice(agent, {1: ["1"]}, contract) == {
-            1: "## 1 A\na\n## Appendix\nappx\n### Notes\nn"
+        assert slice_({1: ["1"]}, contract) == {
+            1: "## 1 A\na\n## Appendix\nb\n### Notes\nc"
         }
 
-    def test_an_empty_scope_map_still_logs_the_slice_count(self, agent, caplog):
-        with caplog.at_level(logging.INFO, logger=_NS):
-            assert _slice(agent, {}, _EIGHT_HEADINGS) == {}
-        assert [r.getMessage() for r in caplog.records if r.name == _NS] == [
-            _SLICE_LOG % (0, 8)
-        ]
+    # Code is masked before headings are found
 
-    def test_logs_slice_summary(self, agent, caplog):
-        with caplog.at_level(logging.INFO, logger=_NS):
-            out = _slice(agent, {1: ["1"], 2: ["2"], 3: []}, _EIGHT_HEADINGS)
-        assert set(out) == {1, 2, 3}
-        assert [r.getMessage() for r in caplog.records if r.name == _NS] == [
-            _SLICE_LOG % (3, 8)
-        ]
-
-    def test_ancestor_intro_included_without_unlisted_siblings(self, agent):
+    def test_a_fenced_heading_is_not_a_heading(self, slice_, caplog):
         contract = (
-            "## 4 Top\n"
-            "top intro\n"
-            "### 4.3 Mid\n"
-            "mid intro\n"
-            "#### 4.3.4 Sub\n"
-            "### Notes\n"
-            "notes body\n"
-            "#### 4.3.4.1 Sib\n"
-            "sibling body\n"
-            "#### 4.3.4.2 Leaf\n"
-            "leaf body\n"
-            "#### 4.3.4.3 Sib2\n"
-            "sib2 body\n"
-            "### 4.4 Other\n"
-            "other body\n"
-            "## 7 Gate\n"
-            "gate\n"
-        )
-        out = _slice(agent, {1: ["4.3.4.2"]}, contract)
-        assert out[1] == (
-            "## 4 Top\ntop intro\n"
-            "### 4.3 Mid\nmid intro\n"
-            "#### 4.3.4 Sub\n### Notes\nnotes body"
-            "\n\n#### 4.3.4.2 Leaf\nleaf body"
+            f"## 1 A\n`## 9 inline`\n{FENCE}\n## 2 fenced\n{FENCE}\ntail\n## 3 C\nc\n"
         )
 
-    def test_same_level_child_ends_span(self, agent):
+        assert slice_({1: ["1"]}, contract) == {
+            1: f"## 1 A\n`## 9 inline`\n{FENCE}\n## 2 fenced\n{FENCE}\ntail"
+        }
+        assert caplog.messages[-1].endswith("from a 2-heading contract.")
+        for token in ("2", "9"):
+            with pytest.raises(RuntimeError):
+                slice_({1: [token]}, contract)
+
+    def test_a_section_quoted_only_in_code_is_not_needed(self, slice_):
+        contract = f"{FENCE}\n## 4.2 quoted\n{FENCE}\n### 4.3 Real\nr\n"
+
+        assert slice_({1: ["4.3"]}, contract) == {1: "### 4.3 Real\nr"}
+
+    # Spans, ancestors and assembly
+
+    def test_ancestor_intro_included_without_unlisted_siblings(self, slice_):
+        contract = (
+            "## 4 Design\nfour intro\n"
+            "### 4.1 Uncle\nuncle body\n"
+            "### 4.3 Stage\nstage intro\n"
+            "#### 4.3.1 Great uncle\nother body\n"
+            "#### 4.3.4 Slicing\nslicing intro\n### Notes\nnotes body\n"
+            "#### 4.3.4.1 Masking\nmasking body\n"
+            "#### 4.3.4.2 Excerpts\nleaf body\n"
+            "#### 4.3.4.3 Later\nlater body\n"
+            "## 5 Gate\ngate body\n"
+        )
+
+        assert slice_({1: [f"{S}4.3.4.2"]}, contract) == {
+            1: (
+                "## 4 Design\nfour intro\n\n"
+                "### 4.3 Stage\nstage intro\n\n"
+                "#### 4.3.4 Slicing\nslicing intro\n### Notes\nnotes body\n\n"
+                "#### 4.3.4.2 Excerpts\nleaf body"
+            )
+        }
+
+    def test_an_ancestor_without_a_heading_contributes_nothing(self, slice_):
+        contract = "## 1 A\na\n#### 4.3.4.2 L\nl\n"
+
+        assert slice_({1: ["4.3.4.2"]}, contract) == {1: "#### 4.3.4.2 L\nl"}
+
+    def test_a_same_level_child_ends_a_span(self, slice_):
         contract = "#### 4.3.4 A\na\n#### 4.3.4.1 B\nb\n"
-        assert _slice(agent, {1: ["4.3.4"]}, contract) == {1: "#### 4.3.4 A\na"}
 
-    def test_strip_only_newlines(self, agent):
+        assert slice_({1: ["4.3.4"]}, contract) == {1: "#### 4.3.4 A\na"}
+
+    def test_a_chunk_loses_only_the_newlines_at_its_ends(self, slice_):
         contract = "## 1 A\n    indented line\n\n\n## 2 B\nb\n"
-        assert _slice(agent, {1: ["1"]}, contract) == {1: "## 1 A\n    indented line"}
 
-    def test_overlapping_spans_merge_to_larger_end(self, agent):
+        assert slice_({1: ["1"]}, contract) == {1: "## 1 A\n    indented line"}
+
+    def test_overlapping_spans_merge_to_the_larger_end(self, slice_):
         contract = (
             "## 4 E\ne\n### 4.3 S\ns\n#### 4.3.4 C\nc\n#### 4.3.4.1 M\nm\n"
             "#### 4.3.4.2 L\nl\n## 7 G\ng\n"
         )
-        assert _slice(agent, {1: ["4.3", "4.3.4.2"]}, contract) == {
-            1: "## 4 E\ne\n### 4.3 S\ns\n#### 4.3.4 C\nc\n#### 4.3.4.1 M\nm\n"
-               "#### 4.3.4.2 L\nl"
+
+        assert slice_({1: ["4.3", "4.3.4.2"]}, contract) == {
+            1: (
+                "## 4 E\ne\n### 4.3 S\ns\n#### 4.3.4 C\nc\n#### 4.3.4.1 M\nm\n"
+                "#### 4.3.4.2 L\nl"
+            )
         }
 
-    def test_duplicate_headings_both_reach_excerpt(self, agent):
-        contract = "## 1 First\nalpha\n## 2 Mid\nmid\n## 1 Again\nbeta\n"
-        out = _slice(agent, {1: ["1"]}, contract)[1]
-        assert out == "## 1 First\nalpha\n\n## 1 Again\nbeta"
+    def test_abutting_spans_merge_and_document_order_wins(self, slice_):
+        contract = "## 1 A\na\n## 2 B\nb\n"
 
-    @pytest.mark.parametrize("tokens", [["4.99"], [" "], [""], ["1", "§"]])
-    def test_unresolvable_token_raises(self, agent, tokens):
+        assert slice_({1: ["2", "1", "2"]}, contract) == {1: "## 1 A\na\n## 2 B\nb"}
+
+    def test_duplicate_heading_ids_keep_both_runs(self, slice_):
+        contract = "## 1 First\na\n## 2 B\nb\n## 1 Second\nc\n"
+
+        assert slice_({1: ["1"]}, contract) == {
+            1: "## 1 First\na\n\n## 1 Second\nc"
+        }
+
+    def test_per_milestone_excerpts_are_isolated(self, slice_):
+        excerpts = slice_({1: ["1"], 2: ["2"]}, EIGHT_HEADINGS)
+
+        assert "one-marker" in excerpts[1] and "two-marker" not in excerpts[1]
+        assert "two-marker" in excerpts[2] and "one-marker" not in excerpts[2]
+
+    # Fail-loud and empty inputs
+
+    @pytest.mark.parametrize("tokens", [["4.99"], [" "], [""], ["1", S]])
+    def test_an_unresolvable_token_raises(self, slice_, tokens):
+        contract = "## 1 A\na\n## 4.9 B\nb\n"
+
         with pytest.raises(RuntimeError):
-            _slice(agent, {1: tokens}, "## 1 A\na\n## 4 B\nb\n")
+            slice_({1: ["1"], 2: tokens}, contract)
 
-    def test_section_sign_is_stripped(self, agent):
-        assert _slice(agent, {1: ["§1"]}, "## 1 A\na\n## 2 B\nb\n") == {1: "## 1 A\na"}
+    def test_an_empty_token_list_maps_to_empty_even_without_headings(self, slice_):
+        assert slice_({1: []}, "no headings here\n") == {1: ""}
 
-    def test_an_empty_token_list_maps_to_empty_even_without_headings(self, agent):
-        assert _slice(agent, {1: []}, "no headings at all\n") == {1: ""}
+    def test_no_coverage_maps_yield_no_excerpt(self, agent, slice_):
+        scope_map = agent._compute_scope_map(
+            [(1, "a", "")], EIGHT_HEADINGS, "1. **M1**: no maps\n"
+        )
 
-    def test_ancestor_without_headings_contributes_nothing(self, agent):
-        contract = "## 4 Top\ntop\n#### 4.3.4.2 Leaf\nleaf\n## 5 X\nx\n"
-        assert _slice(agent, {1: ["4.3.4.2"]}, contract) == {
-            1: "## 4 Top\ntop\n#### 4.3.4.2 Leaf\nleaf"
-        }
+        excerpts = slice_(scope_map, EIGHT_HEADINGS)
 
-    def test_per_milestone_section_isolation(self, agent):
-        contract = "## 1 A\nMARK-A\n## 2 B\nMARK-B\n## 7 Gate\nOPERATOR-GATE\n"
-        out = _slice(agent, {1: ["1"], 2: ["2"]}, contract)
-        assert "MARK-A" in out[1] and "MARK-B" not in out[1]
-        assert "MARK-B" in out[2] and "MARK-A" not in out[2]
-        assert "OPERATOR-GATE" not in out[1] + out[2]
+        assert excerpts == {}
+        assert excerpts.get(1, "") == ""
 
-    def test_no_coverage_map_backward_compat(self, agent):
-        assert _slice(agent, {1: []}, "## 1 A\na\n") == {1: ""}
+    # Logging
 
+    def test_an_empty_scope_map_still_logs_the_slice_count(self, slice_, caplog):
+        assert slice_({}, EIGHT_HEADINGS) == {}
+        assert self._logged(caplog) == [
+            (
+                logging.INFO,
+                "Stage 6.5: sliced 0 scoped contract excerpt(s) from a 8-heading "
+                "contract.",
+            )
+        ]
 
-def _finalize(agent, project, entries=None, plan_text="1. **M1 - A**: a\n", directive="path/to/SD_03a_Planning_Engine.md"):
-    if entries is None:
-        entries = [(1, "A", "a")]
-    return agent._finalize_plan(entries, plan_text, str(project), directive)
+    def test_logs_slice_summary(self, slice_, caplog):
+        slice_({1: ["1"], 2: ["2"], 3: []}, EIGHT_HEADINGS)
 
-
-def _mdir(project):
-    d = project / ".ai" / "milestones"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+        assert self._logged(caplog) == [
+            (
+                logging.INFO,
+                "Stage 6.5: sliced 3 scoped contract excerpt(s) from a 8-heading "
+                "contract.",
+            )
+        ]
 
 
 class TestLSEAgent_finalize_plan:
-    def test_empty_plan_raises_with_head_and_creates_nothing(self, agent, tmp_path):
-        text = "HEAD-OF-PLAN " + "x" * 600
-        with pytest.raises(RuntimeError) as exc:
-            agent._finalize_plan([], text, str(tmp_path), "d.md")
-        assert text[:500] in str(exc.value)
-        assert text[:501] not in str(exc.value)
-        assert not (tmp_path / ".ai" / "milestones").exists()
+    DIRECTIVE = "path/to/SD_03a_Planning_Engine.md"
+    PLAN = "1. **M1 - A**: a\n2. **M2 - B**: b\n"
+    LOG_FORMAT = (
+        "Finalized a %d-milestone plan renumbered from %d; wrote the plan to %s."
+    )
 
-    def test_no_existing_files_starts_at_one(self, agent, tmp_path):
-        assert _finalize(agent, tmp_path) == 1
+    @staticmethod
+    def _milestones(project):
+        return project / ".ai" / "milestones"
 
-    def test_returns_bare_int(self, agent, tmp_path):
-        result = _finalize(agent, tmp_path)
-        assert type(result) is int
+    def _seed(self, project, *names):
+        directory = self._milestones(project)
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (directory / name).write_text("seed", encoding="utf-8")
+        return directory
+
+    def _finalize(self, agent, project, entries=None, plan_text=PLAN):
+        if entries is None:
+            entries = [(1, "A", "a"), (2, "B", "b")]
+        return agent._finalize_plan(entries, plan_text, project, self.DIRECTIVE)
+
+    def test_signature_is_synchronous(self):
+        signature = inspect.signature(LSEAgent._finalize_plan)
+
         assert not inspect.iscoroutinefunction(LSEAgent._finalize_plan)
+        assert list(signature.parameters) == [
+            "self",
+            "plan_entries",
+            "plan_text",
+            "project_context",
+            "directive_path",
+        ]
+        assert signature.return_annotation is int
 
-    def test_gap_case_uses_max_plus_one(self, agent, tmp_path):
-        d = _mdir(tmp_path)
-        for n in (1, 2, 4):
-            (d / f"MILESTONE_{n}.md").write_text("x")
-        assert _finalize(agent, tmp_path) == 5
-
-    def test_near_misses_and_plan_files_are_ignored(self, agent, tmp_path):
-        d = _mdir(tmp_path)
-        (d / "MILESTONE_1.md").write_text("x")
-        for name in ("MILESTONE_3_old.md", "MILESTONE_3x.md", "MILESTONE_3.md.bak",
-                     "MILESTONE_PLAN_SD_03a_Planning_Engine.md"):
-            (d / name).write_text("x")
-        assert _finalize(agent, tmp_path) == 2
-
-    def test_real_milestone_beside_its_near_miss_counts(self, agent, tmp_path):
-        d = _mdir(tmp_path)
-        for name in ("MILESTONE_1.md", "MILESTONE_3_old.md", "MILESTONE_3.md"):
-            (d / name).write_text("x")
-        assert _finalize(agent, tmp_path) == 4
-
-    def test_multi_digit_numbers_use_whole_digit_run(self, agent, tmp_path):
-        assert engineering._MILESTONE_FILE_RE.match("MILESTONE_42.md").group(1) == "42"
-        d = _mdir(tmp_path)
-        for name in ("MILESTONE_1.md", "MILESTONE_12.md"):
-            (d / name).write_text("x")
-        assert _finalize(agent, tmp_path) == 13
-
-    def test_only_the_canonical_directory_is_scanned(self, agent, tmp_path):
-        _mdir(tmp_path)
-        (tmp_path / ".ai" / "MILESTONE_9.md").write_text("x")
-        (tmp_path / "milestones").mkdir()
-        (tmp_path / "milestones" / "MILESTONE_9.md").write_text("x")
-        assert _finalize(agent, tmp_path) == 1
-
-    def test_a_directory_named_like_a_milestone_still_moves_the_window(self, agent, tmp_path):
-        (_mdir(tmp_path) / "MILESTONE_7.md").mkdir()
-        assert _finalize(agent, tmp_path) == 8
-
-    def test_a_dangling_symlink_named_like_a_milestone_still_moves_the_window(self, agent, tmp_path):
-        link = _mdir(tmp_path) / "MILESTONE_7.md"
-        link.symlink_to(tmp_path / "does-not-exist")
-        assert not link.exists()
-        assert _finalize(agent, tmp_path) == 8
-
-    def test_entries_are_renumbered_in_place_as_tuples(self, agent, tmp_path):
-        d = _mdir(tmp_path)
-        (d / "MILESTONE_4.md").write_text("x")
-        entries = [(1, "A", "a"), [9, "B", "b"], (3, "C", "c")]
-        same = entries
-        start = _finalize(agent, tmp_path, entries)
-        assert start == 5
-        assert entries is same
-        assert entries == [(5, "A", "a"), (6, "B", "b"), (7, "C", "c")]
-        assert all(type(e) is tuple for e in entries)
-
-    def test_plan_file_holds_original_text_and_is_overwritten(self, agent, tmp_path):
-        text = "1. **M1 - A**: a\n2. **M2 - B**: b\n"
-        _finalize(agent, tmp_path, [(1, "A", "a"), (2, "B", "b")], text)
-        plan_file = tmp_path / ".ai" / "milestones" / "MILESTONE_PLAN_SD_03a_Planning_Engine.md"
-        assert plan_file.read_text(encoding="utf-8") == text
-        _finalize(agent, tmp_path, [(1, "A", "a")], "second plan")
-        assert plan_file.read_text(encoding="utf-8") == "second plan"
-        names = sorted(p.name for p in plan_file.parent.iterdir())
-        assert names == ["MILESTONE_PLAN_SD_03a_Planning_Engine.md"]
-
-    def test_plan_file_does_not_count_toward_the_window(self, agent, tmp_path):
-        assert _finalize(agent, tmp_path) == 1
-        assert _finalize(agent, tmp_path) == 1
-
-    def test_logs_exactly_one_info_record(self, agent, tmp_path, caplog):
-        with caplog.at_level(logging.DEBUG, logger=engineering.__name__):
-            _finalize(agent, tmp_path, [(1, "A", "a"), (2, "B", "b")])
-        plan_file = tmp_path / ".ai" / "milestones" / "MILESTONE_PLAN_SD_03a_Planning_Engine.md"
-        records = [r for r in caplog.records if r.name == engineering.__name__]
-        assert len(records) == 1
-        assert records[0].levelno == logging.INFO
-        assert records[0].msg == "Finalized a %d-milestone plan renumbered from %d; wrote the plan to %s."
-        assert records[0].getMessage() == (
-            f"Finalized a 2-milestone plan renumbered from 1; wrote the plan to {plan_file}."
+    @pytest.mark.parametrize("as_type", [str, Path])
+    def test_returns_a_bare_int_for_a_new_project(self, agent, tmp_path, as_type):
+        result = agent._finalize_plan(
+            [(7, "A", "a")], self.PLAN, as_type(tmp_path), as_type(self.DIRECTIVE)
         )
 
+        assert type(result) is int
+        assert result == 1
+
+    # Empty-plan guard
+
+    def test_empty_plan_raises_and_creates_no_directory(self, agent, tmp_path):
+        plan_text = "h" * 500 + "TAIL"
+
+        with pytest.raises(RuntimeError) as excinfo:
+            self._finalize(agent, tmp_path, entries=[], plan_text=plan_text)
+
+        assert str(excinfo.value) == (
+            "Milestone plan parsing produced zero entries. Plan text may not match "
+            "expected format. Raw plan text: " + "h" * 500
+        )
+        assert not (tmp_path / ".ai").exists()
+
+    # Scan and renumbering
+
+    def test_a_directory_named_like_a_milestone_still_moves_the_window(
+        self, agent, tmp_path
+    ):
+        (self._seed(tmp_path) / "MILESTONE_7.md").mkdir()
+
+        assert self._finalize(agent, tmp_path) == 8
+
+    def test_a_dangling_symlink_named_like_a_milestone_still_moves_the_window(
+        self, agent, tmp_path
+    ):
+        link = self._seed(tmp_path) / "MILESTONE_7.md"
+        link.symlink_to(tmp_path / "missing")
+        assert link.is_symlink() and not link.exists()
+
+        assert self._finalize(agent, tmp_path) == 8
+
+    def test_near_miss_milestone_filenames_ignored(self, agent, tmp_path):
+        self._seed(
+            tmp_path,
+            "MILESTONE_1.md",
+            "MILESTONE_3_old.md",
+            "MILESTONE_3x.md",
+            "MILESTONE_3.md.bak",
+        )
+
+        assert self._finalize(agent, tmp_path) == 2
+
+    @pytest.mark.parametrize(
+        "names, expected",
+        [
+            (["MILESTONE_42.md"], 43),
+            (["MILESTONE_1.md", "MILESTONE_12.md"], 13),
+        ],
+    )
+    def test_whole_digit_run_matched(self, agent, tmp_path, names, expected):
+        self._seed(tmp_path, *names)
+
+        assert engineering._MILESTONE_FILE_RE.match("MILESTONE_42.md").group(1) == "42"
+        assert self._finalize(agent, tmp_path) == expected
+
+    def test_real_milestone_beside_near_miss(self, agent, tmp_path):
+        self._seed(tmp_path, "MILESTONE_1.md", "MILESTONE_3_old.md", "MILESTONE_3.md")
+
+        assert self._finalize(agent, tmp_path) == 4
+
+    def test_decoy_directories_ignored(self, agent, tmp_path):
+        self._seed(tmp_path)
+        (tmp_path / "milestones").mkdir()
+        (tmp_path / ".ai" / "MILESTONE_9.md").write_text("decoy", encoding="utf-8")
+        (tmp_path / "milestones" / "MILESTONE_9.md").write_text(
+            "decoy", encoding="utf-8"
+        )
+
+        assert self._finalize(agent, tmp_path) == 1
+
+    def test_preexisting_plan_file_ignored(self, agent, tmp_path):
+        self._seed(
+            tmp_path,
+            "MILESTONE_PLAN_SD_03a_Planning_Engine.md",
+            "MILESTONE_PLAN_9.md",
+        )
+
+        assert self._finalize(agent, tmp_path) == 1
+
+    def test_defensive_renumbering_gap_handling(self, agent, tmp_path):
+        self._seed(tmp_path, "MILESTONE_1.md", "MILESTONE_2.md", "MILESTONE_4.md")
+
+        assert self._finalize(agent, tmp_path) == 5
+
+    # In-place mutation
+
+    def test_entries_are_renumbered_in_place_as_tuples(self, agent, tmp_path):
+        self._seed(tmp_path, "MILESTONE_4.md")
+        entries = [(10, "Title A", "Scope A"), [11, "Title B", "Scope B"]]
+        original = entries
+
+        assert self._finalize(agent, tmp_path, entries=entries) == 5
+
+        assert entries is original
+        assert entries == [(5, "Title A", "Scope A"), (6, "Title B", "Scope B")]
+        assert all(type(entry) is tuple for entry in entries)
+
+    # Plan file
+
+    def test_plan_file_holds_the_original_plan_text(self, agent, tmp_path):
+        directory = self._seed(tmp_path, "MILESTONE_4.md")
+        plan_text = "10. **M10 - A**: \N{EM DASH} a\n\n11. **M11 - B**: b"
+
+        self._finalize(agent, tmp_path, plan_text=plan_text)
+
+        plan_file = directory / "MILESTONE_PLAN_SD_03a_Planning_Engine.md"
+        assert plan_file.read_bytes() == plan_text.encode("utf-8")
+
+    def test_replanning_overwrites_the_plan_file(self, agent, tmp_path):
+        self._finalize(agent, tmp_path, plan_text="first plan, the longer one\n")
+        self._finalize(agent, tmp_path, plan_text="second\n")
+
+        directory = self._milestones(tmp_path)
+        assert [path.name for path in directory.iterdir()] == [
+            "MILESTONE_PLAN_SD_03a_Planning_Engine.md"
+        ]
+        assert next(directory.iterdir()).read_text(encoding="utf-8") == "second\n"
+
+    # Logging and LLM use
+
+    def test_logs_one_info_line(self, agent, tmp_path, caplog):
+        self._seed(tmp_path, "MILESTONE_4.md")
+        plan_file = (
+            self._milestones(tmp_path) / "MILESTONE_PLAN_SD_03a_Planning_Engine.md"
+        )
+
+        with caplog.at_level(logging.INFO, logger=engineering.__name__):
+            self._finalize(agent, tmp_path)
+
+        records = [r for r in caplog.records if r.name == engineering.__name__]
+        assert [(r.levelno, r.msg, r.args) for r in records] == [
+            (logging.INFO, self.LOG_FORMAT, (2, 5, plan_file))
+        ]
+
     def test_makes_no_llm_call(self, agent, tmp_path):
-        _finalize(agent, tmp_path)
-        agent._llm.generate.assert_not_called()
+        with patch.object(agent._llm, "generate") as generate:
+            self._finalize(agent, tmp_path)
+
+        assert generate.call_count == 0
 
 
-VALID_MILESTONE = (
-    "### Milestone 3: X\n\nBody text.\n\n**Acceptance Criteria:**\n1. It works.\n\n"
-    "**Verification:**\n* Run the tests.\n"
-)
+# Reliable generation
+
 REMEDY = "re-roll; if it truncates again the section is over-capacity and must be split"
+VALID_BODY = "# T\n\nAcceptance Criteria\nVerification.\n"
+DISCONNECT = "Server disconnected without sending a response."
 
 
-def _res(text=VALID_MILESTONE, finish_reason="STOP", out=10, reasoning=0):
-    return LLMResult(text=text, finish_reason=finish_reason, output_tokens=out,
-                     reasoning_tokens=reasoning)
+def _result(text=VALID_BODY, finish_reason="STOP", out=10, reasoning=4):
+    return LLMResult(
+        text=text,
+        finish_reason=finish_reason,
+        output_tokens=out,
+        reasoning_tokens=reasoning,
+    )
+
+
+def _budget_message(number, reason, out, reasoning, content):
+    return (
+        f"Milestone {number} generation exhausted the output budget "
+        f"(finish_reason={reason}): {out} output tokens = {reasoning} reasoning + "
+        f"{content} content, against max_output_tokens=65536"
+    )
+
+
+def _incomplete_message(number, problems):
+    return (
+        f"Milestone {number} generation is structurally incomplete ({problems}). "
+        f"Remedy: {REMEDY}."
+    )
+
+
+def _warnings(caplog):
+    return [
+        r
+        for r in caplog.records
+        if r.name == engineering.__name__ and r.levelno == logging.WARNING
+    ]
 
 
 class TestGenerateWithRetry:
+    PROMPT = ("system text", "human text")
+
+    @pytest.fixture
+    def generate(self, agent):
+        agent._llm.generate = AsyncMock(return_value=_result())
+        return agent._llm.generate
+
     def test_no_retry_error_is_a_module_level_runtime_error(self):
-        tree = ast.parse(Path(engineering.__file__).read_text(encoding="utf-8"))
-        names = [n.name for n in tree.body if isinstance(n, ast.ClassDef)]
-        assert "_NoRetryError" in names
-        assert issubclass(_NoRetryError, RuntimeError)
-        assert _NoRetryError.__bases__ == (RuntimeError,)
+        assert engineering._NoRetryError.__qualname__ == "_NoRetryError"
+        assert engineering._NoRetryError.__module__ == engineering.__name__
+        assert issubclass(engineering._NoRetryError, RuntimeError)
 
     def test_constants(self):
         assert engineering._MILESTONE_GEN_ATTEMPTS == 3
         assert engineering._MILESTONE_TRUNCATION_REMEDY == REMEDY
         assert engineering._COMPLETE_LINE_ENDINGS == (
-            ".", "!", "?", ")", "]", "}", '"', "'", "*", "_", "`", "|")
-
-    # --- budget detector ---
-    def test_budget_none_finish_reason_is_noop(self, agent):
-        r = _res(finish_reason=None, out=1, reasoning=0)
-        assert agent._raise_if_output_budget_exhausted(12, r) is None
-
-    def test_budget_stop_is_noop(self, agent):
-        assert agent._raise_if_output_budget_exhausted(1, _res("x", "STOP")) is None
-        assert agent._raise_if_output_budget_exhausted(1, _res("x", "stop")) is None
-
-    def test_budget_zero_counts(self, agent):
-        with pytest.raises(_NoRetryError, match="0 output tokens = 0 reasoning \\+ 0 content"):
-            agent._raise_if_output_budget_exhausted(2, _res("x", "MAX_TOKENS", 0, 0))
-
-    @pytest.mark.parametrize("fr", ["MAX_TOKENS", "LENGTH", "max_tokens", "length"])
-    def test_budget_message_equality(self, agent, fr):
-        with pytest.raises(_NoRetryError) as exc:
-            agent._raise_if_output_budget_exhausted(7, _res("x", fr, 1000, 900))
-        assert str(exc.value) == (
-            f"Milestone 7 generation exhausted the output budget (finish_reason={fr.upper()}): "
-            f"1000 output tokens = 900 reasoning + 100 content, "
-            f"against max_output_tokens={engineering._MAX_OUTPUT_TOKENS}"
+            ".", "!", "?", ")", "]", "}", '"', "'", "*", "_", "`", "|"
         )
 
-    # --- completeness guard ---
-    def test_incomplete_cut_off_equality(self, agent):
-        with pytest.raises(RuntimeError) as exc:
-            agent._raise_if_milestone_incomplete(4, "cut off")
-        assert str(exc.value) == (
-            "Milestone 4 generation is structurally incomplete (no 'Acceptance Criteria' "
-            "section; no 'Verification' section; last line ends mid-line: 'cut off'; entire "
-            "body is a single line (a container repr?)). Remedy: re-roll; if it truncates "
-            "again the section is over-capacity and must be split."
-        )
+    async def test_returns_stripped_content_and_passes_the_prompt_pair(
+        self, agent, generate
+    ):
+        generate.return_value = _result(text=f"```markdown\n{VALID_BODY}```")
 
-    def test_missing_only_verification_equality(self, agent):
-        text = "Intro line.\n\n**Acceptance Criteria:**\n1. Done.\n"
-        with pytest.raises(RuntimeError) as exc:
-            agent._raise_if_milestone_incomplete(14, text)
-        assert str(exc.value) == (
-            "Milestone 14 generation is structurally incomplete (no 'Verification' section). "
-            "Remedy: re-roll; if it truncates again the section is over-capacity and must be split."
-        )
+        content = await agent._generate_with_retry(self.PROMPT, 3)
 
-    def test_missing_only_acceptance(self, agent):
-        with pytest.raises(RuntimeError, match=r"\(no 'Acceptance Criteria' section\)"):
-            agent._raise_if_milestone_incomplete(1, "Intro.\n\nVerification:\n* ok.\n")
+        assert content == VALID_BODY.strip()
+        generate.assert_awaited_once_with("system text", "human text")
 
-    def test_valid_passes(self, agent):
-        assert agent._raise_if_milestone_incomplete(1, VALID_MILESTONE) is None
+    @pytest.mark.parametrize("reason", ["MAX_TOKENS", "LENGTH", "max_tokens"])
+    async def test_output_ceiling_is_not_retried(self, agent, generate, reason):
+        generate.return_value = _result(finish_reason=reason, out=100, reasoning=70)
 
-    def test_trailing_table_row_passes_and_truncated_row_fails(self, agent):
-        base = VALID_MILESTONE + "\n| File | Role |\n| a.py | engine |"
-        assert agent._raise_if_milestone_incomplete(1, base) is None
-        with pytest.raises(RuntimeError, match="last line ends mid-line"):
-            agent._raise_if_milestone_incomplete(1, VALID_MILESTONE + "\n| a.py | engi")
+        with pytest.raises(engineering._NoRetryError) as excinfo:
+            await agent._generate_with_retry(self.PROMPT, 14)
 
-    def test_whitespace_only_content(self, agent):
-        with pytest.raises(RuntimeError, match=r"last line ends mid-line: ''"):
-            agent._raise_if_milestone_incomplete(1, "  \n\n")
+        assert str(excinfo.value) == _budget_message(14, reason.upper(), 100, 70, 30)
+        assert generate.call_count == 1
 
-    def test_single_line_container_repr(self, agent):
-        text = "['Acceptance Criteria', 'Verification']"
-        with pytest.raises(RuntimeError) as exc:
-            agent._raise_if_milestone_incomplete(1, text)
-        assert str(exc.value) == (
-            "Milestone 1 generation is structurally incomplete (entire body is a single "
-            "line (a container repr?)). Remedy: " + REMEDY + "."
-        )
+    async def test_output_budget_precedes_the_structural_check(self, agent, generate):
+        generate.return_value = _result(text="cut off", finish_reason="MAX_TOKENS")
 
-    def test_trailing_whitespace_is_ignored(self, agent):
-        assert agent._raise_if_milestone_incomplete(1, VALID_MILESTONE + "\n  \n\n") is None
+        with pytest.raises(engineering._NoRetryError):
+            await agent._generate_with_retry(self.PROMPT, 14)
 
-    # --- loop ---
-    async def test_returns_content_and_calls_once(self, agent):
-        agent._llm.generate.return_value = _res("```markdown\n" + VALID_MILESTONE + "```\n")
-        out = await agent._generate_with_retry(("sys", "human"), 3)
-        assert out == VALID_MILESTONE.strip()
-        agent._llm.generate.assert_awaited_once_with("sys", "human")
+        assert generate.call_count == 1
 
-    async def test_max_tokens_fails_fast(self, agent):
-        agent._llm.generate.return_value = _res(VALID_MILESTONE, "MAX_TOKENS", 500, 400)
-        with pytest.raises(_NoRetryError, match="400 reasoning \\+ 100 content"):
-            await agent._generate_with_retry(("s", "h"), 3)
-        assert agent._llm.generate.await_count == 1
+    async def test_strip_failure_is_retried_before_the_budget_guard(
+        self, agent, generate, monkeypatch
+    ):
+        real_strip = engineering.strip_markdown_fences
 
-    async def test_check_order_budget_before_completeness(self, agent):
-        agent._llm.generate.return_value = _res("cut off", "MAX_TOKENS", 5, 0)
-        with pytest.raises(_NoRetryError):
-            await agent._generate_with_retry(("s", "h"), 3)
-        assert agent._llm.generate.await_count == 1
-
-    async def test_strip_first_order(self, agent):
-        agent._llm.generate.side_effect = [
-            _res("BAD-FENCE", "MAX_TOKENS", 9, 3),
-            _res(VALID_MILESTONE, "STOP"),
-        ]
-        real = engineering.strip_markdown_fences
-
-        def fake(text):
-            if text == "BAD-FENCE":
+        def strip(text):
+            if text == "unstrippable":
                 raise ValueError("bad fence")
-            return real(text)
+            return real_strip(text)
 
-        with patch.object(engineering, "strip_markdown_fences", side_effect=fake):
-            out = await agent._generate_with_retry(("s", "h"), 3)
-        assert out == VALID_MILESTONE
-        assert agent._llm.generate.await_count == 2
-
-    async def test_terminal_failure_and_warning_arithmetic(self, agent, caplog):
-        agent._llm.generate.return_value = _res("cut off", "STOP")
-        with caplog.at_level(logging.WARNING, logger=engineering.logger.name):
-            with pytest.raises(RuntimeError) as exc:
-                await agent._generate_with_retry(("s", "h"), 5)
-        assert agent._llm.generate.await_count == 3
-        msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(msgs) == 3
-        for i in (1, 2, 3):
-            assert f"attempt {i} of 3 failed:" in msgs[i - 1]
-            assert msgs[i - 1].startswith("Milestone 5 generation attempt")
-        assert "failed on all 3 attempts" in str(exc.value)
-        assert REMEDY in str(exc.value)
-
-    async def test_general_runtime_error_is_preserved(self, agent):
-        agent._llm.generate.side_effect = RuntimeError("boom")
-        with pytest.raises(RuntimeError) as exc:
-            await agent._generate_with_retry(("s", "h"), 2)
-        assert str(exc.value) == "Milestone 2 generation failed on all 3 attempts. Last error: boom"
-        assert str(exc.value).endswith("Last error: boom")
-        assert agent._llm.generate.await_count == 3
-
-    @pytest.mark.parametrize("err", [
-        httpx.RemoteProtocolError("x"),
-        httpx.ReadTimeout("x"),
-        httpx.ConnectError("x"),
-        ConnectionError("x"),
-        TimeoutError("x"),
-    ])
-    async def test_transport_error_recovers(self, agent, caplog, err):
-        agent._llm.generate.side_effect = [err, _res(VALID_MILESTONE)]
-        with caplog.at_level(logging.WARNING, logger=engineering.logger.name):
-            out = await agent._generate_with_retry(("s", "h"), 3)
-        assert out == VALID_MILESTONE
-        assert agent._llm.generate.await_count == 2
-        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
-
-    async def test_transport_error_on_all_attempts(self, agent, caplog):
-        msg = "Server disconnected without sending a response."
-        agent._llm.generate.side_effect = httpx.RemoteProtocolError(msg)
-        with caplog.at_level(logging.WARNING, logger=engineering.logger.name):
-            with pytest.raises(RuntimeError) as exc:
-                await agent._generate_with_retry(("s", "h"), 3)
-        assert str(exc.value).endswith(f"Last error: {msg}")
-        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 3
-
-    async def test_transport_then_max_tokens_does_not_reopen_ceiling(self, agent):
-        agent._llm.generate.side_effect = [
-            httpx.ReadTimeout("t"), _res(VALID_MILESTONE, "MAX_TOKENS", 10, 4)]
-        with pytest.raises(_NoRetryError):
-            await agent._generate_with_retry(("s", "h"), 3)
-        assert agent._llm.generate.await_count == 2
-
-    async def test_key_error_propagates_immediately(self, agent):
-        agent._llm.generate.side_effect = KeyError("k")
-        with pytest.raises(KeyError):
-            await agent._generate_with_retry(("s", "h"), 3)
-        assert agent._llm.generate.await_count == 1
-
-    async def test_no_files_written(self, agent, tmp_path, monkeypatch):
-        work = tmp_path / "empty"
-        work.mkdir()
-        monkeypatch.chdir(work)
-        agent._llm.generate.return_value = _res(VALID_MILESTONE)
-        await agent._generate_with_retry(("s", "h"), 3)
-        assert list(work.iterdir()) == []
-
-
-# ---------------------------------------------------------------------------
-# Milestone 17: run-level warning sweeps and the carried text
-# ---------------------------------------------------------------------------
-import re  # noqa: E402
-
-MARK = "@" + "produces"
-HEADING = "## Carried from the directive"
-PREAMBLE = (
-    "The text below is the directive's own, copied verbatim. Where it and the "
-    "specification above differ, the text below governs. Each numbered case below is a "
-    "test of every clause it states; a line above that names a case by number points to "
-    "it and does not restate it."
-)
-REPO_ROOT = Path(engineering.__file__).parents[6]
-
-
-def _win(tmp_path, texts, start=1):
-    """Write a milestone window: str -> file, bytes -> raw file, 'DIR' -> directory,
-    None -> absent. Returns ``(plan_entries, start, project_context)``."""
-    mdir = _mdir(tmp_path)
-    for i, text in enumerate(texts):
-        path = mdir / f"MILESTONE_{start + i}.md"
-        if text is None:
-            continue
-        if text == "DIR":
-            path.mkdir()
-        elif isinstance(text, bytes):
-            path.write_bytes(text)
-        else:
-            path.write_text(text, encoding="utf-8")
-    entries = [(start + i, "T", "s") for i in range(len(texts))]
-    return entries, start, str(tmp_path)
-
-
-def _msgs(caplog, startswith=""):
-    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(startswith)]
-
-
-class TestRunMilestonePaths:
-    def test_projection_is_unresolved_and_numbered_from_start(self, agent):
-        paths = agent._run_milestone_paths([1, 2, 3], 5, "proj")
-        assert paths == [
-            Path("proj") / ".ai" / "milestones" / f"MILESTONE_{n}.md" for n in (5, 6, 7)
+        monkeypatch.setattr(engineering, "strip_markdown_fences", strip)
+        generate.side_effect = [
+            _result(text="unstrippable", finish_reason="MAX_TOKENS"),
+            _result(),
         ]
-        assert all(isinstance(p, Path) for p in paths)
 
-    def test_empty_plan_is_empty_window(self, agent):
-        assert agent._run_milestone_paths([], 3, "p") == []
+        assert await agent._generate_with_retry(self.PROMPT, 3) == VALID_BODY
+        assert generate.call_count == 2
 
-    def test_synthesized_part_cuts_at_the_heading(self):
-        sp = engineering._synthesized_part
-        assert sp(f"a\nb\n{HEADING}\n\nc\n") == "a\nb"
-        assert sp("no heading\n") == "no heading\n"
-        assert sp(f"{HEADING}\nx") == f"{HEADING}\nx"
+    async def test_stop_flake_recovers_on_the_third_attempt(self, agent, generate):
+        generate.side_effect = [
+            _result(text="cut off"),
+            _result(text="cut off"),
+            _result(),
+        ]
+
+        assert await agent._generate_with_retry(self.PROMPT, 3) == VALID_BODY
+        assert generate.call_count == 3
+
+    async def test_terminal_failure_and_warning_arithmetic(
+        self, agent, generate, caplog
+    ):
+        generate.return_value = _result(text="cut off")
+        problems = (
+            "no 'Acceptance Criteria' section; no 'Verification' section; "
+            "last line ends mid-line: 'cut off'; "
+            "entire body is a single line (a container repr?)"
+        )
+        last_error = _incomplete_message(7, problems)
+
+        with pytest.raises(RuntimeError) as excinfo:
+            await agent._generate_with_retry(self.PROMPT, 7)
+
+        assert type(excinfo.value) is RuntimeError
+        assert str(excinfo.value) == (
+            f"Milestone 7 generation failed on all 3 attempts. Last error: {last_error}"
+        )
+        assert REMEDY in str(excinfo.value)
+        assert generate.call_count == 3
+        records = _warnings(caplog)
+        assert [r.msg for r in records] == [
+            "Milestone %d generation attempt %d of %d failed: %s"
+        ] * 3
+        assert [r.args[:3] for r in records] == [(7, 1, 3), (7, 2, 3), (7, 3, 3)]
+        assert "attempt 1 of 3 failed:" in caplog.text
+
+    async def test_general_runtime_error_is_preserved(self, agent, generate, caplog):
+        generate.side_effect = RuntimeError("boom")
+
+        with pytest.raises(RuntimeError) as excinfo:
+            await agent._generate_with_retry(self.PROMPT, 7)
+
+        assert str(excinfo.value) == (
+            "Milestone 7 generation failed on all 3 attempts. Last error: boom"
+        )
+        assert "attempt 1 of 3 failed:" in caplog.text
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.RemoteProtocolError(DISCONNECT),
+            httpx.ReadTimeout("read timed out"),
+            httpx.ConnectError("connect failed"),
+            ConnectionError("reset"),
+            TimeoutError("slow"),
+        ],
+        ids=lambda error: type(error).__name__,
+    )
+    async def test_transport_error_then_success(
+        self, agent, generate, caplog, error
+    ):
+        generate.side_effect = [error, _result()]
+
+        assert await agent._generate_with_retry(self.PROMPT, 3) == VALID_BODY
+        assert generate.call_count == 2
+        assert len(_warnings(caplog)) == 1
+
+    async def test_terminal_transport_error(self, agent, generate, caplog):
+        generate.side_effect = httpx.RemoteProtocolError(DISCONNECT)
+
+        with pytest.raises(RuntimeError) as excinfo:
+            await agent._generate_with_retry(self.PROMPT, 3)
+
+        assert str(excinfo.value).endswith(f"Last error: {DISCONNECT}")
+        assert generate.call_count == 3
+        assert len(_warnings(caplog)) == 3
+
+    async def test_unexpected_error_propagates_at_once(self, agent, generate, caplog):
+        generate.side_effect = KeyError("nope")
+
+        with pytest.raises(KeyError):
+            await agent._generate_with_retry(self.PROMPT, 3)
+
+        assert generate.call_count == 1
+        assert _warnings(caplog) == []
+
+    async def test_transport_error_does_not_reopen_the_ceiling(self, agent, generate):
+        generate.side_effect = [
+            httpx.ConnectError("connect failed"),
+            _result(finish_reason="MAX_TOKENS"),
+        ]
+
+        with pytest.raises(engineering._NoRetryError):
+            await agent._generate_with_retry(self.PROMPT, 3)
+
+        assert generate.call_count == 2
+
+    async def test_leaves_the_working_directory_empty(
+        self, agent, generate, tmp_path, monkeypatch
+    ):
+        workdir = tmp_path / "empty"
+        workdir.mkdir()
+        monkeypatch.chdir(workdir)
+
+        assert await agent._generate_with_retry(self.PROMPT, 3) == VALID_BODY
+        assert list(workdir.iterdir()) == []
 
 
-class TestSweepReads:
-    def test_read_for_sweep_keeps_synthesized_part_and_whole_keeps_all(self, tmp_path):
-        p = tmp_path / "m.md"
-        p.write_text(f"one\n\n{HEADING}\n\ncarried\n", encoding="utf-8")
-        assert engineering._read_for_sweep(p) == "one\n"
-        assert engineering._read_whole_for_sweep(p) == f"one\n\n{HEADING}\n\ncarried\n"
+class TestRaiseIfOutputBudgetExhausted:
+    def test_no_finish_reason_returns_none(self, agent):
+        result = _result(finish_reason=None, out=1, reasoning=0)
 
-    def test_unreadable_paths_log_and_return_none(self, tmp_path, caplog):
-        bad = tmp_path / "bad.md"
-        bad.write_bytes(b"\xff\xfe\xfa")
-        d = tmp_path / "dir"
-        d.mkdir()
-        assert engineering._read_for_sweep(bad) is None
-        assert engineering._read_whole_for_sweep(d) is None
-        msgs = _msgs(caplog, "Could not read")
-        assert len(msgs) == 2
-        assert msgs[0].startswith(f"Could not read {bad} for the warning sweep: ")
-        assert msgs[1].startswith(f"Could not read {d} for the warning sweep: ")
+        assert agent._raise_if_output_budget_exhausted(12, result) is None
+
+    def test_stop_returns_none(self, agent):
+        assert agent._raise_if_output_budget_exhausted(12, _result()) is None
+
+    def test_zero_usage(self, agent):
+        result = _result(finish_reason="MAX_TOKENS", out=0, reasoning=0)
+
+        with pytest.raises(engineering._NoRetryError) as excinfo:
+            agent._raise_if_output_budget_exhausted(12, result)
+
+        assert "0 output tokens = 0 reasoning + 0 content" in str(excinfo.value)
+        assert str(excinfo.value) == _budget_message(12, "MAX_TOKENS", 0, 0, 0)
 
 
-# --- step 6c: strip survival ---
+class TestRaiseIfMilestoneIncomplete:
+    def _message(self, agent, content, number=4):
+        with pytest.raises(RuntimeError) as excinfo:
+            agent._raise_if_milestone_incomplete(number, content)
+        return str(excinfo.value)
+
+    def test_single_missing_section(self, agent):
+        message = self._message(agent, "# T\nAcceptance Criteria\nDone.\n", 14)
+
+        assert message == _incomplete_message(14, "no 'Verification' section")
+
+    def test_all_problems_in_order(self, agent):
+        assert self._message(agent, "cut off") == (
+            "Milestone 4 generation is structurally incomplete (no 'Acceptance "
+            "Criteria' section; no 'Verification' section; last line ends mid-line: "
+            "'cut off'; entire body is a single line (a container repr?)). Remedy: "
+            "re-roll; if it truncates again the section is over-capacity and must be "
+            "split."
+        )
+
+    def test_section_checks_are_exact_case(self, agent):
+        message = self._message(agent, "# T\nacceptance criteria\nverification.\n")
+
+        assert message == _incomplete_message(
+            4, "no 'Acceptance Criteria' section; no 'Verification' section"
+        )
+
+    def test_two_line_minimal_body_passes(self, agent):
+        content = "Acceptance Criteria\nVerification.\n"
+
+        assert agent._raise_if_milestone_incomplete(4, content) is None
+
+    def test_single_complete_line_is_rejected(self, agent):
+        message = self._message(agent, "['Acceptance Criteria', 'Verification']")
+
+        assert message == _incomplete_message(
+            4, "entire body is a single line (a container repr?)"
+        )
+
+    @pytest.mark.parametrize("content", ["", "  \n\t\n"])
+    def test_empty_content(self, agent, content):
+        assert self._message(agent, content) == _incomplete_message(
+            4,
+            "no 'Acceptance Criteria' section; no 'Verification' section; "
+            "last line ends mid-line: ''",
+        )
+
+    def test_long_tail_is_cut_to_sixty_characters(self, agent):
+        tail = "x" * 70 + " and then"
+
+        message = self._message(
+            agent, f"Acceptance Criteria\nVerification\n{tail}  \n\n"
+        )
+
+        assert f"last line ends mid-line: {tail[-60:]!r}" in message
+
+    def test_table_row_without_a_closing_bar_fails(self, agent):
+        body = "Acceptance Criteria\nVerification\n| a.py | engi"
+
+        assert "last line ends mid-line" in self._message(agent, body)
+
+    def test_closed_table_row_passes(self, agent):
+        body = "Acceptance Criteria\nVerification\n| a.py | engine |  \n"
+
+        assert agent._raise_if_milestone_incomplete(4, body) is None
+
+
+# Run-level warning sweeps and the carried text
+
+TAG = "@" + "produces:"
+CONTRACT_FROM = "*From the contract: "
+HEADING = "## Carried from the directive"
+UNREADABLE = "Could not read "
+FENCE = "`" * 3
+
+
+def _window(root, *bodies, start=1):
+    """Write ``bodies`` as consecutive milestone files; ``None`` skips one."""
+    milestones = root / ".ai" / "milestones"
+    milestones.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for offset, body in enumerate(bodies):
+        path = milestones / f"MILESTONE_{start + offset}.md"
+        if body is not None:
+            path.write_text(body, encoding="utf-8")
+        paths.append(path)
+    return paths
+
+
+def _broken_window(root, third, start=1):
+    """A four-file window: bad UTF-8, a directory, ``third``, then nothing."""
+    paths = _window(root, None, None, third, None, start=start)
+    paths[0].write_bytes(b"\xff\xfe\xff")
+    paths[1].mkdir()
+    return paths
+
+
+def _with_carried(synthesized, carried):
+    return f"{synthesized}\n\n{HEADING}\n\n{carried}\n"
+
+
+def _engine_warnings(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and record.name == engineering.__name__
+    ]
+
+
+def test_run_milestone_paths_projects_the_unresolved_window(agent):
+    paths = agent._run_milestone_paths([1, 2], 7, "relative/root")
+
+    assert paths == [
+        Path("relative/root/.ai/milestones/MILESTONE_7.md"),
+        Path("relative/root/.ai/milestones/MILESTONE_8.md"),
+    ]
+
+
+def test_read_for_sweep_drops_the_carried_section_and_the_twin_keeps_it(tmp_path):
+    path = tmp_path / "m.md"
+    path.write_text(_with_carried("body", "own text"), encoding="utf-8")
+
+    assert engineering._read_for_sweep(path) == "body\n"
+    assert engineering._read_whole_for_sweep(path) == _with_carried("body", "own text")
+
+
+@pytest.mark.parametrize(
+    "read", [engineering._read_for_sweep, engineering._read_whole_for_sweep]
+)
+def test_guarded_reads_warn_and_return_none(read, tmp_path, caplog):
+    directory = tmp_path / "d.md"
+    directory.mkdir()
+
+    assert read(directory) is None
+
+    assert _engine_warnings(caplog)[0].startswith(
+        f"Could not read {directory} for the warning sweep: "
+    )
+
+
+# Strip survival
+
+LITERAL = 're.compile(r"`?' + TAG + '")'
+LITERAL_WARNING = (
+    "The @produces strip alters a regex literal before the planner sees it (write it "
+    "as two adjacent literals): "
+)
+SPAN_WARNING = (
+    "The @produces strip alters a code span before the planner sees it (keep the tag "
+    "outside the span, or split the marker into two adjacent literals): "
+)
+
 
 def test_strip_casualties_names_a_regex_literal_the_strip_would_cut():
-    text = f'x = re.compile(r"foo {MARK}: bar")\n'
-    assert engineering._strip_casualties(text) == [f're.compile(r"foo {MARK}: bar"']
-    assert engineering._strip_casualties('x = re.compile(r"foo")\n') == []
-    assert engineering._strip_casualties(f"{MARK}: nothing here\n") == []
+    literal = 're.compile(r"`?' + TAG + r'\s*x")'
+
+    assert engineering._strip_casualties(f"X = {literal}\n") == [literal.removesuffix(")")]
 
 
 def test_a_real_tag_after_a_literal_is_not_a_casualty():
-    text = f'x = re.compile(r"abc")  {MARK}: mod.py\n'
+    text = f'X = re.compile(r"abc")  `{TAG} core/thing`\n'
+
     assert engineering._strip_casualties(text) == []
+    assert engineering._strip_casualties('X = re.compile(r"abc")') == []
 
 
 def test_the_split_literal_compiles_to_the_parents_pattern():
-    split = re.compile(r"`?@" r"produces:\s*[^\s`]+`?[ \t]?")
-    assert engineering._PRODUCES_TAG_RE.pattern == split.pattern
-    assert engineering._PRODUCES_TAG_RE.pattern == "`?" + MARK + r":\s*[^\s`]+`?[ \t]?"
-    own = Path(engineering.__file__).read_text(encoding="utf-8")
-    assert engineering._strip_casualties(own) == []
+    source = Path(engineering.__file__).read_text(encoding="utf-8")
+
+    assert engineering._PRODUCES_TAG_RE.pattern == (
+        "`?" + TAG + r"\s*[^\s`]+`?[ \t]?"
+    )
+    assert engineering._strip_casualties(source) == []
 
 
 def test_each_strip_casualty_is_warned_once(agent, caplog):
-    literal = f're.compile(r"foo {MARK}: bar"'
-    plan = f'a = {literal}\nb = {literal}\n'
-    agent._warn_strip_casualties(plan, f"c = {literal}\n")
-    assert _msgs(caplog, "The " + MARK) == [
-        f"The {MARK} strip alters a regex literal before the planner sees it "
-        f"(write it as two adjacent literals): {literal}"
+    text = f"A = {LITERAL}\nB = {LITERAL}\n"
+
+    agent._warn_strip_casualties(text, text)
+
+    assert _engine_warnings(caplog) == [LITERAL_WARNING + 're.compile(r"`?' + TAG + '"']
+
+
+def test_a_longer_span_around_a_tag_is_a_casualty_and_declarations_are_not():
+    casualty = f"  See ``the `{TAG} a/b` tag`` here.  "
+    text = (
+        f"{casualty}\n"
+        f"- At the end `{TAG} a/b`\n"
+        f"- In parentheses (`{TAG} a/b`) here\n"
+    )
+
+    assert engineering._span_casualties(text) == [casualty.strip()]
+
+
+def test_a_span_of_words_beside_a_tag_is_a_casualty_and_named_once():
+    one = f"Use `emit {TAG} a/b` now."
+    two = f"Both `x {TAG} a` and `y {TAG} b`."
+
+    assert engineering._span_casualties(f"{one}\n{two}") == [one, two]
+
+
+def test_a_bare_marker_and_an_unmarked_line_are_not_casualties():
+    text = f"The `{TAG}` marker.\nPlain `code span` line.\n"
+
+    assert engineering._span_casualties(text) == []
+    assert engineering._span_casualties("Plain `code` only.") == []
+
+
+def test_a_casualty_line_in_both_texts_is_warned_once(agent, caplog):
+    line = f"Use `emit {TAG} a/b` now."
+
+    agent._warn_strip_casualties(line, line)
+
+    assert _engine_warnings(caplog) == [SPAN_WARNING + line]
+
+
+def test_literal_casualties_are_warned_before_span_casualties(agent, caplog):
+    span_line = f"Use `emit {TAG} a/b` now."
+    literal_line = f"A = {LITERAL}"
+
+    agent._warn_strip_casualties(f"{span_line}\n{literal_line}\n", "")
+
+    assert _engine_warnings(caplog) == [
+        LITERAL_WARNING + 're.compile(r"`?' + TAG + '"',
+        SPAN_WARNING + span_line,
     ]
 
 
-class TestSpanCasualties:
-    def test_wrapped_in_a_longer_span_is_a_casualty_but_declarations_are_not(self):
-        bad = f"A ``{MARK}: x.py`` span"
-        text = f"{bad}\nB (`{MARK}: y.py`)\nC ends `{MARK}: z.py`\n"
-        assert engineering._span_casualties(text) == [bad]
+# Absence and placeholder detectors
 
-    def test_a_span_with_words_beside_a_tag_is_a_casualty(self):
-        line = f"see `use {MARK}: x.py here` now"
-        assert engineering._span_casualties(f"  {line}  \n") == [line]
-
-    def test_a_line_with_two_altered_spans_is_named_once(self):
-        line = f"`a {MARK}: x.py` and `b {MARK}: y.py`"
-        assert engineering._span_casualties(line + "\n") == [line]
-
-    def test_marker_without_a_tag_and_unmarked_lines_are_not_casualties(self):
-        assert engineering._span_casualties(f"the ``{MARK}`` marker\n`x` y\n") == []
-        assert engineering._span_casualties("`plain` text\n") == []
-
-    def test_a_casualty_in_both_texts_is_warned_once_by_full_message(self, agent, caplog):
-        line = f"see `use {MARK}: x.py here` now"
-        agent._warn_strip_casualties(line + "\n", f"intro\n{line}\n")
-        assert _msgs(caplog, "The " + MARK) == [
-            f"The {MARK} strip alters a code span before the planner sees it (keep the "
-            f"tag outside the span, or split the marker into two adjacent literals): {line}"
-        ]
-
-    def test_a_texts_literal_warnings_come_before_its_span_warnings(self, agent, caplog):
-        span_line = f"see `use {MARK}: x.py here` now"
-        literal = f're.compile(r"foo {MARK}: bar"'
-        agent._warn_strip_casualties(f"{span_line}\nlater {literal}\n", "")
-        assert _msgs(caplog, "The " + MARK) == [
-            f"The {MARK} strip alters a regex literal before the planner sees it "
-            f"(write it as two adjacent literals): {literal}",
-            f"The {MARK} strip alters a code span before the planner sees it (keep the "
-            f"tag outside the span, or split the marker into two adjacent literals): "
-            f"{span_line}",
-        ]
+ABSENCE_WARNING = (
+    "Milestone {} prescribes an absence without the inspection-only marker (a test "
+    "may assert a later method is absent): {}"
+)
+PIN_WARNING = (
+    "Milestone {} pins a placeholder body to NotImplementedError (the milestone that "
+    "fills it in will break the test): {}"
+)
+SCOPED_WARNING = (
+    "Milestone {} verifies a scoped absence (test it behaviourally; a source grep "
+    "breaks when a later milestone uses the name for another purpose): {}"
+)
 
 
-# --- step 9a: absence detectors ---
+@pytest.mark.parametrize(
+    "line",
+    [
+        "- The class contains no `execute()` stubs or declarations.",
+        "- `engineering.py` does not declare `_finalize_plan`.",
+        "- No `_helper` method or stub is declared in this class.",
+        "- The module does not contain any placeholder stubs.",
+    ],
+)
+def test_absence_prescriptions_are_flagged(line):
+    assert engineering._scan_absence_prescriptions(line) == [line]
 
-R1_LINES = [
-    "The module contains no stubs.",
-    "The milestone does not declare `execute` here.",
-    "No stub for execute is declared.",
-    "The file does not contain any stubs.",
-]
 
-
-def test_absence_prescriptions_are_flagged():
-    assert engineering._scan_absence_prescriptions("\n".join(R1_LINES) + "\n") == R1_LINES
-
-
-def test_guarded_or_ordinary_prohibitions_are_not_flagged():
-    text = (
-        "The module contains no stubs (inspection-only).\n"
-        "Do not write tests for the parser.\n"
-        "You must not mention the sidecar.\n"
-        "This file does not contain any stubs; no test asserts absence.\n"
-    )
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- Contains no `execute` stubs (inspection-only).",
+        "- Does not declare `x`; no test asserts absence.",
+        "- Do NOT write a test that asserts these methods are absent: no stubs "
+        "are declared.",
+        "- Do not log the password.",
+        "- MUST NOT declare `_x`.\nVerified by inspection-only.",
+    ],
+)
+def test_guarded_or_ordinary_prohibitions_are_not_flagged(text):
     assert engineering._scan_absence_prescriptions(text) == []
 
 
-def test_a_test_pinning_a_placeholder_to_not_implemented_is_flagged():
-    line = "A test asserts that the method raises NotImplementedError."
-    assert engineering._scan_placeholder_pins(f"ok\n{line}\n") == [line]
-    assert engineering._scan_placeholder_pins("pytest.raises(NotImplementedError) here") != []
+def test_an_absence_verified_by_review_inspection_is_guarded():
+    text = "- Contains no `execute` stubs, verified by review inspection."
 
-
-def test_prescribing_a_placeholder_is_not_a_pin():
-    assert engineering._scan_placeholder_pins(
-        "Declare the seam as a body that raises NotImplementedError.\n"
-    ) == []
-
-
-def test_the_permanent_no_placeholder_scan_is_not_a_pin():
-    assert engineering._scan_placeholder_pins(
-        "A test asserts there is no placeholder body that raises NotImplementedError.\n"
-    ) == []
-
-
-def test_a_line_citing_the_placeholder_scan_test_is_not_a_pin():
-    line = "`test_no_placeholder_function_bodies` asserts none raises NotImplementedError."
-    assert engineering._scan_placeholder_pins(line) == []
+    assert engineering._scan_absence_prescriptions(text) == []
 
 
 def test_no_stub_clause_flags_the_first_line_only_without_a_guard():
-    two = "Do not declare `_foo`.\nDo NOT stub `_bar()`.\n"
-    assert engineering._scan_absence_prescriptions(two) == ["Do not declare `_foo`."]
-    assert engineering._scan_absence_prescriptions(two + "no test asserts absence\n") == []
+    first, second = "Do NOT declare `_a`.", "MUST NOT stub `execute()`."
+
+    assert engineering._scan_absence_prescriptions(f"{first}\n{second}") == [first]
+    guarded = f"{first}\n{second}\nx is inspection-only"
+    assert engineering._scan_absence_prescriptions(guarded) == []
 
 
-def test_the_first_no_stub_line_is_appended_after_the_absence_hits():
-    text = "intro\nThe module contains no stubs.\nmid\nDo not declare `_finalize_plan`.\n"
-    assert engineering._scan_absence_prescriptions(text) == [
-        "The module contains no stubs.",
-        "Do not declare `_finalize_plan`.",
-    ]
+def test_the_no_stub_line_is_appended_after_the_criterion_hits():
+    criterion = "It does not define `thing`."
+    clause = "Do NOT declare `_later`."
+
+    text = f"{criterion}\n{clause}"
+
+    assert engineering._scan_absence_prescriptions(text) == [criterion, clause]
 
 
-@pytest.mark.parametrize("line,hit", [
-    ("Do not declare `_finalize_plan`.", True),
-    ("Do not declare `execute_command_in_container`.", False),
-    ("Do not declare `_finalize_plan(self, plan_entries)`.", False),
-    ("Do not declare `execute`.", True),
-])
-def test_no_stub_clause_matches_a_whole_backticked_name_only(line, hit):
-    assert (engineering._scan_absence_prescriptions(line) == [line]) is hit
+def test_the_no_stub_clause_matches_a_whole_backticked_name_only():
+    hit = "Do NOT declare `_finalize_plan`."
+
+    assert engineering._scan_absence_prescriptions(hit) == [hit]
+    for miss in (
+        "Do NOT declare `execute_command_in_container`.",
+        "Do NOT declare `_finalize_plan(self, plan_entries)`.",
+    ):
+        assert engineering._scan_absence_prescriptions(miss) == []
 
 
-def test_an_absence_verified_by_review_inspection_is_guarded():
-    line = "The module contains no stubs, verified by review inspection."
-    assert engineering._scan_absence_prescriptions(line + "\nDo not declare `_x`.\n") == []
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Test asserts `execute` raises NotImplementedError.",
+        "Use pytest.raises(NotImplementedError) on the seam.",
+    ],
+)
+def test_a_test_pinning_a_placeholder_to_not_implemented_is_flagged(line):
+    assert engineering._scan_placeholder_pins(line) == [line]
+
+
+def test_prescribing_a_placeholder_is_not_a_pin():
+    text = "Declare `execute` with the body `raise NotImplementedError`."
+
+    assert engineering._scan_placeholder_pins(text) == []
+
+
+def test_the_permanent_no_placeholder_scan_is_not_a_pin():
+    text = "Assert no function body is a placeholder of NotImplementedError."
+
+    assert engineering._scan_placeholder_pins(text) == []
+
+
+def test_citing_the_placeholder_scan_test_by_name_is_not_a_pin():
+    text = (
+        "`test_no_placeholder_function_bodies` asserts none raises "
+        "NotImplementedError."
+    )
+
+    assert engineering._scan_placeholder_pins(text) == []
 
 
 def test_a_scoped_absence_phrased_as_a_verification_is_flagged():
-    line = "Verify no `execute` appears in the file for the retired path."
-    assert engineering._scan_scoped_absences(f"a\n{line}\n") == [line]
+    line = "Verify no `os.environ` read for routing."
+
+    assert engineering._scan_scoped_absences(line) == [line]
 
 
 def test_a_scoped_absence_already_verified_behaviourally_is_not_flagged():
-    assert engineering._scan_scoped_absences(
-        "Verify no `execute` appears for the retired path, checked behaviourally.\n"
-        "Verify no X leaks for Y using a decoy value.\n"
-    ) == []
-
-
-class TestWarnAbsencePrescriptions:
-    def test_full_rendered_messages_per_step(self, agent, tmp_path, caplog):
-        pin = "A test asserts the method raises NotImplementedError."
-        absence = "The module contains no stubs."
-        scoped = "Verify no `execute` appears for the retired path."
-        entries, start, ctx = _win(tmp_path, ["x\n", f"{pin}\n{absence}\n{scoped}\n"], start=4)
-        assert agent._warn_absence_prescriptions(entries, start, ctx) is None
-        assert _msgs(caplog, "Milestone") == [
-            "Milestone 5 pins a placeholder body to NotImplementedError (the milestone "
-            f"that fills it in will break the test): {pin}",
-            "Milestone 5 prescribes an absence without the inspection-only marker (a test "
-            f"may assert a later method is absent): {absence}",
-            "Milestone 5 verifies a scoped absence (test it behaviourally; a source grep "
-            "breaks when a later milestone uses the name for another purpose): "
-            f"{scoped}",
-        ]
-
-    def test_only_the_synthesized_part_is_scanned(self, agent, tmp_path, caplog):
-        text = f"fine\n\n{HEADING}\n\nThe module contains no stubs.\n"
-        entries, start, ctx = _win(tmp_path, [text])
-        agent._warn_absence_prescriptions(entries, start, ctx)
-        assert _msgs(caplog, "Milestone") == []
-
-    def test_unreadable_files_are_logged_skipped_and_never_raise(self, agent, tmp_path, caplog):
-        pin = "A test asserts the method raises NotImplementedError."
-        entries, start, ctx = _win(tmp_path, [b"\xff\xfe\xfa", "DIR", f"{pin}\n", None])
-        agent._warn_absence_prescriptions(entries, start, ctx)
-        mdir = tmp_path / ".ai" / "milestones"
-        assert len(_msgs(caplog, "Could not read")) == 2
-        assert _msgs(caplog, f"Could not read {mdir / 'MILESTONE_1.md'} ")
-        assert _msgs(caplog, f"Could not read {mdir / 'MILESTONE_2.md'} ")
-        assert not _msgs(caplog, f"Could not read {mdir / 'MILESTONE_4.md'}")
-        assert len(_msgs(caplog, "Milestone 3 pins")) == 1
-
-
-# --- step 9b: must-carry survival ---
-
-def test_each_name_belongs_to_the_last_bullet_naming_it():
-    golden = (
-        "1. **One.**\n"
-        "   REQUIRED `test_a` and `test_b`\n"
-        "2. **Two.**\n"
-        "   REQUIRED `TestFoo::test_a`, `test_c`\n"
-        "3. **Three** `test_b`\n"
+    text = (
+        "Verify no `x` read for routing, behaviourally.\n"
+        "Verify no `y` use for output with a decoy value."
     )
-    assert engineering._golden_must_carry_tests(golden) == {
-        2: ["test_a", "test_c"],
-        3: ["test_b"],
-    }
+
+    assert engineering._scan_scoped_absences(text) == []
 
 
-def test_no_golden_carries_nothing():
-    assert engineering._golden_must_carry_tests("") == {}
-    assert engineering._golden_must_carry_tests("1. **One.** nothing\n2. **Two.**\n") == {}
+def test_absence_sweep_warns_in_order_with_full_messages(agent, tmp_path, caplog):
+    scoped = "Verify no `x` read for routing."
+    absence = "It does not define `thing`."
+    pin = "A test asserts NotImplementedError."
+    carried = "It does not define `carried_only`."
+    _window(
+        tmp_path,
+        _with_carried(f"{scoped}\n{absence}\n{pin}", carried),
+        start=4,
+    )
+
+    agent._warn_absence_prescriptions([1], 4, str(tmp_path))
+
+    assert _engine_warnings(caplog) == [
+        PIN_WARNING.format(4, pin),
+        ABSENCE_WARNING.format(4, absence),
+        SCOPED_WARNING.format(4, scoped),
+    ]
 
 
-class TestGoldenMustCarryTests:
-    def test_indented_continuation_names_belong_to_the_open_bullet(self):
-        assert engineering._golden_must_carry_tests(
-            "1. One\n   REQUIRED `test_a` here\n"
-        ) == {1: ["test_a"]}
+def test_absence_sweep_skips_what_it_cannot_read(agent, tmp_path, caplog):
+    line = "It does not define `thing`."
+    paths = _broken_window(tmp_path, line)
+    before = paths[2].read_bytes()
 
-    def test_an_indented_numbered_line_does_not_open_a_bullet(self):
-        assert engineering._golden_must_carry_tests(
-            "1. One\n   2. nested `test_n`\n"
-        ) == {1: ["test_n"]}
+    agent._warn_absence_prescriptions([1, 2, 3, 4], 1, str(tmp_path))
 
-    def test_a_bold_bracket_line_closes_the_open_bullet(self):
-        assert engineering._golden_must_carry_tests(
-            "1. One `test_a`\n**[G]** `test_g`\n"
-        ) == {1: ["test_a"]}
-
-    def test_a_heading_closes_the_open_bullet(self):
-        assert engineering._golden_must_carry_tests(
-            "1. One `test_a`\n# Head\n   `test_h`\n"
-        ) == {1: ["test_a"]}
-
-    def test_the_shipped_gate_golden(self):
-        golden = (REPO_ROOT / "blueprints" / "fixtures" / "SD_90_Gate_Golden.golden.md")
-        assert engineering._golden_must_carry_tests(
-            golden.read_text(encoding="utf-8")
-        ) == {1: ["test_double_of_three"], 2: ["test_negate_of_four"]}
+    messages = _engine_warnings(caplog)
+    assert [m.startswith(UNREADABLE) for m in messages] == [True, True, False]
+    assert messages[2] == ABSENCE_WARNING.format(3, line)
+    assert paths[2].read_bytes() == before
 
 
-class TestCarriesTestName:
-    def test_cases(self):
-        f = engineering._carries_test_name
-        assert f("Add test_alpha to the suite.", "test_alpha")
-        assert not f("Add test_alpha_more.", "test_alpha")
-        assert not f("Do NOT write `test_alpha`.", "test_alpha")
-        assert f("Do NOT write `test_alpha`.\nTests: test_alpha", "test_alpha")
-        assert not f("Do not write\n`test_alpha`", "test_alpha")
+# Carried text: parsing
 
-    def test_whole_word_match(self):
-        assert not engineering._carries_test_name("see test_alphab here", "test_alpha")
-        assert not engineering._carries_test_name("see my_test_alpha here", "test_alpha")
-        assert engineering._carries_test_name("see test_alpha here", "test_alpha")
-
-    @pytest.mark.parametrize("prefix", [
-        "Do not write `", "you must not redefine the ", "Never re-declare ",
-    ])
-    def test_negated_mention_is_not_a_carry(self, prefix):
-        assert not engineering._carries_test_name(prefix + "test_alpha", "test_alpha")
+SECT = "\N{SECTION SIGN}"
+RANGE = "\N{EN DASH}"
 
 
-class TestWarnDroppedMustCarries:
-    def test_a_name_mentioned_only_as_do_not_write_is_still_warned(self, agent, tmp_path, caplog):
-        entries, start, ctx = _win(tmp_path, ["Do NOT write `test_alpha`.\n"])
-        assert agent._warn_dropped_must_carries({0: ["test_alpha"]}, entries, start, ctx) == {
-            0: ["test_alpha"]
-        }
-        assert _msgs(caplog, "Milestone") == [
-            "Milestone 1 drops a test its golden bullet names (a must-carry the planner "
-            "did not keep): test_alpha"
-        ]
-
-    def test_a_name_kept_only_as_a_prefix_is_still_warned(self, agent, tmp_path, caplog):
-        entries, start, ctx = _win(tmp_path, ["Add test_alpha_more.\n"], start=7)
-        assert agent._warn_dropped_must_carries({0: ["test_alpha"]}, entries, start, ctx) == {
-            0: ["test_alpha"]
-        }
-        assert _msgs(caplog, "Milestone 7 drops") != []
-
-    def test_carried_names_give_an_empty_map_and_no_warning(self, agent, tmp_path, caplog):
-        entries, start, ctx = _win(tmp_path, ["Add test_a and test_b.\n", "test_c\n"])
-        assert agent._warn_dropped_must_carries(
-            {0: ["test_a", "test_b"], 1: ["test_c"]}, entries, start, ctx
-        ) == {}
-        assert _msgs(caplog, "Milestone") == []
-
-    def test_each_missing_name_is_warned_once_and_keyed_by_position(self, agent, tmp_path, caplog):
-        entries, start, ctx = _win(tmp_path, ["test_a\n", "nothing\n"], start=2)
-        got = agent._warn_dropped_must_carries(
-            {0: ["test_a"], 1: ["test_x", "test_y"]}, entries, start, ctx
-        )
-        assert got == {1: ["test_x", "test_y"]}
-        assert len(_msgs(caplog, "Milestone 3 drops")) == 2
-
-    def test_the_carried_section_is_not_read_as_the_milestone(self, agent, tmp_path):
-        entries, start, ctx = _win(tmp_path, [f"nothing\n\n{HEADING}\n\ntest_a\n"])
-        assert agent._warn_dropped_must_carries({0: ["test_a"]}, entries, start, ctx) == {
-            0: ["test_a"]
-        }
-
-    def test_unreadable_files_are_skipped_never_recorded_as_dropped(self, agent, tmp_path, caplog):
-        entries, start, ctx = _win(tmp_path, [b"\xff\xfe\xfa", "DIR", "nothing\n", None])
-        expected = {i: ["test_n"] for i in range(4)}
-        before = {p.name: p.is_file() for p in (tmp_path / ".ai" / "milestones").iterdir()}
-        assert agent._warn_dropped_must_carries(expected, entries, start, ctx) == {
-            2: ["test_n"]
-        }
-        assert len(_msgs(caplog, "Could not read")) == 2
-        assert len(_msgs(caplog, "Milestone 3 drops")) == 1
-        assert not _msgs(caplog, "Milestone 4")
-        after = {p.name: p.is_file() for p in (tmp_path / ".ai" / "milestones").iterdir()}
-        assert before == after
+def test_synthesized_part_cuts_at_the_heading_line():
+    assert engineering._synthesized_part(_with_carried("a", "b")) == "a\n"
+    assert engineering._synthesized_part(f"see {HEADING}") == f"see {HEADING}"
 
 
-# --- carried text ---
-
-CONTRACT = (
-    "## 7.1 Executor stuff\n"
-    "intro text, not copied\n"
-    "- **Executor** lead line\n"
-    "  1. first\n"
-    "  2. second\n"
-    "     a. sub a\n"
-    "\n"
-    "     b. sub b\n"
-    "  3. third\n"
-    "- **Other** x\n"
-    "  1. other\n"
-    "\n"
-    "## 4.3 Plain\n"
-    "intro\n"
-    "(1) p1\n"
-    "(2) p2\n"
-    "(3) p3\n"
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("1. One\n   continues\n", {1: "1. One\n   continues"}),
+        ("1. One\n  2. nested\n", {1: "1. One\n  2. nested"}),
+        ("1. One\n**[G]** g\n", {1: "1. One"}),
+        ("1. One\n## H\nafter\n2. Two\nflush\n", {1: "1. One", 2: "2. Two\nflush"}),
+        ("", {}),
+    ],
 )
+def test_golden_bullets(text, expected):
+    assert engineering._golden_bullets(text) == expected
 
 
-class TestCarriedConstants:
-    def test_literals(self):
-        assert engineering._CARRY_HEADING == HEADING
-        assert engineering._CARRY_PREAMBLE == PREAMBLE
-        assert engineering._CARRIED_FROM_PREFIX == "*From the contract: "
-        assert engineering._HANDOFF_LIST_WINDOW == 40
+def test_contract_section_ends_at_a_numbered_heading_of_its_level():
+    text = "## 4 A\nx\n## Notes\ny\n## 5 B\nz\n"
+
+    assert engineering._contract_section(text, "4") == "x\n## Notes\ny\n"
+    assert engineering._contract_section(text, "6") is None
+    assert engineering._contract_section("## 4 A\n### 4.1 B\nq\n", "4") == (
+        "### 4.1 B\nq\n"
+    )
 
 
-class TestGoldenBullets:
-    def test_maps_ordinals_to_full_text(self):
-        golden = "intro\n1. **A**\n   more\n\n2. **B**\n# H\nafter\n"
-        assert engineering._golden_bullets(golden) == {
-            1: "1. **A**\n   more",
-            2: "2. **B**",
-        }
+def test_contract_group_label_followed_by_a_hyphen_does_not_match():
+    text = "- **Executor-like** one.\n  1. a\n- **Executor** two.\n  1. b\n"
+
+    group = engineering._contract_group(text, "Executor")
+
+    assert group[:2] == ["- **Executor** two.", "  1. b"]
 
 
-class TestContractSection:
-    def test_unnumbered_heading_stays_inside(self):
-        c = "## 4 A\nx\n## Notes\ny\n## 5 B\nz\n"
-        assert engineering._contract_section(c, "4") == "x\n## Notes\ny\n"
-        assert engineering._contract_section(c, "5") == "z\n"
-        assert engineering._contract_section(c, "6") is None
+def test_contract_group_ends_at_the_first_unindented_line():
+    text = (
+        "Intro\n- **Executor** lead line\n  (1) alpha\n  (2) beta\n"
+        "Unindented paragraph\n- **Other** x\n"
+    )
 
-    def test_deeper_numbered_headings_stay_inside_and_higher_ones_end_it(self):
-        c = "### 4.1 A\nx\n#### 4.1.1 B\ny\n### 4.2 C\nz\n"
-        assert engineering._contract_section(c, "4.1") == "x\n#### 4.1.1 B\ny\n"
-        assert engineering._contract_section(c, "4.1.1") == "y\n"
-
-    def test_headings_inside_a_fence_are_not_headings(self):
-        c = "## 4 A\nx\n```\n## 5 B\n```\ny\n"
-        assert engineering._contract_section(c, "5") is None
-        assert engineering._contract_section(c, "4") == "x\n```\n## 5 B\n```\ny\n"
+    assert engineering._contract_group(text, "Executor") == [
+        "- **Executor** lead line",
+        "  (1) alpha",
+        "  (2) beta",
+    ]
 
 
-class TestContractGroup:
-    def test_a_label_followed_by_a_dash_is_not_a_match(self):
-        got = engineering._contract_group(
-            "- **Executor-like** one.\n  1. a\n- **Executor** two.\n  1. b\n", "Executor"
-        )
-        assert got[:2] == ["- **Executor** two.", "  1. b"]
-
-    def test_group_ends_at_the_first_unindented_non_blank_line(self):
-        text = (
-            "Intro\n- **Executor** lead line\n  (1) alpha\n  (2) beta\n"
-            "Unindented paragraph\n- **Other** x\n"
-        )
-        assert engineering._contract_group(text, "Executor") == [
-            "- **Executor** lead line", "  (1) alpha", "  (2) beta"
-        ]
-
-    def test_blank_lines_stay_inside_the_group(self):
-        assert engineering._contract_group("- **G** l\n\n  (1) a\nstop\n", "G") == [
-            "- **G** l", "", "  (1) a"
-        ]
-
-    def test_zero_or_two_matches_raise_with_the_count(self):
-        with pytest.raises(ValueError) as none:
-            engineering._contract_group("- **A** x\n", "B")
-        assert str(none.value) == "0 groups led by [B], not one"
-        with pytest.raises(ValueError) as two:
-            engineering._contract_group("- **Executor** a\n- **Executor** b\n", "Executor")
-        assert str(two.value) == "2 groups led by [Executor], not one"
+@pytest.mark.parametrize(
+    "spec, expected",
+    [
+        (f"3, 1{RANGE}3", ([3, 1, 2, 3], False)),
+        (f"(2){RANGE}(3)", ([2, 3], True)),
+        ("4", ([4], False)),
+    ],
+)
+def test_parse_carry_items(spec, expected):
+    assert engineering._parse_carry_items(spec) == expected
 
 
-class TestParseCarryItems:
-    def test_values(self):
-        assert engineering._parse_carry_items("3, 1–3") == ([3, 1, 2, 3], False)
-        assert engineering._parse_carry_items("(2)–(3)") == ([2, 3], True)
-        assert engineering._parse_carry_items("(1), (4)-(5)") == ([1, 4, 5], True)
-        assert engineering._parse_carry_items("7") == ([7], False)
-
-    @pytest.mark.parametrize("spec,message", [
+@pytest.mark.parametrize(
+    "spec, message",
+    [
         ("one", "'one' is not an item number or range"),
-        ("1, two", "'two' is not an item number or range"),
-        ("1–2–3", "'1–2–3' is not an item number or range"),
+        ("1-2-3", "'1-2-3' is not an item number or range"),
         ("3-1", "'3-1' runs backwards"),
         ("(1), 2", "it mixes (n) and n items"),
-    ])
-    def test_errors_by_value(self, spec, message):
-        with pytest.raises(ValueError) as exc:
-            engineering._parse_carry_items(spec)
-        assert str(exc.value) == message
-
-
-class TestCarryItems:
-    def test_depth_is_the_shallowest_requested_marker(self):
-        got = engineering._carry_items(
-            "lead\n  (1) deep one\n(2) shallow two\n(3) shallow three\n", True
-        )
-        assert got == (
-            ["lead", "  (1) deep one"],
-            {2: "(2) shallow two", 3: "(3) shallow three"},
-            set(),
-        )
-
-    def test_only_the_requested_style_opens_items(self):
-        lead, items, _ = engineering._carry_items("1. one\n(2) two\n", False)
-        assert items == {1: "1. one"}
-        assert engineering._carry_items("1. one\n(2) two\n", True)[:2] == (["1. one"], {2: "(2) two"})
-
-    def test_the_first_item_with_a_number_wins_and_trailing_whitespace_goes(self):
-        _, items, _ = engineering._carry_items("(1) alpha\n    more  \t\n(2) b\n(1) again\n", True)
-        assert items == {1: "(1) alpha\n    more", 2: "(2) b"}
-
-    def test_no_markers_means_everything_is_lead(self):
-        assert engineering._carry_items("a\nb\n", False) == (["a", "b"], {}, set())
-
-
-class TestResolveCarryRef:
-    def test_block_begins_with_the_prefix_the_ref_and_a_star(self):
-        text, _ = engineering._resolve_carry_ref("§4.3 (2)", CONTRACT)
-        assert text.startswith(engineering._CARRIED_FROM_PREFIX + "§4.3 (2)" + "*")
-
-    def test_first_item_with_a_number_wins_value(self):
-        c = "## 4.3 S\n(1) alpha\n    more  \t\n(2) beta\n(1) again\n"
-        assert engineering._resolve_carry_ref("§4.3 (1)", c) == (
-            "*From the contract: §4.3 (1)*\n\n(1) alpha\n    more", [(1, 2, False)]
-        )
-
-    def test_section_item_keeps_its_continuation_and_stops_at_a_paragraph(self):
-        c = "## 4.3 S\nthe intro\n(1) alpha\n    cont\nUnindented para\n(2) beta\n"
-        text, items = engineering._resolve_carry_ref("§4.3 (1)", c)
-        assert text == "*From the contract: §4.3 (1)*\n\n(1) alpha\n    cont"
-        assert "intro" not in text
-        assert items == [(1, 2, True)]
-
-    def test_line_count_counts_a_blank_line_inside_the_item(self):
-        c = (
-            "## 7.1 X\n- **Executor** lead\n  1. a\n  2. two\n     (a) s1\n\n     (b) s2\n"
-        )
-        assert engineering._resolve_carry_ref("§7.1 [Executor] 2", c)[1] == [(2, 4, False)]
-
-    def test_items_are_joined_once_each_in_the_order_written(self):
-        text, items = engineering._resolve_carry_ref("§7.1 [Executor] 3, 1–3", CONTRACT)
-        assert text == (
-            "*From the contract: §7.1 [Executor] 3, 1–3*\n\n"
-            "- **Executor** lead line\n\n"
-            "  3. third\n  1. first\n  2. second\n     a. sub a\n\n     b. sub b"
-        )
-        assert [n for n, _, _ in items] == [3, 1, 2]
-
-    def test_missing_items_are_joined_with_commas(self):
-        c = "## 7.1 X\n- **G** lead\n  1. a\n  2. b\n  3. c\n"
-        with pytest.raises(ValueError) as exc:
-            engineering._resolve_carry_ref("§7.1 [G] 3, 8, 9", c)
-        assert str(exc.value) == "no item 8, 9 there"
-
-    def test_group_copies_only_its_own_group(self):
-        c = (
-            "## 5.1 T\n- **Tier 1 extraction** lead\n  1. a1\n"
-            "- **Tier 1b extraction** lead\n  1. b1\n"
-        )
-        text, _ = engineering._resolve_carry_ref("§5.1 [Tier 1] 1", c)
-        assert "a1" in text and "b1" not in text and "Tier 1b" not in text
-
-    def test_syntax_and_section_errors_by_value(self):
-        with pytest.raises(ValueError) as bad:
-            engineering._resolve_carry_ref("7.1 1", CONTRACT)
-        assert str(bad.value) == "it is not of the form §<section> [<group>] <items>"
-        with pytest.raises(ValueError) as nosec:
-            engineering._resolve_carry_ref("§9.9 1", CONTRACT)
-        assert str(nosec.value) == "the contract has no §9.9"
-
-
-def _golden_with(*refs):
-    return "1. **M1 - Foo.**\n   *Carry:* " + "; ".join(refs) + "\n"
-
-
-class TestCarryResolutionsAndAppendices:
-    def test_a_bullet_with_two_refs_appends_byte_for_byte(self):
-        golden = _golden_with("§7.1 [Executor] 3, 1–3", "§4.3 (2)–(3)")
-        bullet = "1. **M1 - Foo.**\n   *Carry:* §7.1 [Executor] 3, 1–3; §4.3 (2)–(3)"
-        expected = (
-            bullet + "\n\n"
-            "*From the contract: §7.1 [Executor] 3, 1–3*\n\n"
-            "- **Executor** lead line\n\n"
-            "  3. third\n  1. first\n  2. second\n     a. sub a\n\n     b. sub b\n\n"
-            "*From the contract: §4.3 (2)–(3)*\n\n"
-            "(2) p2\n(3) p3"
-        )
-        assert engineering._carry_appendices(golden, CONTRACT) == {1: expected}
-
-    @pytest.mark.parametrize("ref,message", [
-        ("§9.9 1", "the contract has no §9.9"),
-        ("§7.1 [Nope] 1", "0 groups led by [Nope], not one"),
-        ("§5.1 [Tier] 1", "2 groups led by [Tier], not one"),
-        ("§7.1 [Executor] 9", "no item 9 there"),
-        ("§4.3 (1), 2", "it mixes (n) and n items"),
-        ("§4.3 3-1", "'3-1' runs backwards"),
-        ("§4.3 one", "'one' is not an item number or range"),
-        ("4.3 1", "it is not of the form §<section> [<group>] <items>"),
-    ])
-    def test_unresolvable_references_raise_with_the_resolvers_message(self, ref, message):
-        contract = CONTRACT + (
-            "\n## 5.1 T\n- **Tier 1 a** x\n  1. a\n- **Tier 1b a** x\n  1. b\n"
-        )
-        with pytest.raises(RuntimeError) as exc:
-            engineering._carry_appendices(_golden_with(ref), contract)
-        assert str(exc.value) == (
-            f"Golden bullet 1 carries an unresolvable reference {ref!r}: {message}."
-        )
-
-    def test_two_executor_groups_raise(self):
-        c = "## 7.1 X\n- **Executor** a\n  1. a\n- **Executor** b\n  1. b\n"
-        with pytest.raises(RuntimeError, match="2 groups led by \\[Executor\\], not one"):
-            engineering._carry_appendices(_golden_with("§7.1 [Executor] 1"), c)
-
-    def test_resolutions_map_every_bullet_and_carry_lazy_flags(self):
-        contract = (
-            "## 4.3 S\nintro\n(1) one\n(2) two\nunindented\n(3) three\n\nparagraph\n(4) four\n"
-        )
-        golden = _golden_with("§4.3 (1)–(4)") + "\n2. **M2 - Bar.** nothing routed\n"
-        got = engineering._carry_resolutions(golden, contract)
-        assert set(got) == {1, 2}
-        assert got[2] == []
-        ref, text, items = got[1][0]
-        assert ref == "§4.3 (1)–(4)"
-        assert text.startswith("*From the contract: §4.3 (1)–(4)*")
-        assert items == [(1, 1, False), (2, 1, True), (3, 1, False), (4, 1, False)]
-
-    def test_a_bullet_routing_nothing_appends_its_own_text_only(self):
-        golden = "1. **M1.** plain\n   more\n"
-        assert engineering._carry_appendices(golden, "") == {1: "1. **M1.** plain\n   more"}
-
-    def test_appendix_drops_the_tag_and_history_labels(self):
-        golden = f"1. **M1 - X (amendment #12).** body `{MARK}: foo.py`\n"
-        out = engineering._carry_appendices(golden, "")[1]
-        assert out == "1. **M1 - X.** body"
-        assert MARK not in out and "amendment" not in out
-
-
-class TestAppendCarries:
-    def test_file_equals_content_heading_preamble_and_carried_text(self, agent, tmp_path, caplog):
-        caplog.set_level(logging.INFO)
-        entries, start, ctx = _win(tmp_path, ["one\n"])
-        assert agent._append_carries({0: "A"}, entries, start, ctx) == 1
-        path = tmp_path / ".ai" / "milestones" / "MILESTONE_1.md"
-        assert path.read_text(encoding="utf-8") == (
-            "one\n\n## Carried from the directive\n\n" + PREAMBLE + "\n\nA\n"
-        )
-        assert _msgs(caplog, "Appended") == [
-            "Appended the directive's own text to 1 milestone file(s) under "
-            "'## Carried from the directive'."
-        ]
-
-    def test_empty_missing_and_unmapped_positions_are_skipped(self, agent, tmp_path, caplog):
-        caplog.set_level(logging.INFO)
-        entries, start, ctx = _win(tmp_path, ["a\n", "b\n", None, "d\n"])
-        assert agent._append_carries({0: "", 2: "X", 3: "D"}, entries, start, ctx) == 1
-        mdir = tmp_path / ".ai" / "milestones"
-        assert (mdir / "MILESTONE_1.md").read_text(encoding="utf-8") == "a\n"
-        assert (mdir / "MILESTONE_2.md").read_text(encoding="utf-8") == "b\n"
-        assert not (mdir / "MILESTONE_3.md").exists()
-        assert (mdir / "MILESTONE_4.md").read_text(encoding="utf-8").endswith("\n\nD\n")
-
-    def test_nothing_appended_logs_nothing(self, agent, tmp_path, caplog):
-        caplog.set_level(logging.INFO)
-        entries, start, ctx = _win(tmp_path, ["a\n"])
-        assert agent._append_carries({}, entries, start, ctx) == 0
-        assert _msgs(caplog, "Appended") == []
-
-    @pytest.mark.parametrize("exc", [OSError("disk"), KeyboardInterrupt()])
-    def test_a_failed_write_unlinks_the_whole_window_and_reraises(
-        self, agent, tmp_path, monkeypatch, exc
-    ):
-        entries, start, ctx = _win(tmp_path, ["two\n", "three\n"], start=2)
-        mdir = tmp_path / ".ai" / "milestones"
-        (mdir / "MILESTONE_1.md").write_text("keep", encoding="utf-8")
-        real = Path.write_text
-
-        def fake(self, *a, **k):
-            if self.name == "MILESTONE_3.md":
-                raise exc
-            return real(self, *a, **k)
-
-        monkeypatch.setattr(Path, "write_text", fake)
-        with pytest.raises(type(exc)):
-            agent._append_carries({0: "A", 1: "B"}, entries, start, ctx)
-        assert not (mdir / "MILESTONE_2.md").exists()
-        assert not (mdir / "MILESTONE_3.md").exists()
-        assert (mdir / "MILESTONE_1.md").read_text(encoding="utf-8") == "keep"
-
-    def test_an_unlink_oserror_is_swallowed_and_the_original_is_reraised(
-        self, agent, tmp_path, monkeypatch, caplog
-    ):
-        entries, start, ctx = _win(tmp_path, ["1\n", "2\n", "3\n"])
-        mdir = tmp_path / ".ai" / "milestones"
-        real_write, real_unlink = Path.write_text, Path.unlink
-
-        def fake_write(self, *a, **k):
-            if self.name == "MILESTONE_3.md":
-                raise KeyboardInterrupt()
-            return real_write(self, *a, **k)
-
-        def fake_unlink(self, *a, **k):
-            if self.name == "MILESTONE_1.md":
-                raise OSError("locked")
-            return real_unlink(self, *a, **k)
-
-        monkeypatch.setattr(Path, "write_text", fake_write)
-        monkeypatch.setattr(Path, "unlink", fake_unlink)
-        with pytest.raises(KeyboardInterrupt):
-            agent._append_carries({0: "A", 1: "B", 2: "C"}, entries, start, ctx)
-        assert (mdir / "MILESTONE_1.md").exists()
-        assert not (mdir / "MILESTONE_2.md").exists()
-        assert not (mdir / "MILESTONE_3.md").exists()
-        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
-
-
-# --- step 9d: the carried-citation check ---
-
-def _carried_file(synth, carried):
-    return synth.rstrip("\n") + "\n\n" + HEADING + "\n\n" + carried
-
-
-def _flag(synth, carried):
-    return engineering._false_carried_citations(_carried_file(synth, carried))
-
-
-B41 = "*From the contract: §4.1 1–3*\n\n1. a\n2. b\n3. c\n"
-B43 = "*From the contract: §4.3 (1)*\n\n(1) x\n"
-NOTHING = "Nothing relevant here.\n"
-
-
-class TestFalseCarriedCitations:
-    def test_a_claim_citing_a_held_and_an_unheld_section_is_flagged_with_its_line(self):
-        synth = (
-            "Intro.\n"
-            "See the carried section §4.1 and §9.9 for it.\n"
-            "See the carried section §4.1 only.\n"
-        )
-        assert _flag(synth, B41) == [(2, "See the carried section §4.1 and §9.9 for it.")]
-
-    def test_covers_header_does_not_hold_a_section_but_the_bullets_own_text_does(self):
-        synth = "See the carried section §5.5.\n"
-        assert _flag(synth, "17. **M - A (Covers Contract §5.5).** text\n") == [
-            (1, "See the carried section §5.5.")
-        ]
-        assert _flag(synth, "17. **M - A (Covers Contract §5.5).** cites §5.5 here\n") == []
-
-    def test_group_citations(self):
-        line = "see §4.3 [Tier 1]."
-        assert _flag(line, "A sentence about §4.3 only.\n") == [(1, line)]
-        assert _flag(line, B43) == []
-        assert _flag("see §4.3 [`Tier   1`].", "*From the contract: §4.3 [Tier 1] 1*\n\n1. a\n") == []
-        assert _flag(line, "*From the contract: §4.3 [Tier 2] 1*\n\n1. a\n") == [(1, line)]
-
-    def test_code_spans_and_fences_are_neither_claims_nor_citations(self):
-        assert _flag("Use `the carried section` and §9.9 here.\n", NOTHING) == []
-        assert _flag("```\nsee the carried section §9.9\n```\n", NOTHING) == []
-
-    def test_prescriptive_claim_without_a_section_reads_its_spans(self):
-        carried = "The text has `alpha_value` and `beta_value`.\n"
-        ok = "Use the name as given in the carried section: `alpha_value`.\n"
-        bad = "Use the name as given in the carried section: `gamma_value`.\n"
-        assert _flag(ok, carried) == []
-        assert _flag(bad, carried) == [(1, bad.strip())]
-        assert _flag("The carried section covers it.\n", carried) == []
-
-    def test_no_carried_section_gives_nothing(self):
-        assert engineering._false_carried_citations("See the carried section §9.9.\n") == []
-        assert engineering._false_carried_citations(f"x\n{HEADING}") == []
-
-    def test_the_prescriptive_phrase_needs_no_as(self):
-        carried = "The text has `present_one`.\n"
-        bad = "Define the regexes specified in the carried section: `abc_missing`.\n"
-        assert _flag(bad, carried) == [(1, bad.strip())]
-        good = "Keep `zzzmissing` and use as given in the carried section `present_one`.\n"
-        assert _flag(good, carried) == []
-
-    def test_only_a_prescriptive_phrase_reads_values(self):
-        assert _flag("The carried section lists `zzzabc`.\n", NOTHING) == []
-        bad = "Use the name as given in the carried section: `zzzabc`.\n"
-        assert _flag(bad, NOTHING) == [(1, bad.strip())]
-
-    @pytest.mark.parametrize("line,carried,flagged", [
-        ("matching the literal in Contract §4.3.1.", "Mentions §4.3.1 only.\n", True),
-        ("matching the literal in Contract §4.3.1.", B43, True),
-        ("matching the literal in Contract §4.3.1, item (1).", "Mentions §4.3.1 only.\n", True),
-        ("matching the literal in Contract §4.3.1, item (1).", B43, False),
-        ("as specified in Contract §4.3.1: `x`", NOTHING, False),
-        ("per Contract §4.3.1", NOTHING, False),
-    ])
-    def test_contract_handoffs_need_a_block_holding_them(self, line, carried, flagged):
-        assert (_flag(line, carried) != []) is flagged
-
-    @pytest.mark.parametrize("line,flagged", [
-        ("emit the warning from the log-line register in the carried section", True),
-        ("logs the exact fallback warning from the carried section", True),
-        ("the project-name regex in the carried section (`^[a-z]+$`)", False),
-        ("the literal equality test cited in the carried section", False),
-        ("Emit the coverage warning from the carried log-line register.", True),
-        ("Emit the coverage warning from the carried log-line register: `x`", False),
-    ])
-    def test_value_kinds_named_in_the_carried_section(self, line, flagged):
-        assert (_flag(line + "\n", NOTHING) != []) is flagged
-
-    @pytest.mark.parametrize("line,flagged", [
-        ("Report missing items as prescribed in Contract §4.1.", True),
-        ("as specified in Contract §4.1 item 2.", False),
-        ("as specified in Contract §4.1 item 7.", True),
-        ("Write all 3 REQUIRED tests defined in Contract §4.1.", False),
-        ("as specified in Contract §4.1 for the tests.", True),
-        ("REQUIRED tests are " + "x" * 60 + " as specified in Contract §4.1.", True),
-        ("Run the check from Contract §4.1 (2) across every command.", False),
-        ("Literal rendering from Contract §4.1 [Any group] 3 passes.", False),
-        ("It passes the binding assertion from Contract §4.1 Test 1.", False),
-        ("Author tests covering all 30 Integrate core acceptance criteria from Contract §4.1.", False),
-        ("Run the check from Contract §4.1 (7) across every command.", True),
-        ("All required property tests from Contract §7.1 are implemented and pass.", True),
-        ("verify the properties specified in the carried golden bullet and Contract §4.3.4.1.", True),
-        ("(From Contract §7.1 AC #17, #18 and Section 4 constraints)", False),
-        ("Rule (2) (see above) holds from Contract §7.1 onward.", True),
-    ])
-    def test_handoffs_over_a_block_of_items(self, line, flagged):
-        assert (_flag(line + "\n", B41) != []) is flagged
-
-    def test_a_block_whose_items_do_not_parse_carries_none_and_never_raises(self):
-        carried = "*From the contract: §4.1 one to three*\n\n1. a\n"
-        line = "as specified in Contract §4.1 item 2.\n"
-        assert _flag(line, carried) == [(1, line.strip())]
-
-    @pytest.mark.parametrize("synth,flagged", [
-        ("`f` raises `RuntimeError` with exact wording on missing sections.\n", True),
-        ("It fails with the exact message on a bad spec.\n", True),
-        ("It fails with the exact message `bad spec`.\n", False),
-        ("Each level returns the exact string.\n", False),
-        ("- It raises `ValueError` with exact wording:\n      `msg`\n", False),
-        ("It fails with the exact fallback warning from the carried section and returns `x`\n", True),
-        ("matching the literal in Contract §4.3.1 and returns `x`\n", True),
-    ])
-    def test_exact_values_and_where_a_value_may_follow(self, synth, flagged):
-        assert (_flag(synth, NOTHING) != []) is flagged
-
-    @pytest.mark.parametrize("synth,flagged", [
-        ("- as specified in Contract §4.3:\n  `x`\n", False),
-        ("- as specified in Contract §4.3:\n```\nx\n```\n", False),
-        ("- as specified in Contract §4.3:\n- another item\n", True),
-        ("- as specified in Contract §4.3:\n", True),
-        ("Carried verbatim from Contract §4.3 and §5.4:\n\n1. item\n", False),
-        ("exactly as specified in Contract §4.3 (fields: `x`, `y`)\n", False),
-        ("Match the literal in Contract §4.3. It has four parts:\n  1. item\n", True),
-    ])
-    def test_a_colon_introduces_a_value_only_when_a_block_follows(self, synth, flagged):
-        assert (_flag(synth, NOTHING) != []) is flagged
-
-    def test_introduces_value_helper(self):
-        f = engineering._introduces_value
-        assert f(["a:", "  b"], 0, 2)
-        assert f(["a:", "", "```"], 0, 2)
-        assert f(["a:", "- b"], 0, 2)
-        assert not f(["- a:", "- b"], 0, 3)
-        assert not f(["a:"], 0, 2)
-        assert not f(["a:", "b"], 0, 2)
-
-    def test_open_fence_line(self):
-        f = engineering._open_fence_line
-        assert f("no fence\n") is None
-        assert f("a\n```\nb\n```\nc\n") is None
-        assert f("a\n```\nb\n```\nc\n```\nd\n") == 6
-        assert f("a\n```\nb\n") == 2
-
-    def test_citation_group_normalizes(self):
-        assert engineering._citation_group("`Tier   1`") == "tier 1"
-        assert engineering._citation_group("EXECUTOR") == "executor"
-
-
-class TestWarnFalseCarriedCitations:
-    CLAIM = "See the carried section §9.9 here."
-
-    def test_warning_renders_in_full_and_the_map_holds_plan_positions(self, agent, tmp_path, caplog):
-        text = _carried_file(f"ok\n{self.CLAIM}\n", NOTHING)
-        entries, start, ctx = _win(tmp_path, ["fine\n", text], start=4)
-        assert agent._warn_false_carried_citations(entries, start, ctx) == {1: [2]}
-        assert _msgs(caplog, "Milestone") == [
-            "Milestone 5 cites the carried section for text it does not hold (the coding "
-            f"agent never sees it): line 2: {self.CLAIM}"
-        ]
-
-    def test_an_unterminated_fence_is_warned_once_and_hides_what_follows(self, agent, tmp_path, caplog):
-        synth = f"intro\n{self.CLAIM}\nmid\n```\nx\n{self.CLAIM}\n"
-        entries, start, ctx = _win(tmp_path, [_carried_file(synth, NOTHING)], start=3)
-        assert agent._warn_false_carried_citations(entries, start, ctx) == {0: [2]}
-        assert _msgs(caplog, "Milestone 3 has an unterminated") == [
-            "Milestone 3 has an unterminated code fence at line 4: the carried-citation "
-            "check reads nothing after it"
-        ]
-        assert len(_msgs(caplog, "Milestone 3 cites")) == 1
-
-    def test_a_closed_fence_draws_no_fence_warning(self, agent, tmp_path, caplog):
-        synth = f"intro\n{self.CLAIM}\nmid\n```\n```\n"
-        entries, start, ctx = _win(tmp_path, [_carried_file(synth, NOTHING)])
-        agent._warn_false_carried_citations(entries, start, ctx)
-        assert _msgs(caplog, "Milestone 1 has an unterminated") == []
-
-    def test_unreadable_files_log_once_each_and_are_skipped(self, agent, tmp_path, caplog):
-        text = _carried_file(f"{self.CLAIM}\n", NOTHING)
-        entries, start, ctx = _win(tmp_path, [b"\xff\xfe\xfa", "DIR", text, None])
-        assert agent._warn_false_carried_citations(entries, start, ctx) == {2: [1]}
-        assert len(_msgs(caplog, "Could not read")) == 2
-        assert len(_msgs(caplog, "Milestone 3 cites")) == 1
-
-    def test_files_without_a_carried_section_give_an_empty_map(self, agent, tmp_path):
-        entries, start, ctx = _win(tmp_path, [self.CLAIM + "\n"])
-        assert agent._warn_false_carried_citations(entries, start, ctx) == {}
-
-    def test_an_appended_file_is_checked_against_what_was_appended(self, agent, tmp_path, caplog):
-        entries, start, ctx = _win(tmp_path, [f"{self.CLAIM}\nSee the carried section §4.1.\n"])
-        assert agent._append_carries({0: B41.rstrip("\n")}, entries, start, ctx) == 1
-        assert agent._warn_false_carried_citations(entries, start, ctx) == {0: [1]}
-
-
-# === Milestone 18: execute(), the composer, the Phase-2 gather, the re-glob ===
-
-import asyncio
-import re
-
-MS_TAIL = "\n**Acceptance Criteria:**\n1. ok.\n\n**Verification:**\n* run.\n"
-CARRY_PREAMBLE = (
-    "The text below is the directive's own, copied verbatim. Where it and the "
-    "specification above differ, the text below governs. Each numbered case below is a "
-    "test of every clause it states; a line above that names a case by number points to "
-    "it and does not restate it."
+    ],
+)
+def test_parse_carry_items_errors(spec, message):
+    with pytest.raises(ValueError) as excinfo:
+        engineering._parse_carry_items(spec)
+
+    assert str(excinfo.value) == message
+
+
+def test_carry_items_takes_only_the_shallowest_markers():
+    block = "lead\n  (1) deep one\n(2) shallow two\n(3) shallow three\n"
+
+    assert engineering._carry_items(block, True) == (
+        ["lead", "  (1) deep one"],
+        {2: "(2) shallow two", 3: "(3) shallow three"},
+        set(),
+    )
+
+
+def test_carry_item_text_is_right_stripped_and_the_first_number_wins():
+    contract = "## 4.3 S\n(1) alpha\n    more  \t\n(2) beta\n(1) again\n"
+
+    assert engineering._resolve_carry_ref(f"{SECT}4.3 (1)", contract) == (
+        f"{CONTRACT_FROM}{SECT}4.3 (1)*\n\n(1) alpha\n    more",
+        [(1, 2, False)],
+    )
+
+
+def test_an_item_line_count_includes_blank_lines():
+    contract = (
+        "## 7.1 S\n- **Executor** lead\n  1. one\n  2. two\n     a. sub\n\n"
+        "     b. sub\n"
+    )
+
+    _, items = engineering._resolve_carry_ref(f"{SECT}7.1 [Executor] 2", contract)
+
+    assert items == [(2, 4, False)]
+
+
+def test_missing_items_are_listed_by_number():
+    contract = "## 7.1 S\n1. a\n2. b\n3. c\n"
+
+    with pytest.raises(ValueError) as excinfo:
+        engineering._resolve_carry_ref(f"{SECT}7.1 3, 8, 9, 8", contract)
+
+    assert str(excinfo.value) == "no item 8, 9 there"
+
+
+@pytest.mark.parametrize(
+    "ref, message",
+    [
+        ("7.1 1", f"it is not of the form {SECT}<section> [<group>] <items>"),
+        (f"{SECT}9 1", f"the contract has no {SECT}9"),
+        (f"{SECT}7.1 [Nope] 1", "0 groups led by [Nope], not one"),
+    ],
+)
+def test_resolve_carry_ref_errors(ref, message):
+    with pytest.raises(ValueError) as excinfo:
+        engineering._resolve_carry_ref(ref, "## 7.1 S\n1. a\n")
+
+    assert str(excinfo.value) == message
+
+
+def test_lazy_items_are_reported():
+    contract = (
+        "## 4.3 S\n(1) a\n(2) b\nunindented\n(3) c\n\nA paragraph.\n"
+    )
+    golden = f"1. One\n   *Carry:* {SECT}4.3 (1){RANGE}(3)\n"
+
+    ((_, _, items),) = engineering._carry_resolutions(golden, contract)[1]
+
+    assert items == [(1, 1, False), (2, 1, True), (3, 1, False)]
+
+
+def test_bullets_that_route_nothing_resolve_to_an_empty_list():
+    assert engineering._carry_resolutions("1. One\n2. Two\n", "") == {1: [], 2: []}
+
+
+CARRY_CONTRACT = (
+    "## 4 Top\n"
+    "### 4.3 Second\n"
+    "Section intro.\n\n"
+    "(1) not wanted\n"
+    "(2) second\n"
+    "    continued\n"
+    "(3) third\n"
+    "Trailing paragraph.\n"
+    "## 7 Acceptance\n"
+    "### 7.1 Criteria\n"
+    "- **Executor** criteria:\n"
+    "  1. one\n"
+    "  2. two\n"
+    "     a. sub a\n\n"
+    "     b. sub b\n"
+    "  3. three\n"
+    "  4. four\n"
+    "- **Planner** other:\n"
+    "  1. not this\n"
 )
 
 
-def _exec_state(tmp_path, **over):
-    project = tmp_path / "proj"
-    project.mkdir(exist_ok=True)
-    state = {
-        "directive": "D",
-        "project_context": str(project),
-        "metadata": {"directive_path": str(tmp_path / "dir" / "SD_01_X.md")},
+def test_carry_appendix_is_byte_for_byte():
+    bullet = (
+        f"1. **M1** (amendment #5)\n"
+        f"   *Carry:* {SECT}7.1 [Executor] 3, 1{RANGE}3; {SECT}4.3 (2){RANGE}(3)"
+    )
+
+    appendix = engineering._carry_appendices(f"{bullet}\n", CARRY_CONTRACT)[1]
+
+    assert appendix == (
+        f"1. **M1**\n"
+        f"   *Carry:* {SECT}7.1 [Executor] 3, 1{RANGE}3; {SECT}4.3 (2){RANGE}(3)\n\n"
+        f"{CONTRACT_FROM}{SECT}7.1 [Executor] 3, 1{RANGE}3*\n\n"
+        "- **Executor** criteria:\n\n"
+        "  3. three\n"
+        "  1. one\n"
+        "  2. two\n     a. sub a\n\n     b. sub b\n\n"
+        f"{CONTRACT_FROM}{SECT}4.3 (2){RANGE}(3)*\n\n"
+        "(2) second\n    continued\n(3) third"
+    )
+
+
+def test_carry_appendix_strips_tags():
+    appendix = engineering._carry_appendices(f"1. One `{TAG} a/b`\n", "")[1]
+
+    assert appendix == "1. One"
+
+
+TIER_CONTRACT = (
+    "## 7.1 S\n- **Tier 1 extraction**\n  1. first\n- **Tier 1b extraction**\n"
+    "  1. other\n- **Executor** a\n  1. x\n- **Executor** b\n  1. y\n"
+)
+
+
+def test_a_tier_label_copies_its_own_group_only():
+    golden = f"1. One\n   *Carry:* {SECT}7.1 [Tier 1] 1\n"
+
+    appendix = engineering._carry_appendices(golden, TIER_CONTRACT)[1]
+
+    assert "Tier 1 extraction" in appendix and "1. first" in appendix
+    assert "Tier 1b" not in appendix and "other" not in appendix
+    with pytest.raises(ValueError, match="^2 groups led by"):
+        engineering._contract_group(TIER_CONTRACT, "Executor")
+
+
+@pytest.mark.parametrize(
+    "ref, reason",
+    [
+        (f"{SECT}9 1", f"the contract has no {SECT}9"),
+        (f"{SECT}7.1 [Nope] 1", "0 groups led by [Nope], not one"),
+        (f"{SECT}7.1 [Tier] 1", "2 groups led by [Tier], not one"),
+        (f"{SECT}7.1 [Tier 1] 4", "no item 4 there"),
+        (f"{SECT}7.1 [Tier 1] (1), 1", "it mixes (n) and n items"),
+        (f"{SECT}7.1 [Tier 1] 2-1", "'2-1' runs backwards"),
+        (f"{SECT}7.1 [Tier 1] one", "'one' is not an item number or range"),
+        ("7.1 1", f"it is not of the form {SECT}<section> [<group>] <items>"),
+    ],
+)
+def test_unresolvable_references_fail_loud(ref, reason):
+    golden = f"1. One\n   *Carry:* {ref}\n"
+
+    with pytest.raises(RuntimeError) as excinfo:
+        engineering._carry_appendices(golden, TIER_CONTRACT)
+
+    assert str(excinfo.value) == (
+        f"Golden bullet 1 carries an unresolvable reference {ref!r}: {reason}."
+    )
+
+
+# Carried text: append
+
+
+def test_append_carries_writes_the_heading_and_preamble(agent, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    paths = _window(tmp_path, "  body \t\n\n\n", "untouched\n", None)
+
+    count = agent._append_carries(
+        {0: "own text", 1: "", 2: "no file"}, [1, 2, 3], 1, str(tmp_path)
+    )
+
+    assert count == 1
+    assert paths[0].read_text(encoding="utf-8") == (
+        f"  body \t\n\n{HEADING}\n\n"
+        "The text below is the directive's own, copied verbatim. Where it and the "
+        "specification above differ, the text below governs. Each numbered case "
+        "below is a test of every clause it states; a line above that names a case "
+        "by number points to it and does not restate it.\n\nown text\n"
+    )
+    assert paths[1].read_text(encoding="utf-8") == "untouched\n"
+    assert not paths[2].exists()
+    assert (
+        "Appended the directive's own text to 1 milestone file(s) under "
+        f"'{HEADING}'."
+    ) in caplog.messages
+
+
+def _failing_write(monkeypatch, name, error):
+    real = Path.write_text
+
+    def write(self, *args, **kwargs):
+        if self.name == name:
+            raise error
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write)
+
+
+@pytest.mark.parametrize("error", [OSError("disk"), KeyboardInterrupt()])
+def test_append_carries_removes_the_window_on_failure(
+    agent, tmp_path, monkeypatch, error
+):
+    kept, first, second = _window(tmp_path, "keep", "a", "b")
+    _failing_write(monkeypatch, second.name, error)
+
+    with pytest.raises(type(error)) as excinfo:
+        agent._append_carries({0: "x", 1: "y"}, [1, 2], 2, str(tmp_path))
+
+    assert excinfo.value is error
+    assert not first.exists() and not second.exists()
+    assert kept.read_text(encoding="utf-8") == "keep"
+
+
+def test_append_carries_keeps_the_original_error_when_unlink_fails(
+    agent, tmp_path, monkeypatch, caplog
+):
+    first, second, third = _window(tmp_path, "a", "b", "c")
+    _failing_write(monkeypatch, third.name, KeyboardInterrupt())
+    real = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name == first.name:
+            raise OSError("busy")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+    with pytest.raises(KeyboardInterrupt):
+        agent._append_carries({0: "x", 1: "y", 2: "z"}, [1, 2, 3], 1, str(tmp_path))
+
+    assert not second.exists() and not third.exists()
+    assert _engine_warnings(caplog) == []
+
+
+# Carried-citation check
+
+HELD = f"{CONTRACT_FROM}{SECT}4.1 1{RANGE}3*"
+
+
+def _flagged(synthesized, carried=HELD):
+    text = _with_carried(synthesized, carried)
+    return [number for number, _ in engineering._false_carried_citations(text)]
+
+
+def test_citation_1_a_claim_citing_an_unheld_section():
+    assert _flagged(f"Intro.\nSee the carried section {SECT}4.1 and {SECT}5.") == [2]
+    assert _flagged(f"As carried {SECT}4.1.") == []
+
+
+def test_citation_2_the_covers_header_holds_nothing():
+    carried = f"1. M (Covers Contract {SECT}4.6). See {SECT}4.7."
+
+    assert _flagged(f"As carried {SECT}4.6.", carried) == [1]
+    assert _flagged(f"As carried {SECT}4.7.", carried) == []
+
+
+@pytest.mark.parametrize(
+    "carried, flagged",
+    [
+        (f"{CONTRACT_FROM}{SECT}4.3 [`Tier1`] 1*", []),
+        (f"{CONTRACT_FROM}{SECT}4.3 (1)*", []),
+        (f"{CONTRACT_FROM}{SECT}4.3 [Tier 2] 1*", [1]),
+        (f"A sentence about {SECT}4.3 here.", [1]),
+    ],
+)
+def test_citation_3_groups(carried, flagged):
+    assert _flagged(f"see {SECT}4.3 [Tier 1].", carried) == flagged
+    assert _flagged(f"see {SECT}4.3 [` Tier 1 `].", carried) == flagged
+
+
+def test_citation_4_code_is_neither_claim_nor_citation():
+    assert _flagged(f"`as carried` and {SECT}9.") == []
+    assert _flagged(f"{FENCE}\nAs carried {SECT}9.\n{FENCE}") == []
+
+
+def test_citation_5_and_11_prescriptive_claims_read_values():
+    carried = "Use `alpha` and `beta`."
+
+    assert _flagged("Names as given in the carried section: `gamma`.", carried) == [1]
+    assert _flagged("See the carried section for `alpha` and `beta`.", carried) == []
+    assert _flagged("The carried section mentions `gamma`.", carried) == []
+    assert (
+        _flagged("Define the regexes specified in the carried section: `zzz`", carried)
+        == [1]
+    )
+    assert (
+        _flagged("`zzz` is named; see the carried section on `alpha`.", carried) == []
+    )
+
+
+def test_citation_6_no_carried_section():
+    assert engineering._false_carried_citations(f"As carried {SECT}9.") == []
+
+
+def test_citation_7_and_8_warning_and_return_map(agent, tmp_path, caplog):
+    line = f"  As carried {SECT}9.  "
+    _broken_window(tmp_path, _with_carried(f"x\n{line}", HELD), start=6)
+
+    result = agent._warn_false_carried_citations([1, 2, 3, 4], 6, str(tmp_path))
+
+    assert result == {2: [2]}
+    messages = _engine_warnings(caplog)
+    assert [m.startswith(UNREADABLE) for m in messages] == [True, True, False]
+    assert messages[2] == (
+        "Milestone 8 cites the carried section for text it does not hold (the coding "
+        f"agent never sees it): line 2: {line.strip()}"
+    )
+
+
+@pytest.mark.parametrize(
+    "carried, line, flagged",
+    [
+        (
+            f"Mentions {SECT}4.3.1.",
+            f"matching the literal in Contract {SECT}4.3.1.",
+            [1],
+        ),
+        (
+            f"{CONTRACT_FROM}{SECT}4.3 (1)*",
+            f"matching the literal in Contract {SECT}4.3.1.",
+            [1],
+        ),
+        (
+            f"Mentions {SECT}4.3.1.",
+            f"matching the literal in Contract {SECT}4.3.1, item (1).",
+            [1],
+        ),
+        (
+            f"{CONTRACT_FROM}{SECT}4.3 (1)*",
+            f"matching the literal in Contract {SECT}4.3.1, item (1).",
+            [],
+        ),
+        ("", f"as specified in Contract {SECT}4.3.1: `x`", []),
+        ("", f"per Contract {SECT}4.3.1", []),
+    ],
+)
+def test_citation_12_hand_offs(carried, line, flagged):
+    assert _flagged(line, carried) == flagged
+
+
+@pytest.mark.parametrize(
+    "line, flagged",
+    [
+        ("emit the warning from the log-line register in the carried section", [1]),
+        ("logs the exact fallback warning from the carried section", [1]),
+        ("the project-name regex in the carried section (`^a$`)", []),
+        ("the literal equality test cited in the carried section", []),
+        ("Emit the coverage warning from the carried log-line register.", [1]),
+        ("Emit the coverage warning from the carried log-line register: `w`", []),
+        ("The carried section lists `zzz`", []),
+        ("Use the name as given in the carried section: `zzz`", [1]),
+        (
+            "It logs the exact fallback warning from the carried section and "
+            "returns `x`",
+            [1],
+        ),
+        (f"matching the literal in Contract {SECT}4.3.1 and returns `x`", [1]),
+        (f"as specified in Contract {SECT}4.3.1: `x`", []),
+    ],
+)
+def test_citation_13_16_17_20_values_by_kind(line, flagged):
+    assert _flagged(line) == flagged
+
+
+@pytest.mark.parametrize(
+    "line, flagged",
+    [
+        (f"Report missing items as prescribed in Contract {SECT}4.1.", [1]),
+        (f"as specified in Contract {SECT}4.1 item 2.", []),
+        (f"as specified in Contract {SECT}4.1 item 7.", [1]),
+        (f"Write all 3 REQUIRED tests defined in Contract {SECT}4.1.", []),
+        (f"as specified in Contract {SECT}4.1 for the tests.", [1]),
+        (f"The tests are many and various and long, so: from Contract {SECT}4.1.", [1]),
+        (f"All required property tests from Contract {SECT}7.1 are implemented.", [1]),
+        (
+            "verify the properties specified in the carried golden bullet and "
+            f"Contract {SECT}4.3.4.1.",
+            [1],
+        ),
+        (f"(From Contract {SECT}7.1 AC #17, #18 and Section 4 constraints)", []),
+        (f"Rule (2) (see above) holds from Contract {SECT}7.1 onward.", [1]),
+        (f"Run the check from Contract {SECT}4.1 (2) across every command.", []),
+        (f"Run the check from Contract {SECT}4.1 (7) across every command.", [1]),
+        (f"Literal rendering from Contract {SECT}4.1 [Any group] 3 passes.", []),
+        (f"It passes the binding assertion from Contract {SECT}4.1 Test 1.", []),
+        (
+            "Author tests covering all 30 Integrate core acceptance criteria from "
+            f"Contract {SECT}4.1.",
+            [],
+        ),
+    ],
+)
+def test_citation_14_18_19_numbered_blocks(line, flagged):
+    assert _flagged(line) == flagged
+
+
+def test_citation_14_an_unparsable_item_list_carries_nothing():
+    carried = f"{CONTRACT_FROM}{SECT}4.1 one to three*"
+
+    assert _flagged(f"as specified in Contract {SECT}4.1 item 2.", carried) == [1]
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_citation_15_unterminated_fence(agent, tmp_path, caplog, closed):
+    lines = ["a", f"As carried {SECT}9.", "b", FENCE, FENCE if closed else "c"]
+    lines.append(f"As carried {SECT}8.")
+    _window(tmp_path, _with_carried("\n".join(lines), HELD), start=3)
+
+    result = agent._warn_false_carried_citations([1], 3, str(tmp_path))
+
+    fence = (
+        "Milestone 3 has an unterminated code fence at line 4: the carried-citation "
+        "check reads nothing after it"
+    )
+    assert result == {0: [2, 6] if closed else [2]}
+    assert (fence in _engine_warnings(caplog)) is not closed
+    assert len(_engine_warnings(caplog)) == 2
+
+
+def test_citation_15_open_fence_line():
+    assert engineering._open_fence_line("a\nb") is None
+    assert engineering._open_fence_line("a\n```\nb\n```\nc\n```\nd\n") == 6
+
+
+@pytest.mark.parametrize(
+    "line, flagged",
+    [
+        ("`f` raises `RuntimeError` with exact wording on missing sections.", [1]),
+        ("It fails with the exact message on a bad spec.", [1]),
+        ("It fails with the exact message `boom`", []),
+        ("Each level returns the exact string.", []),
+        ("- It raises `ValueError` with exact wording:\n    `boom`", []),
+    ],
+)
+def test_citation_21_promised_exact_values(line, flagged):
+    assert _flagged(line) == flagged
+
+
+@pytest.mark.parametrize(
+    "text, flagged",
+    [
+        (f"- specified in Contract {SECT}4.3:\n    deeper", []),
+        (f"- specified in Contract {SECT}4.3:\n{FENCE}\nv\n{FENCE}", []),
+        (f"- specified in Contract {SECT}4.3:\n- next", [1]),
+        (f"- specified in Contract {SECT}4.3:", [1]),
+        (f"Carried verbatim from Contract {SECT}4.3 and {SECT}5.4:\n\n1. one", []),
+        (f"exactly as specified in Contract {SECT}4.3 (fields: `a`", []),
+        (
+            f"Match the literal in Contract {SECT}4.3. It has four parts:\n    one",
+            [1],
+        ),
+    ],
+)
+def test_citation_22_values_introduced_below(text, flagged):
+    assert _flagged(text) == flagged
+
+
+def test_citation_9_a_resolved_block_opens_with_prefix_ref_and_star():
+    ref = f"{SECT}4.3 (2)"
+
+    block, _ = engineering._resolve_carry_ref(ref, CARRY_CONTRACT)
+
+    assert block.startswith(f"{CONTRACT_FROM}{ref}*")
+
+
+def test_a_section_sign_in_a_code_span_is_no_citation():
+    assert _flagged(f"`{SECT}9.9 [G]` as carried {SECT}4.1") == []
+
+
+# Negated phrases
+
+
+def test_negated_phrases_takes_three_words_once_each():
+    text = (
+        "a NOT the earliest of the three) b\nc NEVER by file order. d (not two) "
+        "e (not its earliest prompt)\nNOT The Earliest of x; not the lower case one; "
+        "NOTHING here at all\nNOT one two - three four\n"
+    )
+
+    assert engineering._negated_phrases(text) == [
+        "the earliest of",
+        "by file order",
+        "its earliest prompt",
+    ]
+
+
+def test_phrase_re_boundaries():
+    pattern = engineering._phrase_re("the earliest of")
+
+    assert pattern.search("to The  earliest\tof: x")
+    for miss in (
+        "x the earliest ofy",
+        "x `the earliest of` y",
+        "xthe earliest of y",
+    ):
+        assert not pattern.search(miss)
+
+
+def test_unnegated_lines():
+    text = (
+        "runs to the earliest of: a\nNOT the earliest of\n"
+        "it is not by design the earliest of\nnot here. Then the earliest of y\n"
+        "never mind; the earliest of z\nwithout it, the earliest of w\n"
+    )
+    pattern = engineering._phrase_re("the earliest of")
+
+    assert engineering._unnegated_lines(text, pattern) == [1, 4, 5]
+
+
+@pytest.mark.parametrize(
+    "synthesized, carried, excerpt, expected",
+    [
+        (
+            "Intro.\nIts interval runs to the earliest of: a, b.",
+            "NOT the earliest of the three.",
+            "",
+            [(2, "the earliest of")],
+        ),
+        (
+            "Its interval ends at the first, NOT the earliest of them.",
+            "NOT the earliest of the three.",
+            "",
+            [],
+        ),
+        (
+            "the earliest of",
+            "NOT the earliest of x.\nTake the earliest of a and b.",
+            "",
+            [],
+        ),
+        ("the earliest of", "NOT the earliest of x.", "Use the earliest of x.", []),
+        (
+            "the earliest of",
+            "NOT the earliest of x.",
+            "NOT the earliest of x.",
+            [(1, "the earliest of")],
+        ),
+        (
+            "by file order here\nthe earliest of a",
+            "NOT the earliest of x.\nNEVER by file order.",
+            "",
+            [(1, "by file order"), (2, "the earliest of")],
+        ),
+    ],
+)
+def test_unnegated_phrases(synthesized, carried, excerpt, expected):
+    text = _with_carried(synthesized, carried)
+
+    assert engineering._unnegated_phrases(text, excerpt) == expected
+
+
+def test_unnegated_phrases_without_a_carried_section():
+    assert engineering._unnegated_phrases("NOT the earliest of x.", "") == []
+
+
+NEGATED_FILE = _with_carried("x\nthe earliest of a", "NOT the earliest of x.")
+
+
+def test_negated_sweep_warns_in_full(agent, tmp_path, caplog):
+    _window(tmp_path, "clean\n", NEGATED_FILE, start=6)
+
+    assert agent._warn_negated_phrases([1, 2], 6, str(tmp_path), {}) == {1: [2]}
+
+    assert _engine_warnings(caplog) == [
+        "Milestone 7 states un-negated a phrase its directive text states only after "
+        "NOT, NEVER or (not (check the line keeps the directive's polarity): line 2: "
+        "the earliest of"
+    ]
+
+
+def test_negated_sweep_exempts_by_position(agent, tmp_path):
+    _window(tmp_path, NEGATED_FILE, NEGATED_FILE)
+
+    result = agent._warn_negated_phrases(
+        [1, 2], 1, str(tmp_path), {0: "the earliest of b"}
+    )
+
+    assert result == {1: [2]}
+
+
+def test_negated_sweep_skips_what_it_cannot_read(agent, tmp_path, caplog):
+    _broken_window(tmp_path, NEGATED_FILE)
+
+    result = agent._warn_negated_phrases([1, 2, 3, 4], 1, str(tmp_path), {})
+
+    assert result == {2: [2]}
+    assert [m.startswith(UNREADABLE) for m in _engine_warnings(caplog)] == [
+        True,
+        True,
+        False,
+    ]
+
+
+# Contradicted signatures
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("f(a, (b)) -> T", 8),
+        ("f(a`b) -> T", -1),
+        ("f(a, b -> T", -1),
+        ("f(" + "a" * 598 + ")", 600),
+        ("f(" + "a" * 599 + ")", -1),
+    ],
+)
+def test_close_paren(text, expected):
+    assert engineering._close_paren(text, 1) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (") -> Dict[str, Any]: x", "Dict[str, Any]"),
+        (")->str | None.", "str | None"),
+        (") -> logging.Logger and", "logging.Logger"),
+        (") -> Tuple[int, str] | None`", "Tuple[int, str] | None"),
+        (") -> str |", "str"),
+        (") -> None. Then", "None"),
+        (") x", None),
+        (") -> `", None),
+        (") -> ...", None),
+        (") -> list[\nstr]", None),
+        (") -> list[str", None),
+        (") -> list[`str`]", None),
+    ],
+)
+def test_return_type(text, expected):
+    assert engineering._return_type(text, 1) == expected
+
+
+def test_signatures():
+    text = (
+        "Call `def f(x) -> int` and\ng(a,\n b) -> str | None, self.h(y) -> T, "
+        "obj.m() -> X, k(`v`) -> int, n(x) no\n"
+    )
+
+    assert engineering._signatures(text) == [(1, "f", "int"), (2, "g", "str | None")]
+
+
+@pytest.mark.parametrize(
+    "annotation, expected",
+    [
+        ("Dict[str, Any]", {"dict"}),
+        ("typing.List[int]", {"list"}),
+        ("logging.Logger", {"Logger"}),
+        ("Optional[Path]", {"Path", "None"}),
+        ("typing.Optional[Path]", {"Path", "None"}),
+        ("Union[int, str]", {"int", "str"}),
+        ("str | None", {"str", "None"}),
+        ("Optional[Union[int, str]]", {"int", "str", "None"}),
+        ("None", {"None"}),
+        ("grade_fn", None),
+        ("T", None),
+        ("int | grade_fn", None),
+        ("Optional[x_y]", None),
+    ],
+)
+def test_type_origins(annotation, expected):
+    assert engineering._type_origins(annotation) == (
+        None if expected is None else frozenset(expected)
+    )
+
+
+def test_a_contradicted_return_type_is_reported():
+    text = _with_carried(
+        "x\nAdd `async def execute(self, state: GraphState) -> Dict[str, Any]`.", "c"
+    )
+    contract = "`async def execute(self, state: GraphState) -> GraphState`"
+
+    assert engineering._contradicted_signatures(text, contract) == [
+        (2, "execute", "Dict[str, Any]", ["GraphState"])
+    ]
+
+
+@pytest.mark.parametrize(
+    "synthesized, contract",
+    [
+        ("`def f() -> dict[str, str]`", "`def f() -> dict`"),
+        ("`def f() -> logging.Logger`", "`def f() -> Logger`"),
+        ("`def f() -> Path | None`", "`def f() -> Optional[Path]`"),
+        (
+            "`def f() -> str`",
+            "class A: `def f() -> int`\nclass B: `def f() -> str`",
+        ),
+        ("`def f() -> str`", "`def other() -> int`"),
+        ("`def f() -> Callable[[Path], Graded]`", "`f(root) -> grade_fn`"),
+        ("`def f() -> plan_entries`", "`def f() -> list[str]`"),
+        ("`def f() -> R`", "`def f() -> T`"),
+    ],
+)
+def test_compatible_signatures_are_not_reported(synthesized, contract):
+    text = _with_carried(synthesized, "c")
+
+    assert engineering._contradicted_signatures(text, contract) == []
+
+
+def test_the_carried_text_states_types_too():
+    synthesized = "`def f() -> str`"
+    text = _with_carried(synthesized, "`def f() -> int`")
+
+    assert engineering._contradicted_signatures(text, "") == [
+        (1, "f", "str", ["int"])
+    ]
+    assert engineering._contradicted_signatures(synthesized, "`f() -> int`") == []
+
+
+def test_stated_types_keep_the_first_annotation_of_each_origin():
+    contract = (
+        "`f() -> str` `f() -> Dict[str, int]` `f() -> dict` `f() -> int`"
+    )
+    text = _with_carried("`def f() -> bytes`", "c")
+
+    ((_, _, _, stated),) = engineering._contradicted_signatures(text, contract)
+
+    assert stated == ["Dict[str, int]", "int", "str"]
+
+
+def test_signature_sweep_warns_in_full_and_skips_unreadable(agent, tmp_path, caplog):
+    flagged = _with_carried("x\n`def f() -> bytes`", "c")
+    contract = "`f() -> int` `f() -> str`"
+    _window(tmp_path, "clean\n", flagged, start=6)
+
+    result = agent._warn_contradicted_signatures([1, 2], 6, str(tmp_path), contract)
+
+    assert result == {1: [2]}
+    assert _engine_warnings(caplog) == [
+        "Milestone 7 gives f a return type the directive text never states for it "
+        "(it states int or str): line 2: -> bytes"
+    ]
+
+    caplog.clear()
+    other = tmp_path / "other"
+    _broken_window(other, flagged)
+
+    result = agent._warn_contradicted_signatures(
+        [1, 2, 3, 4], 1, str(other), contract
+    )
+
+    assert result == {2: [2]}
+    assert [m.startswith(UNREADABLE) for m in _engine_warnings(caplog)] == [
+        True,
+        True,
+        False,
+    ]
+
+
+# execute() and Phase-2 orchestration
+
+
+DARK_PREFIX = "contract sections in no milestone slice: "
+DARK_SUFFIX = f" {EM} prescription the LSE will never see"
+NO_HEADING = "No '### Milestone' heading found to normalize in milestone "
+TWO_BULLETS = "1. **M1 - Alpha**: first\n2. **M2 - Beta**: second\n"
+THREE_BULLETS = TWO_BULLETS + "3. **M3 - Gamma**: third\n"
+
+
+def _project(tmp_path):
+    return tmp_path / "project"
+
+
+def _milestone(tmp_path, number):
+    return _project(tmp_path) / ".ai" / "milestones" / f"MILESTONE_{number}.md"
+
+
+def _synthesis(tmp_path):
+    return _project(tmp_path) / ".ai" / "synthesis"
+
+
+def _run_state(
+    tmp_path, golden=TWO_BULLETS, contract="", name="SD_01_X.md", directive="# D\n"
+):
+    """Write the directive's sidecars and return a state for ``execute``."""
+    folder = tmp_path / "directives"
+    folder.mkdir(exist_ok=True)
+    path = folder / name
+    if golden is not None:
+        path.with_suffix(".golden.md").write_text(golden, encoding="utf-8")
+    if contract:
+        path.with_suffix(".contract.md").write_text(contract, encoding="utf-8")
+    return {
+        "agent_name": "lse",
+        "metadata": {"directive_path": str(path)},
+        "directive": directive,
+        "project_context": str(_project(tmp_path)),
     }
-    state.update(over)
-    return state
-
-
-def _project_dir(tmp_path):
-    return tmp_path / "proj" / ".ai" / "milestones"
-
-
-def _prior(tmp_path, *numbers):
-    mdir = _project_dir(tmp_path)
-    mdir.mkdir(parents=True, exist_ok=True)
-    for n in numbers:
-        (mdir / f"MILESTONE_{n}.md").write_text(f"prior {n}\n", encoding="utf-8")
-
-
-def _wire(agent, contract="", golden="", plan=None, extra=None, body=None):
-    """Mock the sidecar derivation and the composer; return the composer's call log."""
-    calls = []
-    agent._derive_stage65_sidecars = AsyncMock(
-        return_value=(contract, golden, golden if plan is None else plan)
-    )
-
-    async def gen(num, title, desc, plan_text, contract_excerpt=""):
-        calls.append({"num": num, "title": title, "excerpt": contract_excerpt})
-        if body is not None:
-            return (num, body(num))
-        add = extra(num) if extra else ""
-        return (num, f"### Milestone {num}: {title}\n{add}{MS_TAIL}")
-
-    agent._generate_milestone = AsyncMock(side_effect=gen)
-    return calls
-
-
-def _read(tmp_path, n):
-    return (_project_dir(tmp_path) / f"MILESTONE_{n}.md").read_text(encoding="utf-8")
-
-
-def _g(*lines, glob="**Global sections:** §1", extra_header=()):
-    out = [glob, *extra_header, ""] if glob else []
-    return "\n".join(out + list(lines)) + "\n"
-
-
-class TestExecuteValidation:
-    @pytest.mark.parametrize("key", ["directive", "project_context"])
-    @pytest.mark.parametrize("bad", ["ABSENT", None, ""])
-    async def test_missing_or_empty_required_key_raises(self, agent, tmp_path, key, bad):
-        state = _exec_state(tmp_path)
-        if bad == "ABSENT":
-            del state[key]
-        else:
-            state[key] = bad
-        agent._derive_stage65_sidecars = AsyncMock()
-        with pytest.raises(ValueError) as exc:
-            await agent.execute(state)
-        assert str(exc.value).startswith(f"LSEAgent.execute requires state['{key}']")
-        agent._derive_stage65_sidecars.assert_not_called()
-
-    async def test_both_keys_empty_raises(self, agent):
-        with pytest.raises(ValueError, match=r"requires state\['directive'\]"):
-            await agent.execute({"directive": "", "project_context": ""})
-        with pytest.raises(ValueError, match=r"requires state\['directive'\]"):
-            await agent.execute({})
-
-    async def test_execute_binds_directive_path_fail_loud_before_any_sibling(self, agent):
-        agent._derive_stage65_sidecars = AsyncMock()
-        agent._finalize_plan = MagicMock()
-        with pytest.raises(KeyError):
-            await agent.execute({"directive": "D", "project_context": "/x"})
-        agent._derive_stage65_sidecars.assert_not_called()
-        agent._finalize_plan.assert_not_called()
-
-
-class TestDuplicateOrdinal:
-    async def test_duplicate_ordinal_raises_before_generation(self, agent, tmp_path):
-        calls = _wire(agent, golden="x")
-        agent._run_phase2_generation = AsyncMock()
-        agent._finalize_plan = MagicMock()
-        dupes = [(1, "A", "a"), (1, "B", "b")]
-        with patch.object(engineering, "_parse_plan", return_value=dupes):
-            with pytest.raises(RuntimeError) as exc:
-                await agent.execute(_exec_state(tmp_path))
-        assert str(exc.value).startswith("Duplicate milestone ordinal 1 in the parsed plan. ")
-        assert agent._generate_milestone.call_count == 0
-        assert agent._run_phase2_generation.call_count == 0
-        agent._finalize_plan.assert_not_called()
-        assert calls == []
-
-    async def test_unique_ordinals_pass_the_assert(self):
-        engineering._assert_unique_ordinals([(1, "a", ""), (2, "b", "")])
-
-
-class TestComposer:
-    async def test_generate_milestone_is_a_thin_composer(self, agent):
-        agent._render_milestone_prompt = MagicMock(return_value=("S", "H"))
-        agent._generate_with_retry = AsyncMock(return_value="BODY")
-        out = await agent._generate_milestone(4, "T", "D", "P", contract_excerpt="EX")
-        assert out == (4, "BODY")
-        agent._render_milestone_prompt.assert_called_once_with(4, "T", "D", "P", contract_excerpt="EX")
-        agent._generate_with_retry.assert_awaited_once_with(("S", "H"), 4)
-
-    async def test_the_excerpt_defaults_to_an_empty_string_never_none(self, agent):
-        agent._render_milestone_prompt = MagicMock(return_value=("S", "H"))
-        agent._generate_with_retry = AsyncMock(return_value="B")
-        await agent._generate_milestone(1, "T", "D", "P")
-        assert agent._render_milestone_prompt.call_args.kwargs == {"contract_excerpt": ""}
-
-    async def test_one_response_per_milestone_is_written_byte_for_byte(self, agent, tmp_path):
-        golden = _g("1. **Alpha** a", "2. **Beta** b", "3. **Gamma** c")
-        agent._derive_stage65_sidecars = AsyncMock(return_value=("", "", golden))
-        bodies = {}
-
-        async def prim(prompt, num):
-            text = f"### Milestone {num}: T{num}\nbody\n### Milestone 99: decoy\n{MS_TAIL}"
-            bodies[num] = text
-            return text
-
-        agent._generate_with_retry = AsyncMock(side_effect=prim)
-        await agent.execute(_exec_state(tmp_path))
-        assert agent._generate_with_retry.await_count == 3
-        for n in (1, 2, 3):
-            assert _read(tmp_path, n) == bodies[n]
-
-
-class TestArchive:
-    def _arch(self, agent, tmp_path, rows, excerpts=None):
-        entries = [(n, t, "s") for n, t in rows]
-        start = rows[0][0]
-        agent._archive_lse_inputs(entries, "PLAN", excerpts or {}, start, str(tmp_path))
-        return (tmp_path / ".ai" / "synthesis" / "INDEX.md").read_text(encoding="utf-8")
-
-    def test_a_later_plan_appends_to_the_index(self, agent, tmp_path):
-        self._arch(agent, tmp_path, [(4, "Alpha"), (5, "Beta")])
-        text = self._arch(agent, tmp_path, [(6, "Gamma")])
-        lines = text.splitlines()
-        assert lines[0] == "| N | title | model | prompt bytes | excerpt bytes | sections in slice |"
-        assert lines[1] == "|---|---|---|---|---|---|"
-        assert [l.split("|")[2].strip() for l in lines[2:]] == ["Alpha", "Beta", "Gamma"]
-
-    def test_a_replanned_milestone_replaces_its_row(self, agent, tmp_path):
-        self._arch(agent, tmp_path, [(4, "Alpha"), (5, "Beta")])
-        text = self._arch(agent, tmp_path, [(5, "Beta again")])
-        rows = text.splitlines()[2:]
-        assert [r.split("|")[1].strip() for r in rows] == ["4", "5"]
-        assert [r.split("|")[2].strip() for r in rows] == ["Alpha", "Beta again"]
-
-    def test_rows_sort_by_n_as_a_number(self, agent, tmp_path):
-        self._arch(agent, tmp_path, [(10, "Ten")])
-        text = self._arch(agent, tmp_path, [(9, "Nine")])
-        assert [r.split("|")[1].strip() for r in text.splitlines()[2:]] == ["9", "10"]
-
-    def test_the_model_cell_is_the_agents_configured_model(self, persona_dir, tmp_path, monkeypatch):
-        monkeypatch.setattr(engineering, "get_default_gemini_model", lambda: "gemini-test")
-        with patch.object(engineering.llm_factory, "create_llm_client"):
-            a = LSEAgent()
-        text = self._arch(a, tmp_path, [(1, "A")])
-        assert text.splitlines()[2].split("|")[3].strip() == "gemini-test"
-
-    def test_a_row_is_exactly_the_prescribed_shape(self, agent, tmp_path):
-        excerpt = "## 1 Top\nx\n"
-        text = self._arch(agent, tmp_path, [(3, "A")], {0: excerpt})
-        human = (tmp_path / ".ai" / "synthesis" / "MILESTONE_3.prompt.md").read_text(encoding="utf-8")
-        assert text.splitlines()[2] == (
-            f"| 3 | A | test-model | {len(human):,} | {len(excerpt):,} | 1 |"
-        )
-
-    def test_synthesis_index_keeps_a_letter_suffixed_section_distinct(self, agent, tmp_path):
-        text = self._arch(agent, tmp_path, [(1, "A")], {0: "## 5.3 a\nx\n## 5.3b b\ny\n"})
-        assert text.splitlines()[2].endswith("| 5.3, 5.3b |")
-
-    def test_synthesis_index_reports_the_sections_in_each_slice(self, agent, tmp_path):
-        ex = "## 1 a\n### 1.1 b\n## 1 again\n```\n## 9 masked\n```\n"
-        text = self._arch(agent, tmp_path, [(1, "A"), (2, "B")], {0: ex})
-        rows = text.splitlines()[2:]
-        assert rows[0].endswith("| 1, 1.1 |")
-        assert rows[1].endswith("| — |")
-
-    def test_system_and_prompt_files_are_written(self, agent, tmp_path, caplog):
-        caplog.set_level(logging.INFO)
-        self._arch(agent, tmp_path, [(2, "A"), (3, "B")])
-        synth = tmp_path / ".ai" / "synthesis"
-        assert (synth / "SYSTEM.md").read_text(encoding="utf-8") == "PERSONA TEXT é"
-        for n in (2, 3):
-            assert (synth / f"MILESTONE_{n}.prompt.md").read_text(encoding="utf-8").startswith(
-                "# Directive Content"
-            )
-        assert f"LSE synthesis inputs archived: 2 prompts → {synth}" in _msgs(caplog)
-
-    async def test_archive_runs_before_any_generation(self, agent, tmp_path):
-        seen = {}
-        entries = [(1, "A", "a"), (2, "B", "b")]
-
-        async def gen(num, *a, **k):
-            seen[num] = sorted(p.name for p in (tmp_path / ".ai" / "synthesis").iterdir())
-            return (num, f"### Milestone {num}: T\n{MS_TAIL}")
-
-        agent._generate_milestone = AsyncMock(side_effect=gen)
-        spy = MagicMock(wraps=agent._archive_lse_inputs)
-        agent._archive_lse_inputs = spy
-        await agent._run_phase2_generation(entries, "P", {}, 1, str(tmp_path))
-        spy.assert_called_once_with(entries, "P", {}, 1, str(tmp_path))
-        for n in (1, 2):
-            assert {"SYSTEM.md", "INDEX.md", "MILESTONE_1.prompt.md", "MILESTONE_2.prompt.md"} <= set(seen[n])
-
-
-class TestWriteMilestone:
-    def test_heading_is_stamped_with_the_file_number(self, agent, tmp_path):
-        path = agent._write_milestone(7, "### Milestone 3: Thing\nbody\n### Milestone 4: later\n", str(tmp_path))
-        assert path == tmp_path / ".ai" / "milestones" / "MILESTONE_7.md"
-        assert path.read_text(encoding="utf-8") == (
-            "### Milestone 7: Thing\nbody\n### Milestone 4: later\n"
-        )
-
-    def test_missing_heading_warns_and_keeps_content(self, agent, tmp_path, caplog):
-        agent._write_milestone(7, "no heading\n", str(tmp_path))
-        assert _msgs(caplog, "No '### Milestone'") == [
-            "No '### Milestone' heading found to normalize in milestone 7"
-        ]
-        assert _read_ms(tmp_path, 7) == "no heading\n"
-
-    @pytest.mark.parametrize("title,want", [
-        ("M1 - Timing", "Timing"), ("M1 – Timing", "Timing"), ("M1 — Timing", "Timing"),
-        ("M1: Timing", "Timing"), ("Report (M6)", "Report"),
-    ])
-    def test_local_labels_are_stripped_from_the_first_title_only(self, title, want):
-        body = "body M1 - Timing (M6)\n### Milestone 11: M2 - later\n"
-        out = engineering._strip_local_label(f"### Milestone 10: {title}\n{body}")
-        assert out == f"### Milestone 10: {want}\n{body}"
-
-    @pytest.mark.parametrize("title", [
-        "M2M Bridge", "M2-Bridge", "M2", "(M6)", "M1 - ", "Retry M2 - later",
-    ])
-    def test_kept_titles_are_written_unchanged(self, agent, tmp_path, title):
-        content = f"### Milestone 3: {title}\nbody\n"
-        agent._write_milestone(10, content, str(tmp_path))
-        assert _read_ms(tmp_path, 10) == f"### Milestone 10: {title}\nbody\n"
-
-    def test_a_blank_title_returns_the_content_unchanged(self):
-        content = "### Milestone 10: M1 - \nbody\n"
-        lead = re.compile(r"^[ \t]*M\d+(?:[ \t]+[-–—]|:)[ \t]+")
-        with patch.object(engineering, "_LOCAL_LABEL_LEAD_RE", lead):
-            assert engineering._strip_local_label(content) == content
-        assert engineering._strip_local_label(content) == content
-
-
-def _read_ms(tmp_path, n):
-    return (tmp_path / ".ai" / "milestones" / f"MILESTONE_{n}.md").read_text(encoding="utf-8")
-
-
-class TestGatherAndAtomicDelivery:
-    def _entries(self, n, start=1):
-        return [(start + i, f"T{i}", "s") for i in range(n)]
-
-    async def test_gather_cancellation_removes_the_window_and_keeps_synthesis(self, agent, tmp_path):
-        agent._generate_with_retry = AsyncMock(side_effect=asyncio.CancelledError())
-        golden = _g("1. **Alpha** a")
-        agent._derive_stage65_sidecars = AsyncMock(return_value=("", golden, golden))
-        with pytest.raises(RuntimeError) as exc:
-            await agent.execute(_exec_state(tmp_path))
-        assert str(exc.value) == (
-            "Incomplete milestone generation: 0/1 succeeded. Missing milestones: [1]. "
-            "Errors: ['CancelledError: ']"
-        )
-        assert not (_project_dir(tmp_path) / "MILESTONE_1.md").exists()
-        assert (tmp_path / "proj" / ".ai" / "synthesis" / "SYSTEM.md").exists()
-
-    async def test_a_failed_gather_logs_no_success_line(self, agent, tmp_path, caplog):
-        caplog.set_level(logging.INFO)
-        agent._generate_with_retry = AsyncMock(side_effect=asyncio.CancelledError())
-        golden = _g("1. **Alpha** a")
-        agent._derive_stage65_sidecars = AsyncMock(return_value=("", golden, golden))
-        with pytest.raises(RuntimeError):
-            await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "LSE wrote") == []
-
-    async def test_a_bad_result_shape_is_reported_in_plan_order(self, agent, tmp_path):
-        async def gen(num, *a, **k):
-            if num == 1:
-                return "not a tuple"
-            if num == 2:
-                raise ValueError("boom")
-            return (num, "### Milestone 3: x\n")
-
-        agent._generate_milestone = AsyncMock(side_effect=gen)
-        with pytest.raises(RuntimeError) as exc:
-            await agent._run_phase2_generation(self._entries(3), "P", {}, 1, str(tmp_path))
-        assert str(exc.value) == (
-            "Incomplete milestone generation: 1/3 succeeded. Missing milestones: [1, 2]. "
-            "Errors: [\"invalid result shape: 'not a tuple'\", 'ValueError: boom']"
-        )
-
-    async def test_generation_failure_raises_before_any_write(self, agent, tmp_path):
-        async def gen(num, *a, **k):
-            if num == 2:
-                raise RuntimeError("x")
-            return (num, "### Milestone 1: x\n")
-
-        agent._generate_milestone = AsyncMock(side_effect=gen)
-        spy = MagicMock(wraps=agent._write_milestone)
-        agent._write_milestone = spy
-        with pytest.raises(RuntimeError, match="Incomplete milestone generation"):
-            await agent._run_phase2_generation(self._entries(2), "P", {}, 1, str(tmp_path))
-        spy.assert_not_called()
-
-    @pytest.mark.parametrize("exc", [OSError("disk"), KeyboardInterrupt()])
-    async def test_a_failed_write_unlinks_the_window_and_keeps_earlier_runs(
-        self, agent, tmp_path, monkeypatch, exc
-    ):
-        golden = _g("1. **A** a", "2. **B** b", "3. **C** c")
-        _wire(agent, golden=golden)
-        _prior(tmp_path, 1)
-        (_project_dir(tmp_path) / "MILESTONE_1.md").write_text("keep", encoding="utf-8")
-        real = Path.write_text
-
-        def fake(self, *a, **k):
-            if self.name == "MILESTONE_3.md":
-                raise exc
-            return real(self, *a, **k)
-
-        monkeypatch.setattr(Path, "write_text", fake)
-        with pytest.raises(type(exc)):
-            await agent.execute(_exec_state(tmp_path))
-        for n in (2, 3, 4):
-            assert not (_project_dir(tmp_path) / f"MILESTONE_{n}.md").exists()
-        assert _read(tmp_path, 1) == "keep"
-        assert (tmp_path / "proj" / ".ai" / "synthesis" / "INDEX.md").exists()
-
-    async def test_an_unlink_oserror_is_swallowed_and_the_original_reraised(
-        self, agent, tmp_path, monkeypatch, caplog
-    ):
-        golden = _g("1. **A** a", "2. **B** b", "3. **C** c")
-        _wire(agent, golden=golden)
-        real_write, real_unlink = Path.write_text, Path.unlink
-
-        def fake_write(self, *a, **k):
-            if self.name == "MILESTONE_3.md":
-                raise KeyboardInterrupt()
-            return real_write(self, *a, **k)
-
-        def fake_unlink(self, *a, **k):
-            if self.name == "MILESTONE_1.md":
-                raise OSError("locked")
-            return real_unlink(self, *a, **k)
-
-        monkeypatch.setattr(Path, "write_text", fake_write)
-        monkeypatch.setattr(Path, "unlink", fake_unlink)
-        with pytest.raises(KeyboardInterrupt):
-            await agent.execute(_exec_state(tmp_path))
-        assert (_project_dir(tmp_path) / "MILESTONE_1.md").exists()
-        assert not (_project_dir(tmp_path) / "MILESTONE_2.md").exists()
-        assert not (_project_dir(tmp_path) / "MILESTONE_3.md").exists()
-        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
-
-
-class TestCheckPhase2Results:
-    def test_near_misses_are_ignored_and_the_missing_number_named(self, agent, tmp_path):
-        mdir = _project_dir(tmp_path)
-        mdir.mkdir(parents=True)
-        for name in ("MILESTONE_3_old.md", "MILESTONE_3x.md", "MILESTONE_3.md.bak",
-                     "MILESTONE_PLAN_SD_03a_Planning_Engine.md"):
-            (mdir / name).write_text("x", encoding="utf-8")
-        with pytest.raises(RuntimeError) as exc:
-            agent._check_phase2_results([], [(3, "T", "s")], 3, str(tmp_path))
-        assert str(exc.value) == "Missing expected milestone files: {3}"
-
-    def test_files_outside_the_window_are_ignored_on_success(self, agent, tmp_path):
-        _prior(tmp_path, 1, 2, 3, 9)
-        agent._check_phase2_results([], [(2, "T", "s"), (3, "T", "s")], 2, str(tmp_path / "proj"))
-        assert (_project_dir(tmp_path) / "MILESTONE_1.md").exists()
-
-    def test_a_failed_reglob_unlinks_the_window_and_keeps_prior_files(self, agent, tmp_path):
-        _prior(tmp_path, 1, 2)
-        entries = [(2, "T", "s"), (3, "T", "s")]
-        with pytest.raises(RuntimeError, match=r"Missing expected milestone files: \{3\}"):
-            agent._check_phase2_results([], entries, 2, str(tmp_path / "proj"))
-        assert not (_project_dir(tmp_path) / "MILESTONE_2.md").exists()
-        assert (_project_dir(tmp_path) / "MILESTONE_1.md").exists()
-
-    async def test_the_check_is_called_once_with_the_exact_values(self, agent, tmp_path):
-        _wire(agent, golden=_g("1. **A** a", "2. **B** b"))
-        _prior(tmp_path, 1, 2, 3)
-        sentinel = [(4, "x"), (5, "y")]
-        agent._run_phase2_generation = AsyncMock(return_value=sentinel)
-        agent._check_phase2_results = MagicMock()
-        agent._append_carries = MagicMock()
-        state = _exec_state(tmp_path)
+
+
+def _body(number, extra=""):
+    return f"### Milestone {number}: Title\n\nbody {number}{extra}"
+
+
+def _fake_composer(agent, monkeypatch, extra="", before=None):
+    """Replace the composer; return its ``{number: contract_excerpt}`` record."""
+    received = {}
+
+    async def compose(number, title, description, plan_text, contract_excerpt=""):
+        if before is not None:
+            before(number)
+        received[number] = contract_excerpt
+        return (number, _body(number, extra))
+
+    monkeypatch.setattr(agent, "_generate_milestone", AsyncMock(side_effect=compose))
+    return received
+
+
+def _existing(tmp_path, *numbers, text="old"):
+    for number in numbers:
+        path = _milestone(tmp_path, number)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+def _wrote_lines(caplog):
+    return [m for m in caplog.messages if m.startswith("LSE wrote ")]
+
+
+def _dark_warnings(caplog):
+    return [m for m in _engine_warnings(caplog) if m.startswith(DARK_PREFIX)]
+
+
+# Input validation
+
+
+@pytest.mark.parametrize("key", ["directive", "project_context"])
+@pytest.mark.parametrize("value", [None, "", "absent"])
+async def test_missing_or_empty_required_key_raises(agent, tmp_path, key, value):
+    state = _run_state(tmp_path)
+    if value == "absent":
+        del state[key]
+    else:
+        state[key] = value
+
+    with pytest.raises(ValueError) as excinfo:
         await agent.execute(state)
-        (args, kwargs), = [(c.args, c.kwargs) for c in agent._check_phase2_results.call_args_list]
-        gather_entries = agent._run_phase2_generation.call_args.args[0]
-        assert args[0] is sentinel
-        assert args[1] is gather_entries
-        assert args[2] == 4 and args[3] == state["project_context"] and kwargs == {}
 
-    async def test_a_missing_window_file_raises_through_execute_and_logs_no_success(
-        self, agent, tmp_path, caplog
-    ):
-        caplog.set_level(logging.INFO)
-        _wire(agent, golden=_g("1. **A** a", "2. **B** b"))
-        _prior(tmp_path, 1)
-        agent._run_phase2_generation = AsyncMock(return_value=[])
-        with pytest.raises(RuntimeError, match="Missing expected milestone files"):
-            await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "LSE wrote") == []
-        assert (_project_dir(tmp_path) / "MILESTONE_1.md").exists()
-
-    async def test_an_append_failure_raises_and_logs_no_success(self, agent, tmp_path, caplog):
-        caplog.set_level(logging.INFO)
-        _wire(agent, golden=_g("1. **A** a"))
-        agent._append_carries = MagicMock(side_effect=OSError("disk"))
-        with pytest.raises(OSError):
-            await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "LSE wrote") == []
+    assert str(excinfo.value) == f"LSEAgent.execute requires state['{key}']"
+    assert not (_project(tmp_path) / ".ai").exists()
 
 
-class TestCoverageSweep:
-    CONTRACT = (
-        "## 1 Global\ng\n## 4 Four\nf\n### 4.1 One\no\n#### 4.1.1 Deep\nd\n### 4.2 Two\nt\n"
+async def test_execute_binds_directive_path_fail_loud_before_any_sibling(
+    agent, tmp_path, monkeypatch
+):
+    state = _run_state(tmp_path)
+    state["metadata"] = {}
+    derive = AsyncMock()
+    monkeypatch.setattr(agent, "_derive_stage65_sidecars", derive)
+
+    with pytest.raises(KeyError):
+        await agent.execute(state)
+
+    derive.assert_not_called()
+    assert not (_project(tmp_path) / ".ai").exists()
+
+
+# The warnings record
+
+
+def _warnings_text(tmp_path):
+    return (_synthesis(tmp_path) / "WARNINGS.md").read_text(encoding="utf-8")
+
+
+def _sweep_logs(agent, monkeypatch, *calls):
+    """Make the step-6c sweep log ``(level, message, *args)`` for each call."""
+
+    def sweep(plan_text, contract_text):
+        for level, *message in calls:
+            engineering.logger.log(level, *message)
+
+    monkeypatch.setattr(agent, "_warn_strip_casualties", sweep)
+
+
+async def test_warnings_record_holds_warning_and_above_only(
+    agent, tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger=engineering.__name__)
+    _fake_composer(agent, monkeypatch)
+    _sweep_logs(
+        agent,
+        monkeypatch,
+        (logging.INFO, "quiet"),
+        (logging.WARNING, "first %s", "one"),
+        (logging.ERROR, "second\nline"),
     )
 
-    async def test_uncovered_sections_use_ancestor_and_descendant_closure(self, agent, tmp_path, caplog):
-        _wire(agent, contract=self.CONTRACT, golden=_g("1. **A** (Covers Contract §4.1)"))
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "contract sections") == [
-            "contract sections in no milestone slice: ['4.2'] — prescription the LSE will never see"
-        ]
+    await agent.execute(_run_state(tmp_path))
 
-    async def test_uncovered_sections_skipped_when_nothing_was_sliced(self, agent, tmp_path, caplog):
-        _wire(agent, contract=self.CONTRACT, golden=_g("1. **A** plain", glob=None))
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "contract sections") == []
-
-    async def test_a_fully_covered_contract_logs_no_uncovered_sections(self, agent, tmp_path, caplog):
-        _wire(agent, contract=self.CONTRACT, golden=_g("1. **A** (Covers Contract §4)"))
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "contract sections") == []
-
-    async def test_gate_sections_and_subsections_are_not_reported(self, agent, tmp_path, caplog):
-        golden = _g("1. **A** (Covers Contract §1)", extra_header=["**Gate sections:** §4.1"])
-        _wire(agent, contract=self.CONTRACT, golden=golden)
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "contract sections") == [
-            "contract sections in no milestone slice: ['4', '4.2'] — prescription the LSE will never see"
-        ]
-
-    async def test_a_gate_is_not_added_to_the_slice(self, agent, tmp_path, caplog):
-        contract = (
-            "## 1 G\ng\n## 7 Seven\ni\n### 7.1 One\nS71-MARK\n### 7.2 Two\nS72-MARK\n"
-            "#### 7.2.1 Deep\nS721-MARK\n"
-        )
-        golden = _g("1. **A** (Covers Contract §7.1)", extra_header=["**Gate sections:** §7.2"])
-        calls = _wire(agent, contract=contract, golden=golden)
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "contract sections") == []
-        assert "S71-MARK" in calls[0]["excerpt"]
-        assert "S72-MARK" not in calls[0]["excerpt"] and "S721-MARK" not in calls[0]["excerpt"]
-
-    async def test_a_gate_range_expands(self, agent, tmp_path, caplog):
-        contract = "## 1 G\ng\n## 7 S\ni\n### 7.1 a\na\n### 7.2 b\nb\n### 7.3 c\nc\n### 7.4 d\nd\n"
-        golden = _g("1. **A** (Covers Contract §1)", extra_header=["**Gate sections:** §7.1–7.3"])
-        _wire(agent, contract=contract, golden=golden)
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "contract sections") == [
-            "contract sections in no milestone slice: ['7', '7.4'] — prescription the LSE will never see"
-        ]
-
-    async def test_unlisted_siblings_and_ancestors_of_a_gate_are_reported(self, agent, tmp_path, caplog):
-        contract = "## 1 G\ng\n## 7 S\ni\n### 7.1 a\na\n### 7.2 b\nb\n"
-        golden = _g("1. **A** (Covers Contract §1)", extra_header=["**Gate sections:** §7.1"])
-        _wire(agent, contract=contract, golden=golden)
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "contract sections") == [
-            "contract sections in no milestone slice: ['7', '7.2'] — prescription the LSE will never see"
-        ]
+    assert _warnings_text(tmp_path) == (
+        "## SD_01_X.md\n\n- first one\n- second\n  line\n\n2 warning(s).\n\n"
+    )
+    assert {"quiet", "first one", "second\nline"} <= set(caplog.messages)
 
 
-OFFSET_CONTRACT = (
-    "## 1 Global\nGLOBAL-MARK\n## 2 Alpha\nALPHA-MARK\n## 3 Beta\nBETA-MARK\n"
-    "## 4 Unmapped\nUNMAPPED-MARK\n"
+async def test_a_warning_is_in_the_record_before_the_run_ends(
+    agent, tmp_path, monkeypatch
+):
+    seen = []
+    _fake_composer(
+        agent, monkeypatch, before=lambda _: seen.append(_warnings_text(tmp_path))
+    )
+    _sweep_logs(agent, monkeypatch, (logging.WARNING, "early"))
+
+    await agent.execute(_run_state(tmp_path))
+
+    assert seen == ["## SD_01_X.md\n\n- early\n"] * 2
+
+
+async def test_a_clean_run_records_no_warnings(agent, tmp_path, monkeypatch):
+    _fake_composer(agent, monkeypatch)
+
+    await agent.execute(_run_state(tmp_path))
+
+    assert _warnings_text(tmp_path) == "## SD_01_X.md\n\n0 warning(s).\n\n"
+
+
+@pytest.mark.parametrize(
+    "sibling, error, warnings, expected",
+    [
+        (
+            "_finalize_plan",
+            RuntimeError("stop"),
+            [(logging.WARNING, "w")],
+            "- w\n\nStopped by RuntimeError after 1 warning(s).\n\n",
+        ),
+        (
+            "_finalize_plan",
+            asyncio.CancelledError(),
+            [],
+            "Stopped by CancelledError after 0 warning(s).\n\n",
+        ),
+        (
+            "_derive_stage65_sidecars",
+            RuntimeError("early stop"),
+            [],
+            "Stopped by RuntimeError after 0 warning(s).\n\n",
+        ),
+    ],
+)
+async def test_a_stopped_run_names_what_stopped_it(
+    agent, tmp_path, monkeypatch, sibling, error, warnings, expected
+):
+    _sweep_logs(agent, monkeypatch, *warnings)
+    mock = AsyncMock if sibling == "_derive_stage65_sidecars" else MagicMock
+    monkeypatch.setattr(agent, sibling, mock(side_effect=error))
+
+    with pytest.raises(type(error)) as excinfo:
+        await agent.execute(_run_state(tmp_path))
+
+    assert excinfo.value is error
+    assert _warnings_text(tmp_path) == f"## SD_01_X.md\n\n{expected}"
+
+
+async def test_a_second_run_appends_its_own_section(agent, tmp_path, monkeypatch):
+    _fake_composer(agent, monkeypatch)
+
+    await agent.execute(_run_state(tmp_path))
+    await agent.execute(_run_state(tmp_path, name="SD_02_Y.md"))
+
+    assert _warnings_text(tmp_path) == (
+        "## SD_01_X.md\n\n0 warning(s).\n\n## SD_02_Y.md\n\n0 warning(s).\n\n"
+    )
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("stop")])
+async def test_the_record_is_removed_after_the_run(
+    agent, tmp_path, monkeypatch, error
+):
+    _fake_composer(agent, monkeypatch)
+    if error:
+        monkeypatch.setattr(agent, "_finalize_plan", MagicMock(side_effect=error))
+        with pytest.raises(RuntimeError):
+            await agent.execute(_run_state(tmp_path))
+    else:
+        await agent.execute(_run_state(tmp_path))
+    before = _warnings_text(tmp_path)
+
+    engineering.logger.warning("afterwards")
+
+    assert _warnings_text(tmp_path) == before
+    assert not [
+        item
+        for item in engineering.logger.filters
+        if isinstance(item, engineering._WarningsRecord)
+    ]
+
+
+async def test_an_unwritable_record_does_not_change_the_run(
+    agent, tmp_path, monkeypatch, caplog
+):
+    (_synthesis(tmp_path) / "WARNINGS.md").mkdir(parents=True)
+    _fake_composer(agent, monkeypatch)
+    _sweep_logs(agent, monkeypatch, (logging.WARNING, "still seen"))
+
+    result = await agent.execute(_run_state(tmp_path))
+
+    assert result["milestones_content"] == [
+        str(_milestone(tmp_path, number).resolve()) for number in (1, 2)
+    ]
+    assert "still seen" in caplog.messages
+
+
+def test_an_unrenderable_warning_is_recorded_as_its_msg(tmp_path):
+    record = engineering._WarningsRecord(str(_project(tmp_path)), "SD_01_X.md")
+    log_record = logging.LogRecord(
+        "x", logging.WARNING, __file__, 1, "x %d", ("not a number",), None
+    )
+
+    assert record.filter(log_record) is True
+
+    assert _warnings_text(tmp_path) == "## SD_01_X.md\n\n- x %d\n"
+
+
+@pytest.mark.parametrize("refusal", ["directive_path", "directive"])
+async def test_a_run_refused_at_step_1_creates_nothing(agent, tmp_path, refusal):
+    state = _run_state(tmp_path)
+    if refusal == "directive":
+        state["directive"] = ""
+        error = ValueError
+    else:
+        state["metadata"] = {}
+        error = KeyError
+
+    with pytest.raises(error):
+        await agent.execute(state)
+
+    assert not (_project(tmp_path) / ".ai").exists()
+
+
+# Ordinals, excerpt re-keying and coverage
+
+
+async def test_duplicate_ordinal_raises_before_generation(
+    agent, tmp_path, monkeypatch
+):
+    entries = [(1, "Milestone 1", "a"), (1, "Milestone 1", "b")]
+    monkeypatch.setattr(engineering, "_parse_plan", lambda _: entries)
+    _fake_composer(agent, monkeypatch)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await agent.execute(_run_state(tmp_path))
+
+    assert str(excinfo.value) == (
+        "Duplicate milestone ordinal 1 in the parsed plan. Golden ordinals must be "
+        "distinct."
+    )
+    assert agent._generate_milestone.call_count == 0
+    assert not (_project(tmp_path) / ".ai" / "milestones").exists()
+
+
+async def test_execute_renumbering_really_ran_on_the_offset_golden(
+    agent, tmp_path, monkeypatch
+):
+    contract = (
+        f"## 1 Global\nGLOBAL-MARK\n## 2 Alpha\nALPHA-MARK\n"
+        f"## 3 Beta\nBETA-MARK\n## 4 Unmapped\nUNMAPPED-MARK\n"
+    )
+    golden = (
+        f"**Global sections:** {SECT}1\n\n"
+        f"20. **M20 - Alpha**: a (Covers Contract {SECT}2)\n"
+        f"21. **M21 - Beta**: b (Covers Contract {SECT}3)\n"
+    )
+    _existing(tmp_path, 5)
+    monkeypatch.setattr(
+        agent,
+        "_derive_stage65_sidecars",
+        AsyncMock(return_value=(contract, golden, golden)),
+    )
+    received = _fake_composer(agent, monkeypatch)
+
+    result = await agent.execute(_run_state(tmp_path))
+
+    assert sorted(received) == [6, 7]
+    assert "ALPHA-MARK" in received[6] and "BETA-MARK" not in received[6]
+    assert "BETA-MARK" in received[7] and "ALPHA-MARK" not in received[7]
+    for excerpt in received.values():
+        assert "GLOBAL-MARK" in excerpt and "UNMAPPED-MARK" not in excerpt
+    assert result["milestones_content"] == [
+        str(_milestone(tmp_path, number).resolve()) for number in (6, 7)
+    ]
+
+
+async def test_a_bullet_without_a_coverage_map_shifts_no_excerpt(
+    agent, tmp_path, monkeypatch
+):
+    contract = "## 1 G\nG-MARK\n## 2 One\nONE-MARK\n## 3 Three\nTHREE-MARK\n"
+    golden = (
+        f"**Global sections:** {SECT}1\n\n"
+        f"1. **M1 - A**: a (Covers Contract {SECT}2)\n"
+        "2. **M2 - B**: b\n"
+        f"3. **M3 - C**: c (Covers Contract {SECT}3)\n"
+    )
+    received = _fake_composer(agent, monkeypatch)
+
+    await agent.execute(_run_state(tmp_path, golden=golden, contract=contract))
+
+    assert received[2] == ""
+    assert "THREE-MARK" in received[3] and "ONE-MARK" not in received[3]
+
+
+NESTED_CONTRACT = (
+    "## 1 G\ng\n## 4 Top\nt\n### 4.1 Mid\nm\n#### 4.1.1 Leaf\nl\n"
+    "### 4.2 Other\no\n"
 )
 
 
-class TestOffsetGoldenRekey:
-    async def test_execute_renumbering_really_ran_on_the_offset_golden(self, agent, tmp_path):
-        golden = _g("20. **Alpha** (Covers Contract §2)", "21. **Beta** (Covers Contract §3)")
-        calls = _wire(agent, contract=OFFSET_CONTRACT, golden=golden)
-        _prior(tmp_path, 5)
-        result = await agent.execute(_exec_state(tmp_path))
-        by_num = {c["num"]: c["excerpt"] for c in calls}
-        assert sorted(by_num) == [6, 7]
-        assert "ALPHA-MARK" in by_num[6] and "BETA-MARK" not in by_num[6]
-        assert "BETA-MARK" in by_num[7] and "ALPHA-MARK" not in by_num[7]
-        assert "GLOBAL-MARK" in by_num[6] and "GLOBAL-MARK" in by_num[7]
-        assert "UNMAPPED-MARK" not in by_num[6] and "UNMAPPED-MARK" not in by_num[7]
-        mdir = _project_dir(tmp_path)
-        assert result == {
-            "agent_name": "lead_systems_engineer",
-            "milestones_content": [
-                str((mdir / "MILESTONE_6.md").resolve()),
-                str((mdir / "MILESTONE_7.md").resolve()),
-            ],
-        }
+def _covering(*sections, globals_payload=f"{SECT}1", gates=None):
+    header = f"**Global sections:** {globals_payload}\n"
+    if gates:
+        header += f"**Gate sections:** {gates}\n"
+    bullets = "".join(
+        f"{number}. **M{number} - T**: d (Covers Contract {payload})\n"
+        for number, payload in enumerate(sections, start=1)
+    )
+    return f"{header}\n{bullets}"
 
-    async def test_a_bullet_without_a_coverage_map_delivers_empty_and_does_not_shift(self, agent, tmp_path):
-        contract = "## 1 G\nGLOBAL-MARK\n## 2 Two\nTWO-MARK\n## 3 Three\nTHREE-MARK\n"
-        golden = _g(
-            "1. **A** (Covers Contract §2)", "2. **B** no map", "3. **C** (Covers Contract §3)"
+
+async def _run_coverage(agent, tmp_path, monkeypatch, golden, contract):
+    received = _fake_composer(agent, monkeypatch)
+    await agent.execute(_run_state(tmp_path, golden=golden, contract=contract))
+    return received
+
+
+async def test_uncovered_sections_use_ancestor_and_descendant_closure(
+    agent, tmp_path, monkeypatch, caplog
+):
+    golden = _covering(f"{SECT}4.1")
+
+    await _run_coverage(agent, tmp_path, monkeypatch, golden, NESTED_CONTRACT)
+
+    assert _dark_warnings(caplog) == [f"{DARK_PREFIX}['4.2']{DARK_SUFFIX}"]
+
+
+async def test_uncovered_sections_skipped_when_nothing_was_sliced(
+    agent, tmp_path, monkeypatch, caplog
+):
+    await _run_coverage(agent, tmp_path, monkeypatch, TWO_BULLETS, NESTED_CONTRACT)
+
+    assert _dark_warnings(caplog) == []
+
+
+async def test_a_fully_covered_contract_logs_no_uncovered_sections(
+    agent, tmp_path, monkeypatch, caplog
+):
+    golden = _covering(f"{SECT}4")
+
+    await _run_coverage(agent, tmp_path, monkeypatch, golden, NESTED_CONTRACT)
+
+    assert _dark_warnings(caplog) == []
+
+
+async def test_a_gate_exempts_itself_and_its_descendants_only(
+    agent, tmp_path, monkeypatch, caplog
+):
+    golden = _covering(f"{SECT}1", gates=f"{SECT}4.1")
+
+    await _run_coverage(agent, tmp_path, monkeypatch, golden, NESTED_CONTRACT)
+
+    assert _dark_warnings(caplog) == [f"{DARK_PREFIX}['4', '4.2']{DARK_SUFFIX}"]
+
+
+async def test_a_gate_is_added_to_no_slice(agent, tmp_path, monkeypatch, caplog):
+    contract = (
+        "## 7 Seven\n### 7.1 One\nONE-MARK\n### 7.2 Two\nTWO-MARK\n"
+        "#### 7.2.1 Deep\nDEEP-MARK\n"
+    )
+    golden = _covering(f"{SECT}7.1", globals_payload=f"{SECT}7.1", gates=f"{SECT}7.2")
+
+    received = await _run_coverage(agent, tmp_path, monkeypatch, golden, contract)
+
+    assert _dark_warnings(caplog) == []
+    assert "ONE-MARK" in received[1]
+    assert "TWO-MARK" not in received[1] and "DEEP-MARK" not in received[1]
+
+
+async def test_a_gate_range_is_expanded(agent, tmp_path, monkeypatch, caplog):
+    contract = "## 1 G\ng\n## 7 S\ns\n" + "".join(
+        f"### 7.{n} T\nt\n" for n in range(1, 5)
+    )
+    golden = _covering(f"{SECT}1", gates=f"{SECT}7.1{RANGE}7.3")
+
+    await _run_coverage(agent, tmp_path, monkeypatch, golden, contract)
+
+    assert _dark_warnings(caplog) == [f"{DARK_PREFIX}['7', '7.4']{DARK_SUFFIX}"]
+
+
+# Strip survival through execute()
+
+
+async def test_execute_reads_the_whole_contract_for_a_cut_literal(
+    agent, tmp_path, monkeypatch, caplog
+):
+    _fake_composer(agent, monkeypatch)
+
+    await agent.execute(_run_state(tmp_path, contract=f"X = {LITERAL}\n"))
+
+    assert [m for m in _engine_warnings(caplog) if m.startswith(LITERAL_WARNING)] == [
+        LITERAL_WARNING + 're.compile(r"`?' + TAG + '"'
+    ]
+
+
+async def test_execute_warns_for_a_span_in_an_unsliced_section(
+    agent, tmp_path, monkeypatch, caplog
+):
+    line = f"Use `emit {TAG} a/b` now."
+    contract = f"## 1 G\ng\n## 2 Dark\n{line}\n"
+    _fake_composer(agent, monkeypatch)
+
+    await agent.execute(
+        _run_state(tmp_path, golden=_covering(f"{SECT}1"), contract=contract)
+    )
+
+    assert [m for m in _engine_warnings(caplog) if m.startswith(SPAN_WARNING)] == [
+        SPAN_WARNING + line
+    ]
+
+
+# Carried text through execute()
+
+
+CARRY_GOLDEN = (
+    "1. **M1 - A**: a\n"
+    f"   *Must-carry (amendment #7):* keep `{TAG} core/a`\n"
+    "2. **M2 - B**: second bullet\n"
+)
+
+
+def _carried_block(addition):
+    return f"\n\n{HEADING}\n\n{engineering._CARRY_PREAMBLE}\n\n{addition}\n"
+
+
+async def test_each_file_gets_its_own_bullet_appended(agent, tmp_path, monkeypatch):
+    _existing(tmp_path, 1, 2, 3, 4, 5)
+    _fake_composer(agent, monkeypatch)
+
+    await agent.execute(_run_state(tmp_path, golden=CARRY_GOLDEN))
+
+    assert _milestone(tmp_path, 6).read_text(encoding="utf-8") == _body(
+        6
+    ) + _carried_block("1. **M1 - A**: a\n   *Must-carry:* keep")
+    assert _milestone(tmp_path, 7).read_text(encoding="utf-8").endswith(
+        _carried_block("2. **M2 - B**: second bullet")
+    )
+    assert _milestone(tmp_path, 5).read_text(encoding="utf-8") == "old"
+
+
+async def test_a_plan_without_a_golden_appends_nothing(agent, tmp_path, monkeypatch):
+    directive = f"## Distilled Wisdom\n### Golden Path\n{TWO_BULLETS}"
+    _fake_composer(agent, monkeypatch)
+
+    await agent.execute(
+        _run_state(tmp_path, golden=None, name="plain.md", directive=directive)
+    )
+
+    assert _milestone(tmp_path, 1).read_text(encoding="utf-8") == _body(1)
+
+
+async def test_an_unresolvable_carry_stops_before_the_lse_and_the_plan(
+    agent, tmp_path, monkeypatch
+):
+    golden = f"1. **M1 - A**: a\n   *Carry:* {SECT}7.1 9\n"
+    _fake_composer(agent, monkeypatch)
+
+    with pytest.raises(RuntimeError, match="unresolvable reference"):
+        await agent.execute(_run_state(tmp_path, golden=golden))
+
+    agent._generate_milestone.assert_not_called()
+    agent._llm.generate.assert_not_called()
+    assert not (_project(tmp_path) / ".ai" / "milestones").exists()
+
+
+async def test_the_absence_sweep_does_not_read_the_carried_text(
+    agent, tmp_path, monkeypatch, caplog
+):
+    golden = "1. **M1 - A**: a\n   The module contains no stubs.\n"
+    _fake_composer(agent, monkeypatch)
+
+    await agent.execute(_run_state(tmp_path, golden=golden))
+
+    assert "contains no stubs" in _milestone(tmp_path, 1).read_text(encoding="utf-8")
+    assert not [m for m in _engine_warnings(caplog) if "absence" in m]
+
+
+async def test_the_archived_prompt_precedes_the_carried_text(
+    agent, tmp_path, monkeypatch
+):
+    _fake_composer(agent, monkeypatch)
+
+    await agent.execute(_run_state(tmp_path))
+
+    prompt = _synthesis(tmp_path) / "MILESTONE_1.prompt.md"
+    assert HEADING not in prompt.read_text(encoding="utf-8")
+    assert HEADING in _milestone(tmp_path, 1).read_text(encoding="utf-8")
+
+
+async def test_a_run_logs_how_many_files_got_the_carried_text(
+    agent, tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    _fake_composer(agent, monkeypatch)
+
+    await agent.execute(_run_state(tmp_path, golden=THREE_BULLETS))
+
+    assert (
+        "Appended the directive's own text to 3 milestone file(s) under "
+        f"'{HEADING}'."
+    ) in caplog.messages
+
+
+# The archive
+
+
+def _index_rows(tmp_path):
+    text = (_synthesis(tmp_path) / "INDEX.md").read_text(encoding="utf-8")
+    return text.splitlines()
+
+
+def _cells(line):
+    return [cell.strip() for cell in line.split("|")[1:-1]]
+
+
+def _archive(agent, tmp_path, titles, start, excerpts=None):
+    entries = [(start + i, title, "d") for i, title in enumerate(titles)]
+    agent._archive_lse_inputs(
+        entries, "plan", excerpts or {}, start, str(_project(tmp_path))
+    )
+
+
+def test_archive_writes_the_persona_prompts_and_log_line(agent, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    plan = f"1. plan `{TAG} a/b`"
+
+    agent._archive_lse_inputs(
+        [(3, "T", "D")], plan, {0: "## 1 A\n"}, 3, str(_project(tmp_path))
+    )
+
+    folder = _synthesis(tmp_path)
+    assert (folder / "SYSTEM.md").read_text(encoding="utf-8") == PERSONA_TEXT
+    _, human = agent._render_milestone_prompt(3, "T", "D", plan, "## 1 A\n")
+    assert (folder / "MILESTONE_3.prompt.md").read_text(encoding="utf-8") == human
+    assert (
+        f"LSE synthesis inputs archived: 1 prompts \N{RIGHTWARDS ARROW} {folder}"
+    ) in caplog.messages
+
+
+def test_a_later_plan_appends_to_the_index(agent, tmp_path):
+    _archive(agent, tmp_path, ["Alpha", "Beta"], 4)
+    _archive(agent, tmp_path, ["Gamma"], 6)
+
+    lines = _index_rows(tmp_path)
+    assert lines[0] == (
+        "| N | title | model | prompt bytes | excerpt bytes | sections in slice |"
+    )
+    assert lines[1] == "|---|---|---|---|---|---|"
+    assert [_cells(line)[1] for line in lines[2:]] == ["Alpha", "Beta", "Gamma"]
+    assert [_cells(line)[2] for line in lines[2:]] == ["test-gemini-model"] * 3
+
+
+def test_a_replanned_milestone_replaces_its_row(agent, tmp_path):
+    _archive(agent, tmp_path, ["Alpha", "Beta"], 4)
+    _archive(agent, tmp_path, ["Beta again"], 5)
+
+    rows = [_cells(line)[:2] for line in _index_rows(tmp_path)[2:]]
+    assert rows == [["4", "Alpha"], ["5", "Beta again"]]
+
+
+def test_index_rows_sort_by_number(agent, tmp_path):
+    _archive(agent, tmp_path, ["Ten"], 10)
+    _archive(agent, tmp_path, ["Nine"], 9)
+
+    assert [_cells(line)[0] for line in _index_rows(tmp_path)[2:]] == ["9", "10"]
+
+
+def test_index_model_cell_is_the_bound_model(blueprints, factory, tmp_path):
+    with patch.object(
+        engineering, "get_default_gemini_model", return_value="gemini-test"
+    ):
+        lse = LSEAgent()
+
+    _archive(lse, tmp_path, ["A"], 1)
+
+    assert _cells(_index_rows(tmp_path)[2])[2] == "gemini-test"
+
+
+def test_index_counts_are_grouped(agent, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        agent,
+        "_render_milestone_prompt",
+        MagicMock(return_value=("s", "x" * 1234)),
+    )
+
+    _archive(agent, tmp_path, ["A"], 1, {0: "y" * 1500})
+
+    assert _cells(_index_rows(tmp_path)[2])[3:5] == ["1,234", "1,500"]
+
+
+def test_synthesis_index_keeps_a_letter_suffixed_section_distinct(agent, tmp_path):
+    _archive(agent, tmp_path, ["A"], 1, {0: "## 5.3 A\n### 5.3b B\n"})
+
+    assert _cells(_index_rows(tmp_path)[2])[5] == "5.3, 5.3b"
+
+
+def test_synthesis_index_reports_the_sections_in_each_slice(agent, tmp_path):
+    excerpt = f"## 1 A\n## 1 A\n### 1.1 B\n{FENCE}\n## 9 quoted\n{FENCE}\n"
+
+    _archive(agent, tmp_path, ["A", "B"], 1, {0: excerpt})
+
+    assert [_cells(line)[5] for line in _index_rows(tmp_path)[2:]] == ["1, 1.1", EM]
+
+
+async def test_archive_runs_before_any_generation(agent, tmp_path, monkeypatch):
+    _existing(tmp_path, 1)
+    archive = MagicMock(wraps=agent._archive_lse_inputs)
+    monkeypatch.setattr(agent, "_archive_lse_inputs", archive)
+    order = []
+    _fake_composer(
+        agent, monkeypatch, before=lambda _: order.append(archive.call_count)
+    )
+    entries, excerpts = [(2, "A", "a"), (3, "B", "b")], {0: "x", 1: ""}
+    project = str(_project(tmp_path))
+
+    await agent._run_phase2_generation(entries, "plan", excerpts, 2, project)
+
+    assert order == [1, 1]
+    archive.assert_called_once_with(entries, "plan", excerpts, 2, project)
+
+
+# Composer, writing and headings
+
+
+async def test_generate_milestone_is_a_thin_composer(agent, monkeypatch):
+    prompt = ("system", "human")
+    render = MagicMock(return_value=prompt)
+    primitive = AsyncMock(return_value="content")
+    monkeypatch.setattr(agent, "_render_milestone_prompt", render)
+    monkeypatch.setattr(agent, "_generate_with_retry", primitive)
+
+    assert await agent._generate_milestone(4, "T", "D", "P", "X") == (4, "content")
+    render.assert_called_once_with(4, "T", "D", "P", contract_excerpt="X")
+    primitive.assert_awaited_once_with(prompt, 4)
+
+    render.reset_mock()
+    await agent._generate_milestone(1, "T", "D", "P")
+    render.assert_called_once_with(1, "T", "D", "P", contract_excerpt="")
+
+
+async def test_one_response_per_milestone_is_written_byte_for_byte(
+    agent, tmp_path, monkeypatch
+):
+    _existing(tmp_path, 1)
+    returned = {}
+
+    async def primitive(prompt, number):
+        returned[number] = (
+            f"### Milestone {number}: T\n\n<<<MILESTONE_BOUNDARY>>>\n"
+            '```json\n{"a": 1}\n```\n### Milestone 99: decoy\n'
         )
-        calls = _wire(agent, contract=contract, golden=golden)
-        await agent.execute(_exec_state(tmp_path))
-        by_num = {c["num"]: c["excerpt"] for c in calls}
-        assert by_num[2] == ""
-        assert "THREE-MARK" in by_num[3] and "TWO-MARK" not in by_num[3]
+        return returned[number]
 
-    async def test_the_archive_holds_the_rekeyed_excerpt(self, agent, tmp_path):
-        golden = _g("20. **Alpha** (Covers Contract §2)", "21. **Beta** (Covers Contract §3)")
-        _wire(agent, contract=OFFSET_CONTRACT, golden=golden)
-        _prior(tmp_path, 5)
-        await agent.execute(_exec_state(tmp_path))
-        synth = tmp_path / "proj" / ".ai" / "synthesis"
-        assert "ALPHA-MARK" in (synth / "MILESTONE_6.prompt.md").read_text(encoding="utf-8")
-        assert "ALPHA-MARK" not in (synth / "MILESTONE_7.prompt.md").read_text(encoding="utf-8")
+    mock = AsyncMock(side_effect=primitive)
+    monkeypatch.setattr(agent, "_generate_with_retry", mock)
+    entries = [(n, f"T{n}", "d") for n in (2, 3, 4)]
+
+    await agent._run_phase2_generation(
+        entries, "plan", {}, 2, str(_project(tmp_path))
+    )
+
+    assert mock.await_count == 3
+    for number in (2, 3, 4):
+        assert _milestone(tmp_path, number).read_bytes() == returned[number].encode()
 
 
-class TestRunLevelSweepsThroughExecute:
-    async def test_must_carries_are_keyed_by_position_across_a_gap(self, agent, tmp_path, caplog):
-        golden = _g("1. **A** — keep `test_one`", "2. **B** no test", "3. **C** — keep `test_three`")
-        _wire(agent, golden=golden, extra=lambda n: {1: "test_one\n", 3: "test_three\n"}.get(n, ""))
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "Milestone") == []
+def _written(agent, tmp_path, content, number=10):
+    _milestone(tmp_path, number).parent.mkdir(parents=True, exist_ok=True)
+    path = agent._write_milestone(number, content, str(_project(tmp_path)))
+    assert path == _milestone(tmp_path, number)
+    return path.read_text(encoding="utf-8")
 
-    async def test_a_dropped_name_warns_once_with_the_file_number(self, agent, tmp_path, caplog):
-        golden = _g("1. **A** — keep `test_one`", "2. **B** no test", "3. **C** — keep `test_three`")
-        _prior(tmp_path, 1, 2, 3, 4, 5)
-        _wire(agent, golden=golden)
-        await agent.execute(_exec_state(tmp_path))
-        warns = _msgs(caplog, "Milestone")
-        assert warns == [
-            "Milestone 6 drops a test its golden bullet names (a must-carry the planner did "
-            "not keep): test_one",
-            "Milestone 8 drops a test its golden bullet names (a must-carry the planner did "
-            "not keep): test_three",
-        ]
-        assert agent._generate_milestone.await_count == 3
 
-    async def test_a_golden_numbered_from_seven_is_keyed_before_renumbering(self, agent, tmp_path, caplog):
-        golden = _g("7. **A** — keep `test_a`", "8. **B** x", "9. **C** — keep `test_c`")
-        _wire(agent, golden=golden)
-        await agent.execute(_exec_state(tmp_path))
-        assert [m.split(" drops")[0] for m in _msgs(caplog, "Milestone")] == ["Milestone 1", "Milestone 3"]
+def test_heading_is_stamped_with_the_file_number(agent, tmp_path):
+    text = _written(agent, tmp_path, "### Milestone 1: Timing\nbody\n")
 
-    async def test_a_name_carried_only_by_its_own_milestone_is_not_flagged_on_an_earlier_one(
-        self, agent, tmp_path, caplog
+    assert text == "### Milestone 10: Timing\nbody\n"
+
+
+def test_missing_heading_warns_and_keeps_content(agent, tmp_path, caplog):
+    assert _written(agent, tmp_path, "no heading\n", number=7) == "no heading\n"
+    assert _engine_warnings(caplog) == [f"{NO_HEADING}7"]
+
+
+LATER = "\nbody M3 - x (M3)\n### Milestone 2: M2 - later (M2)\n"
+
+
+@pytest.mark.parametrize(
+    "title, expected",
+    [
+        ("M1 - Timing", "Timing"),
+        (f"M1 {EN} Timing", "Timing"),
+        (f"M1 {EM} Timing", "Timing"),
+        ("M1: Timing", "Timing"),
+        ("Report (M6)", "Report"),
+        ("M2M Bridge", "M2M Bridge"),
+        ("M2-Bridge", "M2-Bridge"),
+        ("M2", "M2"),
+        ("(M6)", "(M6)"),
+        ("M1 - ", "M1 - "),
+        ("Retry M2 - later", "Retry M2 - later"),
+    ],
+)
+def test_local_labels_are_stripped_from_the_title_only(
+    agent, tmp_path, title, expected
+):
+    text = _written(agent, tmp_path, f"### Milestone 3: {title}{LATER}")
+
+    assert text == f"### Milestone 10: {expected}{LATER}"
+
+
+def test_a_title_left_blank_is_returned_unchanged(monkeypatch):
+    monkeypatch.setattr(
+        engineering,
+        "_LOCAL_LABEL_LEAD_RE",
+        re.compile(r"^[ \t]*M\d+(?:[ \t]+[-" + EN + EM + r"]|:)[ \t]+"),
+    )
+    content = "### Milestone 10: M1 - \nbody\n"
+
+    assert engineering._strip_local_label(content) == content
+
+
+# Atomic delivery and the realized-file check
+
+
+def _phase2(agent, tmp_path, count, start):
+    entries = [(start + i, "T", "d") for i in range(count)]
+    return agent._run_phase2_generation(
+        entries, "plan", {}, start, str(_project(tmp_path))
+    )
+
+
+async def test_a_seventh_failure_removes_the_six_others(
+    agent, tmp_path, monkeypatch
+):
+    _existing(tmp_path, 1, 2, 3, 4, 5, 6)
+    _fake_composer(agent, monkeypatch)
+    _failing_write(monkeypatch, "MILESTONE_7.md", OSError("disk"))
+
+    with pytest.raises(OSError, match="disk"):
+        await _phase2(agent, tmp_path, 7, 1)
+
+    assert not list(_milestone(tmp_path, 1).parent.glob("MILESTONE_*.md"))
+
+
+async def test_a_failed_generation_writes_nothing(agent, tmp_path, monkeypatch):
+    async def compose(number, *args, **kwargs):
+        if number == 2:
+            raise RuntimeError("boom")
+        return (number, "x")
+
+    monkeypatch.setattr(agent, "_generate_milestone", compose)
+    write = MagicMock()
+    monkeypatch.setattr(agent, "_write_milestone", write)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await _phase2(agent, tmp_path, 2, 1)
+
+    assert str(excinfo.value) == (
+        "Incomplete milestone generation: 1/2 succeeded. Missing milestones: [2]. "
+        "Errors: ['RuntimeError: boom']"
+    )
+    write.assert_not_called()
+
+
+@pytest.mark.parametrize("result", ["oops", (1, "a", "b"), [1, "a"]])
+async def test_an_invalid_result_shape_is_a_failure(
+    agent, tmp_path, monkeypatch, result
+):
+    monkeypatch.setattr(agent, "_generate_milestone", AsyncMock(return_value=result))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await _phase2(agent, tmp_path, 1, 1)
+
+    assert str(excinfo.value) == (
+        "Incomplete milestone generation: 0/1 succeeded. Missing milestones: [1]. "
+        f"""Errors: {[f"invalid result shape: {result!r}"]}"""
+    )
+
+
+async def test_gather_cancellation_removes_the_window_and_keeps_synthesis(
+    agent, tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+
+    async def compose(number, *args, **kwargs):
+        if number == 2:
+            raise asyncio.CancelledError
+        return (number, _body(number))
+
+    monkeypatch.setattr(agent, "_generate_milestone", compose)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await agent.execute(_run_state(tmp_path))
+
+    assert str(excinfo.value) == (
+        "Incomplete milestone generation: 1/2 succeeded. Missing milestones: [2]. "
+        "Errors: ['CancelledError: ']"
+    )
+    assert not _milestone(tmp_path, 1).exists()
+    assert not _milestone(tmp_path, 2).exists()
+    assert (_synthesis(tmp_path) / "MILESTONE_2.prompt.md").is_file()
+    assert (_synthesis(tmp_path) / "INDEX.md").is_file()
+    assert _wrote_lines(caplog) == []
+
+
+@pytest.mark.parametrize("error", [OSError("disk"), KeyboardInterrupt()])
+async def test_a_failed_write_removes_the_window_only(
+    agent, tmp_path, monkeypatch, error
+):
+    _existing(tmp_path, 1, text="keep")
+    _fake_composer(agent, monkeypatch)
+    _failing_write(monkeypatch, "MILESTONE_3.md", error)
+
+    with pytest.raises(type(error)) as excinfo:
+        await agent.execute(_run_state(tmp_path, golden=THREE_BULLETS))
+
+    assert excinfo.value is error
+    assert not any(_milestone(tmp_path, n).exists() for n in (2, 3, 4))
+    assert _milestone(tmp_path, 1).read_text(encoding="utf-8") == "keep"
+
+
+async def test_a_failed_unlink_keeps_the_original_error(
+    agent, tmp_path, monkeypatch, caplog
+):
+    _fake_composer(agent, monkeypatch)
+    _failing_write(monkeypatch, "MILESTONE_3.md", KeyboardInterrupt())
+    real = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name == "MILESTONE_1.md":
+            raise OSError("busy")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+    with pytest.raises(KeyboardInterrupt):
+        await agent.execute(_run_state(tmp_path, golden=THREE_BULLETS))
+
+    assert not _milestone(tmp_path, 2).exists()
+    assert _engine_warnings(caplog) == []
+
+
+def test_check_phase2_results_ignores_near_misses(agent, tmp_path):
+    folder = _milestone(tmp_path, 3).parent
+    folder.mkdir(parents=True)
+    for name in (
+        "MILESTONE_3_old.md",
+        "MILESTONE_3x.md",
+        "MILESTONE_3.md.bak",
+        "MILESTONE_PLAN_SD_03a_Planning_Engine.md",
     ):
-        golden = _g("1. **A** x", "2. **B** x", "3. **C** — keep `test_three`")
-        _wire(agent, golden=golden, extra=lambda n: "test_three\n" if n == 3 else "")
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "Milestone") == []
+        (folder / name).write_text("x", encoding="utf-8")
 
-    async def test_a_drop_does_not_regenerate_or_raise_and_the_file_begins_with_its_generation(
-        self, agent, tmp_path, caplog
-    ):
-        golden = _g("1. **A** — keep `test_gone`")
-        calls = _wire(agent, golden=golden)
-        await agent.execute(_exec_state(tmp_path))
-        assert len(calls) == 1
-        gen = f"### Milestone 1: {calls[0]['title']}\n{MS_TAIL}"
-        assert _read(tmp_path, 1).startswith(gen.rstrip("\n"))
-        assert len(_msgs(caplog, "Milestone 1 drops")) == 1
+    with pytest.raises(RuntimeError) as excinfo:
+        agent._check_phase2_results([], [(3, "T", "d")], 3, str(_project(tmp_path)))
 
-    @pytest.mark.parametrize("line,message", [
-        ("The module contains no stubs.",
-         "Milestone 1 prescribes an absence without the inspection-only marker (a test may "
-         "assert a later method is absent): The module contains no stubs."),
-        ("Assert NotImplementedError is raised.",
-         "Milestone 1 pins a placeholder body to NotImplementedError (the milestone that "
-         "fills it in will break the test): Assert NotImplementedError is raised."),
-        ("Verify no hits for the name.",
-         "Milestone 1 verifies a scoped absence (test it behaviourally; a source grep breaks "
-         "when a later milestone uses the name for another purpose): Verify no hits for the name."),
-    ])
-    async def test_each_absence_scan_logs_its_full_warning(self, agent, tmp_path, caplog, line, message):
-        _wire(agent, golden=_g("1. **A** plain"), extra=lambda n: line + "\n")
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "Milestone 1 ") == [message]
+    assert str(excinfo.value) == "Missing expected milestone files: {3}"
 
-    async def test_a_dropped_name_with_an_absence_line_in_the_carried_text_warns_only_the_drop(
-        self, agent, tmp_path, caplog
-    ):
-        golden = _g("1. **A** — keep `test_gone` The module contains no stubs.")
-        _wire(agent, golden=golden)
-        await agent.execute(_exec_state(tmp_path))
-        warns = _msgs(caplog, "Milestone")
-        assert len(warns) == 1 and warns[0].endswith("test_gone")
-        assert "test_gone" in _read(tmp_path, 1).split("## Carried from the directive")[1]
 
-    async def test_a_false_carried_citation_is_flagged_in_full(self, agent, tmp_path, caplog):
-        _wire(agent, golden=_g("1. **A** plain"), extra=lambda n: "See the carried section §9.9 here.\n")
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "Milestone 1 cites") == [
-            "Milestone 1 cites the carried section for text it does not hold (the coding "
-            "agent never sees it): line 2: See the carried section §9.9 here."
-        ]
+def test_check_phase2_results_removes_a_partial_window(agent, tmp_path):
+    _existing(tmp_path, 1, 2)
 
-    async def test_a_code_span_casualty_in_an_unlisted_section_warns_once_in_full(self, agent, tmp_path, caplog):
-        line = "Use `the @" + "produces: x.py tag` inline."
-        contract = f"## 1 G\ng\n## 2 Dark\n{line}\n"
-        _wire(agent, contract=contract, golden=_g("1. **A** (Covers Contract §1)"))
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "The @produces strip alters") == [
-            "The @produces strip alters a code span before the planner sees it (keep the "
-            "tag outside the span, or split the marker into two adjacent literals): " + line
-        ]
+    with pytest.raises(RuntimeError, match=r"files: \{3\}$"):
+        agent._check_phase2_results([], [1, 2], 2, str(_project(tmp_path)))
 
-    async def test_a_regex_literal_in_the_contract_only_warns_exactly_once(self, agent, tmp_path, caplog):
-        literal = 're.compile(r"^@' + 'produces: x")'
-        contract = f"## 1 G\nbody {literal} more\n"
-        _wire(agent, contract=contract, golden=_g("1. **A** (Covers Contract §1)"), plan="1. **A** a\n")
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "The @produces strip alters a regex literal") == [
-            f"The @produces strip alters a regex literal before the planner sees it "
-            f"(write it as two adjacent literals): {literal[:-1]}"
-        ]
+    assert _milestone(tmp_path, 1).exists()
+    assert not _milestone(tmp_path, 2).exists()
 
-    async def test_carried_text_is_appended_verbatim(self, agent, tmp_path):
-        golden = _g(
-            "1. **A** — *Must-carry (amendment #5):* keep this `@" + "produces: x.py`",
-            "2. **B** — second",
+
+def test_check_phase2_results_accepts_a_complete_window(agent, tmp_path):
+    _existing(tmp_path, 1, 2, 3, 9)
+
+    agent._check_phase2_results([], [1, 2], 2, str(_project(tmp_path)))
+
+    assert all(_milestone(tmp_path, n).exists() for n in (1, 2, 3, 9))
+
+
+async def test_execute_checks_the_results_with_the_run_values(
+    agent, tmp_path, monkeypatch
+):
+    results = [(6, "a"), (7, "b")]
+    generate = AsyncMock(return_value=results)
+    check = MagicMock()
+    mocks = {
+        "_derive_stage65_sidecars": AsyncMock(return_value=("", "", TWO_BULLETS)),
+        "_compute_scope_map": MagicMock(return_value={}),
+        "_slice_to_excerpts": MagicMock(return_value={}),
+        "_finalize_plan": MagicMock(return_value=6),
+        "_run_phase2_generation": generate,
+        "_check_phase2_results": check,
+        "_append_carries": MagicMock(),
+        "_warn_strip_casualties": MagicMock(),
+        "_warn_absence_prescriptions": MagicMock(),
+        "_warn_false_carried_citations": MagicMock(),
+        "_warn_negated_phrases": MagicMock(),
+        "_warn_contradicted_signatures": MagicMock(),
+    }
+    for name, mock in mocks.items():
+        monkeypatch.setattr(agent, name, mock)
+    state = _run_state(tmp_path)
+
+    await agent.execute(state)
+
+    plan_entries = generate.call_args.args[0]
+    check.assert_called_once_with(results, plan_entries, 6, state["project_context"])
+    assert check.call_args.args[0] is results
+    assert check.call_args.args[1] is plan_entries
+
+
+# The success line, sweeps and return contract
+
+
+async def test_a_failed_gather_logs_no_success_line(
+    agent, tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(
+        agent, "_generate_milestone", AsyncMock(side_effect=RuntimeError("x"))
+    )
+
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        await agent.execute(_run_state(tmp_path))
+
+    assert _wrote_lines(caplog) == []
+
+
+async def test_a_missing_file_logs_no_success_line(
+    agent, tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    _fake_composer(agent, monkeypatch)
+    real = agent._write_milestone
+
+    def write(number, content, project_context):
+        if number != 2:
+            real(number, content, project_context)
+
+    monkeypatch.setattr(agent, "_write_milestone", write)
+
+    with pytest.raises(RuntimeError, match="Missing expected milestone files"):
+        await agent.execute(_run_state(tmp_path))
+
+    assert _wrote_lines(caplog) == []
+
+
+async def test_a_failed_append_logs_no_success_line(
+    agent, tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    _fake_composer(agent, monkeypatch)
+    monkeypatch.setattr(
+        agent, "_append_carries", MagicMock(side_effect=OSError("disk"))
+    )
+
+    with pytest.raises(OSError):
+        await agent.execute(_run_state(tmp_path))
+
+    assert _wrote_lines(caplog) == []
+
+
+async def test_a_clean_run_logs_the_success_line(
+    agent, tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    _fake_composer(agent, monkeypatch)
+
+    await agent.execute(_run_state(tmp_path))
+
+    assert _wrote_lines(caplog) == [
+        "LSE wrote 2 milestone file(s) starting at MILESTONE_1.md."
+    ]
+
+
+async def test_the_post_generation_steps_run_in_order(
+    agent, tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    _fake_composer(agent, monkeypatch)
+    names = [
+        "_append_carries",
+        "_warn_absence_prescriptions",
+        "_warn_false_carried_citations",
+        "_warn_negated_phrases",
+        "_warn_contradicted_signatures",
+    ]
+    events = []
+
+    def spy(name, real):
+        def call(*args):
+            events.append(name)
+            return real(*args)
+
+        return call
+
+    for name in names:
+        monkeypatch.setattr(agent, name, spy(name, getattr(agent, name)))
+    real_info = engineering.logger.info
+
+    def info(message, *args):
+        if message.startswith("LSE wrote "):
+            events.append("LSE wrote")
+        real_info(message, *args)
+
+    monkeypatch.setattr(engineering.logger, "info", info)
+
+    await agent.execute(_run_state(tmp_path))
+
+    assert events == [*names, "LSE wrote"]
+
+
+@pytest.mark.parametrize(
+    "line, warning",
+    [
+        ("- The module contains no stubs.", ABSENCE_WARNING),
+        ("- The test asserts it raises NotImplementedError.", PIN_WARNING),
+        ("- Verify no json.loads call for parsing.", SCOPED_WARNING),
+    ],
+)
+async def test_execute_runs_each_absence_scan(
+    agent, tmp_path, monkeypatch, caplog, line, warning
+):
+    _fake_composer(agent, monkeypatch, extra=f"\n{line}")
+
+    await agent.execute(_run_state(tmp_path, golden="1. **M1 - A**: a\n"))
+
+    assert warning.format(1, line) in _engine_warnings(caplog)
+
+
+async def test_execute_warns_for_a_negation_that_was_dropped(
+    agent, tmp_path, monkeypatch, caplog
+):
+    golden = "1. **M1 - A**: NOT the earliest of the three.\n"
+    _fake_composer(agent, monkeypatch, extra="\nIt runs to the earliest of: a.")
+
+    await agent.execute(_run_state(tmp_path, golden=golden))
+
+    assert (
+        "Milestone 1 states un-negated a phrase its directive text states only after "
+        "NOT, NEVER or (not (check the line keeps the directive's polarity): line 4: "
+        "the earliest of"
+    ) in _engine_warnings(caplog)
+
+
+async def test_execute_warns_for_a_contradicted_signature(
+    agent, tmp_path, monkeypatch, caplog
+):
+    contract = "`def run_it(x) -> int`\n"
+    _fake_composer(agent, monkeypatch, extra="\nWrite `def run_it(x) -> str`.")
+    sweep = MagicMock(wraps=agent._warn_contradicted_signatures)
+    monkeypatch.setattr(agent, "_warn_contradicted_signatures", sweep)
+
+    await agent.execute(_run_state(tmp_path, contract=contract))
+
+    assert sweep.call_args.args[3] == contract
+    assert (
+        "Milestone 1 gives run_it a return type the directive text never states for "
+        "it (it states int): line 4: -> str"
+    ) in _engine_warnings(caplog)
+
+
+@pytest.mark.parametrize("tier", [3, 4, 5])
+async def test_execute_returns_two_keys_and_leaves_state_alone(
+    agent, tmp_path, monkeypatch, tier
+):
+    _existing(tmp_path, 5)
+    _fake_composer(agent, monkeypatch)
+    if tier == 3:
+        state = _run_state(tmp_path)
+    else:
+        directive = "# D\n"
+        if tier == 4:
+            directive = f"## Distilled Wisdom\n### Golden Path\n{TWO_BULLETS}"
+        monkeypatch.setattr(
+            agent, "_generate_plan", AsyncMock(return_value=TWO_BULLETS)
         )
-        _prior(tmp_path, 1, 2, 3, 4, 5)
-        calls = _wire(agent, golden=golden)
-        await agent.execute(_exec_state(tmp_path))
-        gen6 = f"### Milestone 6: {calls[0]['title']}\n{MS_TAIL}"
-        text6 = _read(tmp_path, 6)
-        assert text6.startswith(gen6.rstrip("\n") + "\n\n## Carried from the directive\n\n" + CARRY_PREAMBLE + "\n\n1. ")
-        assert "@" + "produces" not in text6
-        assert _read(tmp_path, 7).rstrip("\n").endswith("2. **B** — second")
-        assert _read(tmp_path, 5) == "prior 5\n"
+        state = _run_state(
+            tmp_path, golden=None, name="plain.md", directive=directive
+        )
+    before = {**state, "metadata": dict(state["metadata"])}
 
-    async def test_the_archived_prompt_lacks_the_heading_and_the_file_has_it(self, agent, tmp_path):
-        _wire(agent, golden=_g("1. **A** plain"))
-        await agent.execute(_exec_state(tmp_path))
-        prompt = (tmp_path / "proj" / ".ai" / "synthesis" / "MILESTONE_1.prompt.md").read_text(encoding="utf-8")
-        assert "## Carried from the directive" not in prompt
-        assert "## Carried from the directive" in _read(tmp_path, 1)
+    result = await agent.execute(state)
 
-    async def test_a_plan_with_no_golden_appends_nothing(self, agent, tmp_path):
-        calls = _wire(agent, golden="", plan="1. **A** plain\n")
-        await agent.execute(_exec_state(tmp_path))
-        assert _read(tmp_path, 1) == f"### Milestone 1: {calls[0]['title']}\n{MS_TAIL}"
-
-    async def test_an_unresolvable_carry_raises_before_the_lse_or_any_directory(self, agent, tmp_path):
-        golden = _g("1. **A** x", "   *Carry:* §9.9 1")
-        _wire(agent, contract="## 1 G\ng\n", golden=golden)
-        with pytest.raises(RuntimeError, match="unresolvable reference"):
-            await agent.execute(_exec_state(tmp_path))
-        assert agent._generate_milestone.call_count == 0
-        assert not (tmp_path / "proj" / ".ai").exists()
-
-    async def test_a_clean_run_logs_the_append_line_for_every_file(self, agent, tmp_path, caplog):
-        caplog.set_level(logging.INFO)
-        _wire(agent, golden=_g("1. **A** a", "2. **B** b", "3. **C** c"))
-        await agent.execute(_exec_state(tmp_path))
-        assert _msgs(caplog, "Appended") == [
-            "Appended the directive's own text to 3 milestone file(s) under "
-            "'## Carried from the directive'."
-        ]
-
-    async def test_sweep_order_and_the_success_line_come_last(self, agent, tmp_path, caplog):
-        caplog.set_level(logging.INFO)
-        _wire(agent, golden=_g("1. **A** a", "2. **B** b"))
-        order = []
-        for name in ("_append_carries", "_warn_dropped_must_carries",
-                     "_warn_absence_prescriptions", "_warn_false_carried_citations"):
-            real = getattr(agent, name)
-
-            def spy(*a, _real=real, _name=name, **k):
-                order.append(_name)
-                return _real(*a, **k)
-
-            setattr(agent, name, spy)
-        await agent.execute(_exec_state(tmp_path))
-        assert order == [
-            "_append_carries", "_warn_dropped_must_carries",
-            "_warn_absence_prescriptions", "_warn_false_carried_citations",
-        ]
-        assert _msgs(caplog, "LSE wrote") == ["LSE wrote 2 milestone file(s) starting at MILESTONE_1.md."]
-
-    async def test_strip_casualties_receive_the_whole_contract(self, agent, tmp_path):
-        _wire(agent, contract="## 1 G\nWHOLE\n## 2 H\nDARK\n", golden=_g("1. **A** (Covers Contract §1)"))
-        agent._warn_strip_casualties = MagicMock()
-        await agent.execute(_exec_state(tmp_path))
-        plan, contract = agent._warn_strip_casualties.call_args.args
-        assert "DARK" in contract and plan.startswith("**Global")
-
-    async def test_the_step_9_sibling_seam_is_called_with_pinned_arguments(self, agent, tmp_path):
-        _wire(agent, golden=_g("1. **A** a"))
-        agent._finalize_plan = MagicMock(return_value=12)
-        agent._run_phase2_generation = AsyncMock(return_value=["r"])
-        agent._check_phase2_results = MagicMock()
-        agent._append_carries = MagicMock()
-        agent._warn_dropped_must_carries = MagicMock()
-        agent._warn_absence_prescriptions = MagicMock()
-        agent._warn_false_carried_citations = MagicMock()
-        state = _exec_state(tmp_path)
-        out = await agent.execute(state)
-        ctx = state["project_context"]
-        entries = agent._finalize_plan.call_args.args[0]
-        agent._finalize_plan.assert_called_once()
-        assert agent._finalize_plan.call_args.args[3] == state["metadata"]["directive_path"]
-        agent._run_phase2_generation.assert_awaited_once()
-        assert agent._run_phase2_generation.call_args.args[3:] == (12, ctx)
-        agent._warn_dropped_must_carries.assert_called_once_with({0: []}, entries, 12, ctx)
-        agent._warn_absence_prescriptions.assert_called_once_with(entries, 12, ctx)
-        agent._warn_false_carried_citations.assert_called_once_with(entries, 12, ctx)
-        assert out["milestones_content"] == [
-            str((Path(ctx) / ".ai" / "milestones" / "MILESTONE_12.md").resolve())
-        ]
+    assert result == {
+        "agent_name": "lead_systems_engineer",
+        "milestones_content": [
+            str(_milestone(tmp_path, number).resolve()) for number in (6, 7)
+        ],
+    }
+    assert state == before
+    assert "milestones_content" not in state

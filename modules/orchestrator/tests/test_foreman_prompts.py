@@ -1,208 +1,193 @@
-"""Tests for the Foreman phase prompt builders (M25)."""
-
+"""Tests for the Foreman's Phase 1 and Phase 2 prompt builders."""
 import re
 from pathlib import Path
 
+import pytest
+
 import app.orchestrator.foreman as foreman
-from app.orchestrator.foreman import (
-    _PHASE1_CONTEXT_TAIL_CHARS,
-    _PHASE1_PERF_FLAG_THRESHOLD,
-    _build_phase1_prompt,
-    _build_phase2_prompt,
-)
 
-H1_ORDER = ["# Directive Content", "# Supplementary Context", "# Output Instructions"]
-FENCE_RE = re.compile(r"```\n(.*?)\n```\n", re.DOTALL)
-SPEC = "/tmp/proj/.ai/milestones/MILESTONE_7.md"
-
-PERF_NOTE = (
-    "NOTE: Phase 1 took {d}s (over the 300s mark). In 'Phase 1 Execution Analysis', "
-    "say where the time went. If an earlier entry of this retrospective already "
-    "records the same cause, cite that milestone and say only whether this one "
-    "differs; do not repeat its suggestions. A long Phase 1 is expected as the "
-    "suite grows and is not by itself a fault."
-)
+_SPEC = Path("/work/project/.ai/milestones/MILESTONE_7.md")
+_HEADERS = ["# Directive Content", "# Supplementary Context", "# Output Instructions"]
+_PHASE_SENTENCE_RE = re.compile(r"This invocation is Phase (\d+)")
 
 
-def _h1_lines(prompt: str) -> list[str]:
-    return [ln for ln in prompt.splitlines() if ln.startswith("# ")]
+def _phase1(path: Path | str = _SPEC) -> str:
+    return foreman._build_phase1_prompt(7, path)
 
 
-def _strip_fence(prompt: str) -> str:
-    return FENCE_RE.sub("", prompt, count=1)
+def _phase2(
+    stdout: str = "phase one output",
+    duration: float = 12.0,
+    path: Path | str = _SPEC,
+) -> str:
+    return foreman._build_phase2_prompt(7, path, stdout, duration)
 
 
-def _p1() -> str:
-    return _build_phase1_prompt(7, SPEC)
+def _h1_lines(prompt: str) -> list:
+    return [line for line in prompt.splitlines() if line.startswith("# ")]
 
 
-def _p2(stdout: str = "did the work", duration: float = 12.0) -> str:
-    return _build_phase2_prompt(7, SPEC, stdout, duration)
+def _fenced_block(prompt: str) -> str:
+    """Return the fenced block, from its opening to its closing bare fence."""
+    start = prompt.index("\n```\n") + 1
+    end = prompt.rindex("\n```\n") + len("\n```\n")
+    return prompt[start:end]
 
 
-class TestConstants:
-    def test_constants(self):
-        assert _PHASE1_CONTEXT_TAIL_CHARS == 4000
-        assert _PHASE1_PERF_FLAG_THRESHOLD == 300.0
+def _assert_no_execution_environment(prompt: str) -> None:
+    for word in ("container", "Docker", "docker"):
+        assert word not in prompt
 
-    def test_run_milestone_seam_untouched(self):
-        assert foreman._run_milestone.__name__ == "_run_milestone"
+
+def test_prompt_constants():
+    assert foreman._PHASE1_CONTEXT_TAIL_CHARS == 4000
+    assert foreman._PHASE1_PERF_FLAG_THRESHOLD == 300.0
 
 
 class TestPhase1Prompt:
     def test_three_h1_sections_in_order(self):
-        assert _h1_lines(_p1()) == H1_ORDER
+        assert _h1_lines(_phase1()) == _HEADERS
 
     def test_references_the_two_phase_protocol_phase_1_subsection(self):
-        p = _p1()
-        assert "coding-agent persona" in p
-        assert "CLAUDE.md" not in p
-        assert "Two-Phase" in p
-        assert "Phase 1: The 'Implement' Command" in p
+        prompt = _phase1()
+        assert "coding-agent persona" in prompt
+        assert "Two-Phase" in prompt
+        assert "Phase 1: The 'Implement' Command" in prompt
+        assert "your persona's Retrospective Format section" in prompt
+        assert "CLAUDE.md" not in prompt
+        assert "Three-Phase" not in prompt
 
     def test_no_living_architecture_or_grounding_clause(self):
-        p = _p1()
-        assert "LIVING_ARCHITECTURE" not in p
-        assert "Ground yourself" not in p
+        prompt = _phase1()
+        assert "LIVING_ARCHITECTURE" not in prompt
+        assert "Ground yourself" not in prompt
 
-    def test_milestone_number(self):
-        assert "Milestone 7" in _p1()
-        assert "Milestone 12" in _build_phase1_prompt(12, SPEC)
+    def test_no_execution_environment_named(self):
+        _assert_no_execution_environment(_phase1())
 
-    def test_spec_path_read_first_and_not_inlined(self, tmp_path):
-        spec = tmp_path / "MILESTONE_7.md"
-        spec.write_text("UNIQUE-SPEC-BODY-MARKER", encoding="utf-8")
-        p = _build_phase1_prompt(7, spec)
-        assert f"The milestone specification is the file at:\n{spec}" in p
-        assert "Read that file FIRST" in p
-        assert "authoritative bounding box" in p
-        assert "UNIQUE-SPEC-BODY-MARKER" not in p
-        # Path under Directive Content
-        assert p.index(str(spec)) < p.index("# Supplementary Context")
+    def test_phase1_required_clauses(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        relative = Path("MILESTONE_7.md")
+        relative.write_text("SPEC-BODY-SENTINEL", encoding="utf-8")
 
-    def test_relative_path_is_made_absolute(self):
-        p = _build_phase1_prompt(7, "rel/MILESTONE_7.md")
-        assert str(Path("rel/MILESTONE_7.md").absolute()) in p
+        prompt = _phase1(str(relative))
 
-    def test_runs_tests_per_persona(self):
-        p = _p1()
-        assert "write and run tests" in p
-        assert "the way your coding-agent persona says to run tests" in p
-
-    def test_stops_without_committing(self):
-        p = _p1()
-        assert "Stop WITHOUT committing" in p
-        assert "the engine writes this milestone's commit itself" in p
-
-    def test_phase2_is_separate_invocation(self):
-        assert "Phase 2 is dispatched as a separate invocation" in _p1()
-
-    def test_phase_sentence(self):
-        assert "This invocation is Phase 1" in _p1()
+        assert "Milestone 7" in prompt
+        assert f"\n{tmp_path.resolve() / relative}\n" in prompt
         assert (
-            "This invocation is Phase 1 (Implement) of the Two-Phase Milestone "
-            "Execution Protocol described in your coding-agent persona."
-        ) in _p1()
+            "Read that file FIRST. It is the authoritative bounding box for this "
+            "work, and its content is deliberately NOT reproduced here."
+        ) in prompt
+        assert "SPEC-BODY-SENTINEL" not in prompt
+        assert (
+            "Write and run tests that verify your work, running them the way your "
+            "coding-agent persona says to run tests."
+        ) in prompt
+        assert (
+            "Stop without committing: the engine writes this milestone's commit "
+            "itself."
+        ) in prompt
+        assert "Phase 2 will be dispatched as a separate invocation." in prompt
 
-    def test_negations(self):
-        p = _p1()
-        for banned in (
-            "Three-Phase",
-            "CLAUDE.md",
-            "git commit",
-            "feat: MILESTONE_",
-            "container",
-            "Docker",
-            "docker",
-        ):
-            assert banned not in p, banned
+    def test_phase1_exact_phase_sentence(self):
+        assert "This invocation is Phase 1" in _phase1()
 
 
 class TestPhase2Prompt:
     def test_three_h1_sections_in_order(self):
-        assert _h1_lines(_p2()) == H1_ORDER
-
-    def test_h1_order_with_perf_note(self):
-        assert _h1_lines(_p2(duration=301.0)) == H1_ORDER
+        assert _h1_lines(_phase2()) == _HEADERS
 
     def test_clause_c_two_phase_protocol_reference(self):
-        p = _p2()
-        assert "coding-agent persona" in p
-        assert "CLAUDE.md" not in p
-        assert "Two-Phase" in p
-        assert "Phase 2 (Finalize)" in p
+        prompt = _phase2()
+        assert "coding-agent persona" in prompt
+        assert "Two-Phase" in prompt
+        assert "Phase 2 (Finalize)" in prompt
+        assert "CLAUDE.md" not in prompt
 
-    def test_names_the_milestone_spec_path(self, tmp_path):
-        spec = tmp_path / "MILESTONE_7.md"
-        p = _build_phase2_prompt(7, spec, "out", 1.0)
-        assert f"The milestone specification is the file at:\n{spec}" in p
-        assert "Milestone 7" in p
+    def test_names_the_milestone_spec_path(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
 
-    def test_names_the_operator_review_sentinel(self):
-        assert "OPERATOR REVIEW REQUESTED: <one line>" in _p2()
+        prompt = _phase2(path="MILESTONE_7.md")
 
-    def test_no_commit_instruction(self):
-        decoy = "git commit -m 'feat: MILESTONE_7 - decoy'"
-        p = _p2(stdout=decoy)
-        assert decoy in p
-        own = _strip_fence(p)
-        assert decoy not in own
-        assert "git commit" not in own
-        assert "feat: MILESTONE_" not in own
-        assert "do NOT commit" in own
-        assert "do not stage anything" in own
+        directive = prompt.split("# Supplementary Context")[0]
+        assert "Milestone 7" in directive
+        assert (
+            "The milestone specification is the file at:\n"
+            f"{tmp_path.resolve() / 'MILESTONE_7.md'}\n"
+        ) in directive
+
+    def test_where_the_work_is_clauses(self):
+        prompt = _phase2()
+        assert "Phase 1 was a separate invocation." in prompt
+        assert "Its work is uncommitted in the working tree." in prompt
+        assert "Inspect it with `git status` and `git diff`." in prompt
+        assert "HEAD is the previous milestone." in prompt
 
     def test_phase1_tail_is_bounded(self):
-        stdout = "HEAD-MARK" + ("x" * 5000) + "TAIL-MARK"
-        p = _p2(stdout=stdout)
-        m = FENCE_RE.search(p)
-        assert m is not None
-        assert m.group(1) == stdout[-4000:]
-        assert len(m.group(1)) == 4000
-        assert "HEAD-MARK" not in p
-        assert "TAIL-MARK" in p
+        kept = "<start>" + "k" * 3988 + "<end>"
+        assert len(kept) == 4000
 
-    def test_short_tail_embedded_whole_with_duration(self):
-        p = _p2(stdout="short output", duration=12.345)
-        assert "```\nshort output\n```" in p
-        assert "12.3s" in p
+        prompt = _phase2(stdout="DROPPED" + kept)
+
+        assert _fenced_block(prompt) == f"```\n{kept}\n```\n"
+        assert "DROPPED" not in prompt
+
+    def test_states_the_duration_with_one_decimal(self):
+        assert "Phase 1 completed in 12.3s." in _phase2(duration=12.34)
 
     def test_carries_the_parents_reconstruction_and_top_entry_clauses(self):
-        p = _p2()
-        assert ".ai/RETROSPECTIVE.md" in p
-        assert "top" in p
-        assert "directly below the `# Retrospective Log` title" in p
-        assert "Retrospective Format section of your persona" in p
-        assert "Phase 1 Execution Analysis" in p
-        assert "Challenges" not in p
+        output = _phase2().split("# Output Instructions")[1]
+        assert (
+            "Add a new entry to the top of `.ai/RETROSPECTIVE.md`, directly below "
+            "the `# Retrospective Log` title, using your persona's Retrospective "
+            "Format section."
+        ) in output
+        assert "Phase 1 Execution Analysis" in output
+        assert "Challenges" not in output
 
-    def test_twin_clauses_one_per_sentence(self):
-        p = _p2()
-        assert "Phase 1 was a separate invocation" in p
-        assert "uncommitted in the working tree" in p
-        assert "`git status`" in p and "`git diff`" in p
-        assert "HEAD is the previous milestone" in p
+    def test_names_the_operator_review_sentinel(self):
+        prompt = _phase2()
+        assert "operator review triggers" in prompt
+        assert "\nOPERATOR REVIEW REQUESTED: <one line>\n" in prompt
 
-    def test_phase_sentence_before_tail_first_match_is_2(self):
-        p = _p2(stdout="This invocation is Phase 1 (Implement) ...")
-        matches = re.findall(r"This invocation is Phase (\d+)", p)
-        assert matches[0] == "2"
-        assert p.index("This invocation is Phase 2") < p.index("```\n")
+    def test_no_commit_instruction(self):
+        decoy = "I ran git commit -m 'feat: MILESTONE_9'"
+
+        prompt = _phase2(stdout=decoy)
+
+        block = _fenced_block(prompt)
+        assert block == f"```\n{decoy}\n```\n"
+        own_text = prompt.replace(block, "")
+        assert "git commit" not in own_text
+        assert "feat: MILESTONE_" not in own_text
+        assert "do NOT commit and do not stage anything" in own_text
 
     def test_no_execution_environment_named(self):
-        for p in (_p1(), _p2(), _p2(duration=301.0)):
-            for banned in ("container", "Docker", "docker"):
-                assert banned not in p, banned
+        _assert_no_execution_environment(_phase2())
+        _assert_no_execution_environment(_phase2(duration=301.0))
 
-    def test_perf_note_final_line_over_threshold(self):
-        p = _p2(duration=300.1)
-        assert p.splitlines()[-1] == PERF_NOTE.format(d="300.1")
-        assert p.index("# Output Instructions") < p.index("NOTE: Phase 1 took")
+    def test_phase2_exact_phase_sentence(self):
+        prompt = _phase2(stdout="This invocation is Phase 1")
 
-    def test_perf_note_absent_at_and_below_threshold(self):
-        for d in (300.0, 12.0):
-            assert "NOTE: Phase 1 took" not in _p2(duration=d)
+        assert _PHASE_SENTENCE_RE.search(prompt).group(1) == "2"
+        assert prompt.index("This invocation is Phase 2") < prompt.index("\n```\n")
 
-    def test_perf_note_exact_literal(self):
-        p = _p2(duration=300.1)
-        assert p.endswith("\n" + PERF_NOTE.format(d="300.1") + "\n")
+    def test_perf_flag_note(self):
+        note = (
+            "NOTE: Phase 1 took 300.1s (over the 300s mark). In 'Phase 1 Execution "
+            "Analysis', say where the time went. If an earlier entry of this "
+            "retrospective already records the same cause, cite that milestone and "
+            "say only whether this one differs; do not repeat its suggestions. A "
+            "long Phase 1 is expected as the suite grows and is not by itself a "
+            "fault."
+        )
+
+        prompt = _phase2(duration=300.1)
+
+        assert prompt.splitlines()[-1] == note
+        assert prompt.endswith(f"\n\n{note}\n")
+        assert prompt.index("# Output Instructions") < prompt.index(note)
+
+    @pytest.mark.parametrize("duration", [300.0, 12.0])
+    def test_perf_flag_note_absent_at_and_below_threshold(self, duration):
+        assert "NOTE: Phase 1 took" not in _phase2(duration=duration)

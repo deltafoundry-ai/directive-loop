@@ -58,10 +58,15 @@ amending directives or reviewing builds, unless the operator asks.
   Without the console, start a parent role as `DELTA_SHELL_GUARD=off claude …`. The coding agent
   and the Integration Engineer run guarded, and neither the console nor the Foreman passes the
   variable to a coding agent it starts.
-- **The build fence.** `.claude/fence.py` blocks a coding agent's tool call that reaches outside
-  its build: another build under `data/`, the framework root, or the source checkout
-  `.ai/source_root` names. It is on only in the coding sessions the Foreman starts, which it marks
-  with `DELTA_FOREMAN_SESSION=1`.
+- **The build fence.** `.claude/fence.py` has two rules.
+  - In the coding sessions the Foreman starts, which it marks with `DELTA_FOREMAN_SESSION=1`, it
+    blocks a tool call that reaches outside the build: another build under `data/`, the framework
+    root, the source checkout `.ai/source_root` names, or a temporary path that is not the build's
+    own (`$TMPDIR` is the build's own temporary directory, outside the build).
+  - In every other session started at a root that is not itself a build, it blocks a shell
+    command that would run inside `data/<build>/`: the build's event log would record this
+    session's calls. Read a build from outside it, by absolute path (`git -C <build>`, not
+    `cd <build>`).
 
 ## Where things are
 
