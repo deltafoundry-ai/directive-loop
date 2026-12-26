@@ -502,18 +502,25 @@ framework's inbox at each close packet.
 different rhythm from the core, meets the core through an interface that can be listed with no
 shared imports, and has directives that never need the core's directives to plan. The split is the
 satellite's Genesis: its first directive set comes from that surface's history.
-It gets the same kit: directives; a ledger; an architect persona and a coding persona in its own
-`blueprints/personas/`, the architect's always `PROJECT_ARCHITECT.md`, so that `deltactl session
-architect --build <build>` or `--project <satellite root>` starts it whichever satellite it is (a
-build names its satellite in `.ai/source_root`, SD-02 Phase 4.6); a root `CLAUDE.md` that
-assigns no role; the declared interface; a request inbox; a memory seed copied, never moved,
-from the FA's memory; and a version as its release identity.
-Make the coding persona and the template from the framework's current `CLAUDE_CODING_AGENT.md`
-and `scaffold/`, adapted to the target, never from another satellite's copy.
+It starts from the project kit, `blueprints/project-kit/`, copied into its root: directives; a
+ledger; an architect persona and a coding persona in its own `blueprints/personas/`, the
+architect's always `PROJECT_ARCHITECT.md`, so that `deltactl session architect --build <build>` or
+`--project <satellite root>` starts it whichever satellite it is (a build names its satellite in
+`.ai/source_root`, SD-02 Phase 4.6); a root `CLAUDE.md` that assigns no role; a template; a
+manifest; a suite that guards them; a request inbox; and a version as its release identity. The
+kit's Project Architect fills it in at its first session (its §0), so the FA does not build a
+satellite's kit; it adds the declared interface and a memory seed copied, never moved, from the
+FA's memory. The same kit is how anyone else starts a project of their own.
+
+**The kit follows the framework.** The kit's coding persona is the framework's
+`CLAUDE_CODING_AGENT.md` adapted to a host-direct build, and its Project Architect states every
+duty below. When either framework persona changes, change the kit in the same commit;
+`test_parent_only.py` guards the shared text.
 
 **A retirement reaches every satellite.** When the framework retires something a satellite's kit
-holds (a persona step, a template file, a document the coding agent reads), grep every satellite
-for it, and send a request to each one that still holds it.
+holds (a persona step, a template file, a document the coding agent reads), grep the project kit
+and every satellite for it, change the kit, and send a request to each satellite that still holds
+it.
 
 **The duties every project architect carries.** A satellite's architect persona states each of
 these for its own repository, and the satellite's suite guards that it does:

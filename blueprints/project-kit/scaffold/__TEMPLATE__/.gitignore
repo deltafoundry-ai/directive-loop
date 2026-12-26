@@ -1,0 +1,10 @@
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.venv/
+.env
+.delta/
+
+# The Foreman's run logs and Claude Code's hook output: the build's own streams only. Fixtures
+# under tests/fixtures/ that hold a .claude/ directory stay tracked.
+/.claude/

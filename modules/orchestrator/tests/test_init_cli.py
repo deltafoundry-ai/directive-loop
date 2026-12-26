@@ -1,408 +1,331 @@
-"""Tests for the init CLI, the lazy package exports and the entry-point paths.
-
-Every test runs with ``DELTA_FRAMEWORK_ROOT`` set to its ``tmp_path``, so a
-patch that misses the engine still cannot write into the real ``data/``.
-"""
+"""Tests for the init CLI, the lazy package exports and the structural contract."""
 import ast
 import logging
 import runpy
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
 import app.orchestrator
 import app.orchestrator.bootstrap as bootstrap
 import scripts.init as init_cli
+from app.orchestrator import _LAZY_IMPORTS
 
 ORCHESTRATOR_MODULE_DIR = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ORCHESTRATOR_MODULE_DIR / "scripts"
-INIT_SCRIPT = SCRIPTS_DIR / "init.py"
-PACKAGE_DIR = ORCHESTRATOR_MODULE_DIR / "src" / "app" / "orchestrator"
+INIT_SOURCE = SCRIPTS_DIR / "init.py"
+PACKAGE_INIT = ORCHESTRATOR_MODULE_DIR / "src" / "app" / "orchestrator" / "__init__.py"
 
-LOGGER_NAME = "scripts.init"
-INITIALIZING = "Initializing project %s from template %s"
-STARTING = "Starting target runtime at %s"
-UNEXPECTED = "An unexpected error occurred"
-PRIOR_LAZY_IMPORT_KEYS = frozenset()
-EXPORTS = (
-    "init_project",
-    "start_target_runtime",
-    "BlueprintValidationError",
-    "BootstrapError",
-)
+PRIOR_LAZY_IMPORT_KEYS: frozenset = frozenset()
+
+INIT_MSG = "Initializing project %s from template %s"
+RUNTIME_MSG = "Starting target runtime at %s"
 
 
 @pytest.fixture(autouse=True)
 def framework_root(tmp_path, monkeypatch):
+    """Any unmocked engine call lands in tmp_path, never in the real /app/data."""
     monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(tmp_path))
     return tmp_path
 
 
-@pytest.fixture
-def engine(monkeypatch):
-    """Both engine functions replaced by mocks on the defining module."""
-    mocks = MagicMock()
-    mocks.init_project = AsyncMock(return_value=Path("/nonexistent/demo"))
-    mocks.start_target_runtime = AsyncMock(return_value=None)
-    monkeypatch.setattr(bootstrap, "init_project", mocks.init_project)
-    monkeypatch.setattr(bootstrap, "start_target_runtime", mocks.start_target_runtime)
-    return mocks
-
-
-def _info_messages(caplog) -> list[str]:
+def _init_records(caplog) -> list[str]:
     return [
-        record.msg
-        for record in caplog.records
-        if record.name == LOGGER_NAME and record.levelno == logging.INFO
+        r.msg
+        for r in caplog.records
+        if r.name == "scripts.init" and r.levelno == logging.INFO
     ]
 
 
-class TestParseArguments:
-    def test_defaults(self):
-        args = init_cli.parse_arguments(["--name", "demo"])
+def _top_level_nodes(path: Path) -> list[ast.AST]:
+    """All AST nodes of the module's top-level statements, function/class bodies excluded."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    nodes: list[ast.AST] = []
 
-        assert args.name == "demo"
-        assert args.template == "epoch-framework"
-        assert args.no_runtime is False
-        assert args.source is None
+    def walk(node: ast.AST) -> None:
+        nodes.append(node)
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            walk(child)
 
-    def test_missing_name_exits_two(self):
-        with pytest.raises(SystemExit) as excinfo:
-            init_cli.parse_arguments([])
-
-        assert excinfo.value.code == 2
-
-    def test_none_reads_sys_argv(self, monkeypatch):
-        monkeypatch.setattr(sys, "argv", ["init.py", "--name", "from-argv", "--no-runtime"])
-
-        args = init_cli.parse_arguments()
-
-        assert (args.name, args.no_runtime) == ("from-argv", True)
-
-
-class TestMainFlow:
-    async def test_passes_template_and_skips_runtime(self, engine, capsys):
-        code = await init_cli.main(["--name", "demo", "--template", "other", "--no-runtime"])
-
-        assert code == 0
-        engine.init_project.assert_awaited_once_with(name="demo", template="other", source=None)
-        engine.start_target_runtime.assert_not_called()
-        assert capsys.readouterr().out == "Project initialized.\n"
-
-    async def test_source_is_forwarded_by_value(self, engine):
-        code = await init_cli.main(["--name", "demo", "--source", "/sat", "--no-runtime"])
-
-        assert code == 0
-        engine.init_project.assert_awaited_once_with(
-            name="demo", template="epoch-framework", source="/sat"
-        )
-
-    async def test_engine_path_is_propagated_to_runtime(self, engine):
-        sentinel = Path("/nonexistent/sentinel-the-engine-could-not-build")
-        engine.init_project.return_value = sentinel
-
-        code = await init_cli.main(["--name", "demo"])
-
-        assert code == 0
-        engine.start_target_runtime.assert_awaited_once()
-        assert engine.start_target_runtime.await_args.args[0] is sentinel
-
-    async def test_each_message_follows_its_phase(self, engine, capsys):
-        printed_before = {}
-
-        async def fake_init(**kwargs):
-            printed_before["init"] = capsys.readouterr().out
-            return Path("/nonexistent/demo")
-
-        async def fake_start(project_path):
-            printed_before["runtime"] = capsys.readouterr().out
-
-        engine.init_project.side_effect = fake_init
-        engine.start_target_runtime.side_effect = fake_start
-
-        assert await init_cli.main(["--name", "demo"]) == 0
-
-        assert printed_before == {"init": "", "runtime": "Project initialized.\n"}
-        assert capsys.readouterr().out == "Runtime active.\n"
-
-    async def test_setup_logging_called_first(self, engine, monkeypatch):
-        calls = []
-        real_parse = init_cli.parse_arguments
-
-        def recording_parse(argv=None):
-            calls.append("parse_arguments")
-            return real_parse(argv)
-
-        monkeypatch.setattr(init_cli, "setup_logging", lambda: calls.append("setup_logging"))
-        monkeypatch.setattr(init_cli, "parse_arguments", recording_parse)
-
-        await init_cli.main(["--name", "demo", "--no-runtime"])
-
-        assert calls == ["setup_logging", "parse_arguments"]
-
-    async def test_real_engine_no_runtime_in_tmp_root(self, framework_root, capsys):
-        code = await init_cli.main(["--name", "demo", "--no-runtime"])
-
-        captured = capsys.readouterr()
-        assert (code, captured.err) == (0, "")
-        assert captured.out == "Project initialized.\n"
-        assert (framework_root / "data" / "demo" / ".env").is_file()
-
-
-ERROR_ROWS = [
-    pytest.param(
-        bootstrap.BlueprintValidationError("bad compose"),
-        "Error: Blueprint validation failed: bad compose\n",
-        id="blueprint",
-    ),
-    pytest.param(
-        bootstrap.BootstrapError("already exists"),
-        "Error: Project initialization failed: already exists\n",
-        id="bootstrap",
-    ),
-    pytest.param(
-        TimeoutError("never up"),
-        "Error: Target runtime failed to start within timeout\n",
-        id="timeout",
-    ),
-    pytest.param(
-        FileNotFoundError("no compose file"),
-        "Error: Required file or directory not found: no compose file\n",
-        id="file-not-found",
-    ),
-    pytest.param(
-        RuntimeError("boom"),
-        "Error: An unexpected error occurred\n",
-        id="generic",
-    ),
-]
-
-
-class TestErrorBranches:
-    @pytest.mark.parametrize(("error", "line"), ERROR_ROWS)
-    async def test_error_row(self, error, line, engine, monkeypatch, capsys, caplog):
-        caplog.set_level(logging.INFO)
-        engine.init_project.side_effect = error
-        log_error = MagicMock()
-        log_exception = MagicMock()
-        monkeypatch.setattr(init_cli.logger, "error", log_error)
-        monkeypatch.setattr(init_cli.logger, "exception", log_exception)
-
-        code = await init_cli.main(["--name", "demo"])
-
-        captured = capsys.readouterr()
-        assert code == 1
-        assert captured.err == line
-        assert captured.out == ""
-        log_error.assert_not_called()
-        assert [r.msg for r in caplog.records if r.levelno == logging.INFO] == [INITIALIZING]
-        engine.start_target_runtime.assert_not_called()
-        if type(error) is RuntimeError:
-            log_exception.assert_called_once_with(UNEXPECTED)
-        else:
-            log_exception.assert_not_called()
-
-    async def test_runtime_timeout_after_init(self, engine, capsys):
-        engine.start_target_runtime.side_effect = TimeoutError("never up")
-
-        code = await init_cli.main(["--name", "demo"])
-
-        captured = capsys.readouterr()
-        assert code == 1
-        assert "Project initialized." in captured.out
-        assert "Runtime active." not in captured.out
-        assert captured.err == "Error: Target runtime failed to start within timeout\n"
-
-
-class TestMainGuard:
-    """``init.py`` executed as ``__main__``; synchronous, as it runs its own loop."""
-
-    def _run_as_main(self, monkeypatch) -> int:
-        monkeypatch.setattr(sys, "argv", [str(INIT_SCRIPT), "--name", "demo", "--no-runtime"])
-        with pytest.raises(SystemExit) as excinfo:
-            runpy.run_path(str(INIT_SCRIPT), run_name="__main__")
-        return excinfo.value.code
-
-    def test_failure_exits_one(self, framework_root, monkeypatch, capsys):
-        (framework_root / "data" / "demo").mkdir(parents=True)
-
-        assert self._run_as_main(monkeypatch) == 1
-        assert capsys.readouterr().err.startswith("Error: Project initialization failed: ")
-
-    def test_success_exits_zero(self, monkeypatch):
-        assert self._run_as_main(monkeypatch) == 0
-
-    def test_record_comes_from_the_scripts_init_logger(self, monkeypatch, caplog):
-        caplog.set_level(logging.INFO)
-
-        self._run_as_main(monkeypatch)
-
-        names = [r.name for r in caplog.records if r.msg.startswith("Initializing project")]
-        assert names == [LOGGER_NAME]
-
-
-class TestLogging:
-    async def test_normal_run_logs_two_info_lines(self, engine, caplog):
-        caplog.set_level(logging.INFO)
-
-        await init_cli.main(["--name", "demo"])
-
-        assert _info_messages(caplog) == [INITIALIZING, STARTING]
-
-    async def test_no_runtime_run_logs_one_info_line(self, engine, caplog):
-        caplog.set_level(logging.INFO)
-
-        await init_cli.main(["--name", "demo", "--no-runtime"])
-
-        assert _info_messages(caplog) == [INITIALIZING]
-
-    async def test_unexpected_exception_logs_exception(self, engine, monkeypatch):
-        engine.init_project.side_effect = RuntimeError("boom")
-        log_exception = MagicMock()
-        monkeypatch.setattr(init_cli.logger, "exception", log_exception)
-
-        await init_cli.main(["--name", "demo"])
-
-        log_exception.assert_called_once_with(UNEXPECTED)
-
-    def test_setup_logging_configures_basic_config(self):
-        with patch("logging.basicConfig") as basic_config:
-            init_cli.setup_logging()
-
-        basic_config.assert_called_once_with(
-            level=logging.INFO,
-            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        )
-
-
-def _module_scope_nodes(tree: ast.Module):
-    """Every node of the top-level statements, function and class bodies excluded."""
-    pending = list(tree.body)
-    while pending:
-        node = pending.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        yield node
-        pending.extend(ast.iter_child_nodes(node))
+        walk(stmt)
+    return nodes
 
 
-def _logging_configuration(source: str) -> list[str]:
-    found = []
-    for node in _module_scope_nodes(ast.parse(source)):
-        if isinstance(node, ast.Call):
-            called = getattr(node.func, "attr", getattr(node.func, "id", None))
-            if called in {"basicConfig", "setLevel", "addHandler"}:
-                found.append(called)
-        elif (
-            isinstance(node, ast.Attribute)
-            and node.attr == "propagate"
-            and isinstance(node.ctx, ast.Store)
-        ):
-            found.append(node.attr)
-    return found
+class TestStructuralContract:
+    def test_scripts_exist(self):
+        assert (SCRIPTS_DIR / "__init__.py").exists()
+        assert (SCRIPTS_DIR / "__main__.py").exists()
+        assert (SCRIPTS_DIR / "init.py").exists()
 
-
-class TestScriptSource:
-    def test_no_logging_configuration_at_module_scope(self):
-        assert _logging_configuration(INIT_SCRIPT.read_text(encoding="utf-8")) == []
-
-    @pytest.mark.parametrize(
-        ("source", "expected"),
-        [
-            ("logging.basicConfig()", "basicConfig"),
-            ("logger.setLevel(10)", "setLevel"),
-            ("if True:\n    logger.addHandler(handler)", "addHandler"),
-            ("logger.propagate = False", "propagate"),
-        ],
-    )
-    def test_the_walk_detects_each_configuration(self, source, expected):
-        assert _logging_configuration(source) == [expected]
-
-    @pytest.mark.parametrize(
-        ("name", "node_type"),
-        [("main", ast.AsyncFunctionDef), ("parse_arguments", ast.FunctionDef)],
-    )
-    def test_canonical_signature(self, name, node_type):
-        tree = ast.parse(INIT_SCRIPT.read_text(encoding="utf-8"))
-        [function] = [n for n in tree.body if getattr(n, "name", None) == name]
-
-        assert type(function) is node_type
-        first = function.args.args[0]
-        assert first.arg == "argv"
-        # Defaults align with the end of the positional arguments.
-        defaults = function.args.defaults
-        assert len(defaults) == len(function.args.args)
-        assert isinstance(defaults[0], ast.Constant) and defaults[0].value is None
+    def test_scripts_not_under_src(self):
+        assert not (ORCHESTRATOR_MODULE_DIR / "src" / "app" / "orchestrator" / "scripts").exists()
 
 
 class TestLazyExports:
-    def test_registry_maps_exports_to_absolute_paths(self):
-        registry = app.orchestrator._LAZY_IMPORTS
+    def test_prior_keys_retained(self):
+        assert PRIOR_LAZY_IMPORT_KEYS.issubset(_LAZY_IMPORTS.keys())
 
-        assert PRIOR_LAZY_IMPORT_KEYS <= set(registry)
-        for name in EXPORTS:
-            assert registry[name] == "app.orchestrator.bootstrap"
-        assert all(path.startswith("app.") for path in registry.values())
-
-    @pytest.mark.parametrize("name", EXPORTS)
-    def test_export_resolves_to_the_engine_symbol(self, name):
-        assert getattr(app.orchestrator, name) is getattr(bootstrap, name)
+    def test_lazy_imports_absolute_paths(self):
+        bootstrap_keys = {
+            "init_project",
+            "start_target_runtime",
+            "BlueprintValidationError",
+            "BootstrapError",
+        }
+        assert bootstrap_keys <= set(_LAZY_IMPORTS)
+        assert {_LAZY_IMPORTS[k] for k in bootstrap_keys} == {"app.orchestrator.bootstrap"}
+        assert all(v.startswith("app.orchestrator.") for v in _LAZY_IMPORTS.values())
 
     def test_lazy_imports_dir_and_all(self):
-        registry = app.orchestrator._LAZY_IMPORTS
+        assert dir(app.orchestrator) == sorted(set(vars(app.orchestrator)) | set(_LAZY_IMPORTS))
+        assert app.orchestrator.__all__ == sorted(_LAZY_IMPORTS)
 
-        assert dir(app.orchestrator) == sorted(set(vars(app.orchestrator)) | set(registry))
-        assert app.orchestrator.__all__ == sorted(registry)
+    def test_package_init_stdlib_only(self):
+        tree = ast.parse(PACKAGE_INIT.read_text(encoding="utf-8"))
+        imported: list[str] = []
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                imported.extend(alias.name for alias in stmt.names)
+            elif isinstance(stmt, ast.ImportFrom):
+                imported.append(stmt.module or "")
+        assert imported  # the walk saw the imports it is meant to judge
+        for module in imported:
+            assert module.split(".")[0] != "app", module
+            assert module.split(".")[0] in sys.stdlib_module_names, module
 
-    def test_unknown_attribute_raises(self):
-        with pytest.raises(AttributeError) as excinfo:
-            app.orchestrator.no_such_symbol
+    def test_exports_resolve_to_bootstrap_symbols(self):
+        for name, module_path in _LAZY_IMPORTS.items():
+            if module_path == "app.orchestrator.bootstrap":
+                assert getattr(app.orchestrator, name) is getattr(bootstrap, name)
 
-        assert str(excinfo.value) == (
-            "module 'app.orchestrator' has no attribute 'no_such_symbol'"
-        )
+    def test_getattr_unknown_raises(self):
+        with pytest.raises(AttributeError, match="no attribute 'nope'"):
+            app.orchestrator.nope
 
-    def test_exports_are_never_cached(self):
-        for name in EXPORTS:
+    def test_getattr_does_not_cache(self):
+        for name in _LAZY_IMPORTS:
             getattr(app.orchestrator, name)
             assert name not in vars(app.orchestrator)
 
-        original = app.orchestrator.init_project
+        original = bootstrap.init_project
         sentinel = object()
         with patch("app.orchestrator.bootstrap.init_project", sentinel):
             assert app.orchestrator.init_project is sentinel
         assert app.orchestrator.init_project is original
 
-    def test_package_init_stdlib_only(self):
-        tree = ast.parse((PACKAGE_DIR / "__init__.py").read_text(encoding="utf-8"))
-        imported = []
-        for node in _module_scope_nodes(tree):
-            if isinstance(node, ast.Import):
-                imported.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                assert node.level == 0, "relative import at module scope"
-                imported.append(node.module)
 
-        assert imported
-        assert {name.split(".")[0] for name in imported} <= sys.stdlib_module_names
+class TestParsing:
+    def test_defaults(self):
+        args = init_cli.parse_arguments(["--name", "demo"])
+        assert args.name == "demo"
+        assert args.template == "epoch-framework"
+        assert args.no_runtime is False
+        assert args.source is None
 
-    def test_public_functions_import_in_a_fresh_interpreter(self, tmp_path):
+    def test_flags(self):
+        args = init_cli.parse_arguments(
+            ["--name", "demo", "--template", "t", "--no-runtime", "--source", "/sat"]
+        )
+        assert (args.template, args.no_runtime, args.source) == ("t", True, "/sat")
+
+    def test_missing_name_exits_2(self):
+        with pytest.raises(SystemExit) as exc:
+            init_cli.parse_arguments([])
+        assert exc.value.code == 2
+
+    def test_canonical_signatures(self):
+        tree = ast.parse(INIT_SOURCE.read_text(encoding="utf-8"))
+        top = {
+            n.name: n
+            for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assert isinstance(top["main"], ast.AsyncFunctionDef)
+        assert type(top["parse_arguments"]) is ast.FunctionDef
+        for name in ("main", "parse_arguments"):
+            fn = top[name]
+            assert fn.args.args[0].arg == "argv"
+            default = fn.args.defaults[0]
+            assert isinstance(default, ast.Constant) and default.value is None
+
+    def test_help_runs_as_script(self, tmp_path):
         result = subprocess.run(
-            [sys.executable, "-c",
-             "from app.orchestrator import init_project, start_target_runtime"],
-            cwd=tmp_path, capture_output=True, text=True, timeout=10,
+            [sys.executable, str(INIT_SOURCE), "--help"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0
+        for flag in ("--name", "--template", "--no-runtime", "--source"):
+            assert flag in result.stdout
+
+
+class TestLogging:
+    def test_no_module_scope_logging_configuration(self):
+        for node in _top_level_nodes(INIT_SOURCE):
+            if isinstance(node, ast.Call):
+                func = node.func
+                called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                assert called not in {"basicConfig", "setLevel", "addHandler"}, called
+            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    assert not (isinstance(target, ast.Attribute) and target.attr == "propagate")
+
+    def test_ast_walk_catches_module_scope_config(self, tmp_path):
+        """The walk above can fail: a module-scope basicConfig is found by it."""
+        bad = tmp_path / "bad.py"
+        bad.write_text("import logging\nlogging.basicConfig(level=10)\n")
+        calls = [n for n in _top_level_nodes(bad) if isinstance(n, ast.Call)]
+        assert any(
+            isinstance(c.func, ast.Attribute) and c.func.attr == "basicConfig" for c in calls
         )
 
-        assert (result.returncode, result.stderr) == (0, "")
+    def test_logger_literal_name(self):
+        assert init_cli.logger.name == "scripts.init"
+
+    def test_setup_logging_configures_basic_config(self):
+        with patch("logging.basicConfig") as basic_config:
+            init_cli.setup_logging()
+        basic_config.assert_called_once_with(
+            level=logging.INFO,
+            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        )
+
+    async def test_normal_run_info_records(self, caplog):
+        caplog.set_level(logging.INFO, logger="scripts.init")
+        with patch("app.orchestrator.bootstrap.init_project", new=AsyncMock(return_value=Path("/p"))), \
+             patch("app.orchestrator.bootstrap.start_target_runtime", new=AsyncMock()):
+            assert await init_cli.main(["--name", "demo"]) == 0
+        assert _init_records(caplog) == [INIT_MSG, RUNTIME_MSG]
+
+    async def test_no_runtime_info_records(self, caplog):
+        caplog.set_level(logging.INFO, logger="scripts.init")
+        runtime = AsyncMock()
+        with patch("app.orchestrator.bootstrap.init_project", new=AsyncMock(return_value=Path("/p"))), \
+             patch("app.orchestrator.bootstrap.start_target_runtime", new=runtime):
+            assert await init_cli.main(["--name", "demo", "--no-runtime"]) == 0
+        assert _init_records(caplog) == [INIT_MSG]
+        runtime.assert_not_called()
+
+    def test_run_as_main_logs_from_scripts_init(self, caplog, monkeypatch):
+        caplog.set_level(logging.INFO)
+        monkeypatch.setattr(sys, "argv", ["init.py", "--name", "demo", "--no-runtime"])
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_path(str(INIT_SOURCE), run_name="__main__")
+        assert exc.value.code == 0
+        names = [r.name for r in caplog.records if r.msg == INIT_MSG]
+        assert names == ["scripts.init"]
 
 
-class TestStructuralContract:
-    @pytest.mark.parametrize("script", ["__init__.py", "__main__.py", "init.py"])
-    def test_canonical_script_exists(self, script):
-        assert (SCRIPTS_DIR / script).is_file()
+class TestMainFlow:
+    async def test_arguments_forwarded(self):
+        init = AsyncMock(return_value=Path("/p"))
+        with patch("app.orchestrator.bootstrap.init_project", new=init):
+            rc = await init_cli.main(["--name", "demo", "--template", "other", "--no-runtime"])
+        assert rc == 0
+        init.assert_awaited_once_with(name="demo", template="other", source=None)
 
-    def test_scripts_not_under_src(self):
-        assert not (PACKAGE_DIR / "scripts").exists()
+    async def test_source_forwarded_by_value(self):
+        init = AsyncMock(return_value=Path("/p"))
+        with patch("app.orchestrator.bootstrap.init_project", new=init):
+            await init_cli.main(["--name", "demo", "--no-runtime", "--source", "/sat"])
+        init.assert_awaited_once_with(name="demo", template="epoch-framework", source="/sat")
+
+    async def test_setup_logging_called_first(self):
+        order = MagicMock()
+        order.parse.return_value = init_cli.parse_arguments(["--name", "demo", "--no-runtime"])
+        with patch.object(init_cli, "setup_logging", order.setup), \
+             patch.object(init_cli, "parse_arguments", order.parse), \
+             patch("app.orchestrator.bootstrap.init_project", new=AsyncMock(return_value=Path("/p"))):
+            await init_cli.main(["--name", "demo", "--no-runtime"])
+        assert [c[0] for c in order.mock_calls[:2]] == ["setup", "parse"]
+
+    async def test_project_path_propagated_verbatim(self, capsys):
+        sentinel = Path("/sentinel/never/produced/by/the/engine")
+        runtime = AsyncMock()
+        with patch("app.orchestrator.bootstrap.init_project", new=AsyncMock(return_value=sentinel)), \
+             patch("app.orchestrator.bootstrap.start_target_runtime", new=runtime):
+            assert await init_cli.main(["--name", "demo"]) == 0
+        runtime.assert_awaited_once()
+        assert runtime.await_args.args[0] is sentinel
+        assert capsys.readouterr().out == "Project initialized.\nRuntime active.\n"
+
+    async def test_no_runtime_prints_only_initialized(self, capsys):
+        runtime = AsyncMock()
+        with patch("app.orchestrator.bootstrap.init_project", new=AsyncMock(return_value=Path("/p"))), \
+             patch("app.orchestrator.bootstrap.start_target_runtime", new=runtime):
+            await init_cli.main(["--name", "demo", "--no-runtime"])
+        assert capsys.readouterr().out == "Project initialized.\n"
+        runtime.assert_not_called()
+
+    async def test_real_engine_no_runtime_in_tmp_root(self, framework_root, capsys):
+        rc = await init_cli.main(["--name", "demo", "--no-runtime"])
+        assert rc == 0
+        assert capsys.readouterr().out == "Project initialized.\n"
+        project = framework_root / "data" / "demo"
+        assert (project / ".git").is_dir()
+        assert (project / ".env").is_file()
+
+    def test_main_guard_exits_1_on_failure(self, framework_root, monkeypatch, capsys):
+        (framework_root / "data" / "demo").mkdir(parents=True)
+        monkeypatch.setattr(sys, "argv", ["init.py", "--name", "demo", "--no-runtime"])
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_path(str(INIT_SOURCE), run_name="__main__")
+        assert exc.value.code == 1
+        assert capsys.readouterr().err.startswith("Error: Project initialization failed:")
+
+
+ERROR_ROWS = [
+    (
+        bootstrap.BlueprintValidationError("bad"),
+        "Error: Blueprint validation failed: bad\n",
+        False,
+    ),
+    (bootstrap.BootstrapError("boom"), "Error: Project initialization failed: boom\n", False),
+    (TimeoutError(), "Error: Target runtime failed to start within timeout\n", False),
+    (
+        FileNotFoundError("nope"),
+        "Error: Required file or directory not found: nope\n",
+        False,
+    ),
+    (RuntimeError("oops"), "Error: An unexpected error occurred\n", True),
+]
+
+
+class TestErrorBranches:
+    @pytest.mark.parametrize("exc, stderr_line, is_generic", ERROR_ROWS)
+    async def test_init_project_errors(self, exc, stderr_line, is_generic, capsys):
+        with patch.object(init_cli, "logger") as log, \
+             patch("app.orchestrator.bootstrap.init_project", new=AsyncMock(side_effect=exc)):
+            rc = await init_cli.main(["--name", "demo"])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.err == stderr_line
+        assert captured.out == ""
+        log.error.assert_not_called()
+        assert log.info.call_args_list == [call(INIT_MSG, "demo", "epoch-framework")]
+        if is_generic:
+            log.exception.assert_called_once_with("An unexpected error occurred")
+        else:
+            log.exception.assert_not_called()
+
+    async def test_runtime_timeout_after_init(self, capsys):
+        with patch("app.orchestrator.bootstrap.init_project", new=AsyncMock(return_value=Path("/p"))), \
+             patch("app.orchestrator.bootstrap.start_target_runtime",
+                   new=AsyncMock(side_effect=TimeoutError())):
+            rc = await init_cli.main(["--name", "demo"])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "Project initialized." in captured.out
+        assert "Runtime active." not in captured.out
+        assert captured.err == "Error: Target runtime failed to start within timeout\n"

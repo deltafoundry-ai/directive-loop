@@ -18,8 +18,10 @@ command that names a path, followed through `cd`.
 
 In any other session whose root is not itself a build (`<root>/data/<name>`),
 the fence refuses a Bash call that would run in, or leave the shell in, a
-directory under `<root>/data/<name>/`: a shell inside a build writes the
-session's tool calls into that build's event log. Reading a build by absolute
+directory under `<root>/data/<name>/`, or under any other `data/<name>/` whose
+`.ai/source_root` names the session's root (a project's build, made in a
+framework checkout's `data/`): a shell inside a build writes the session's
+tool calls into that build's event log. Reading a build by absolute
 path stays allowed. A session whose root is a build, such as the Integration
 Engineer's, is not checked.
 
@@ -214,6 +216,24 @@ def check(tool_name: str, tool_input: dict, cwd: str, build: str) -> str | None:
     return None
 
 
+def project_build(directory: str, root: str) -> str | None:
+    """The build of the project at ``root`` that ``directory`` lies in: the ``data/<name>``
+    directory at or above it whose ``.ai/source_root`` names ``root``. None for any other."""
+    path = directory
+    while True:
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        if os.path.basename(parent) == "data":
+            try:
+                source = (Path(path) / _SOURCE_RECORD).read_text(encoding="utf-8").strip()
+            except OSError:
+                source = ""
+            if source and os.path.normpath(source) == root:
+                return path
+        path = parent
+
+
 def shell_check(tool_name: str, tool_input: dict, cwd: str, root: str) -> str | None:
     """The denial for a Bash call, in a session at ``root``, that runs a shell inside a build."""
     root = os.path.normpath(root)
@@ -232,6 +252,9 @@ def shell_check(tool_name: str, tool_input: dict, cwd: str, root: str) -> str | 
     for directory in dirs:
         if _within(directory, data) and directory != data:
             build = os.path.join(data, os.path.relpath(directory, data).split(os.sep)[0])
+            return SHELL_DENIAL.format(path=directory, build=build)
+        build = project_build(directory, root)
+        if build is not None:
             return SHELL_DENIAL.format(path=directory, build=build)
     return None
 

@@ -307,6 +307,9 @@ Techniques that have found real defects the gates missed. Use them as a checklis
 - **Planner rules do not carry.** A rule addressed to the planner ("MUST NOT render X as an AC")
   does not carry; recommend a literal or a plan-time detector instead.
 - **Never overwrite a committed review report.** A second round gets a new file.
+- **Commit your report on the branch that is checked out,** in the repository you write it to.
+  Never create, switch or merge a branch: the architect's commits and the promotion follow yours
+  on the same branch.
 
 ## Sizing the Review (Both Modes)
 

@@ -1,0 +1,70 @@
+# __PROJECT__'s manifest: every path of this repository and of a build, classified for
+# `deltactl promote satellite` and `deltactl promote release`. Rules are checked in order and the
+# first match wins; a path no rule matches refuses the promotion. The Project Architect owns it;
+# tests/test_parent_only.py guards it.
+
+[satellite]
+threshold = "the gate PASS, or a FAIL the Operator accepted; the Mode 2 review read; the close packet committed; the ledger and the backlog with no open row"
+
+[[rule]]
+paths = ["tests/test_parent_only.py"]
+promote = "carry"
+source = "parent"
+publish = false
+reason = "Guards what no build writes (the personas, the template, this manifest). It reads unpublished paths, so a released tree that held it would fail its own suite."
+
+[[rule]]
+paths = ["tests/fixtures/**"]
+promote = "carry"
+source = "parent"
+publish = true
+reason = "The suite's inputs, seeded into each build from the template and written by no build."
+
+[[rule]]
+paths = ["__PACKAGE__/**", "tests/**"]
+promote = "drop"
+source = "build"
+publish = true
+reason = "The application and its suite, written by each build from the directive: a promotion replaces them, deletions included."
+
+[[rule]]
+paths = ["pyproject.toml"]
+promote = "drop"
+source = "build"
+publish = true
+reason = "The package as the directive prescribes it. Its version is the architect's: bump it here and in the template's pyproject.toml together, before deltactl init, because a build keeps the version its scaffolded tree holds and promotion takes the build's copy."
+
+[[rule]]
+paths = ["README.md", "LICENSE", "NOTICE", ".gitignore"]
+promote = "carry"
+source = "parent"
+publish = true
+reason = "The README, the licence and the ignore list are the architect's: a build holds only the template's placeholder README."
+
+[[rule]]
+paths = ["**/*.architect.md"]
+promote = "carry"
+source = "parent"
+publish = false
+reason = "The directive's history, which no build is planned from."
+
+[[rule]]
+paths = [".ai/_directives/**"]
+promote = "carry"
+source = "parent"
+publish = "plan"
+reason = "The directive, released as the promoted build's plan read it, so an amendment waits for the build that reproduces it."
+
+[[rule]]
+paths = ["scaffold/**"]
+promote = "carry"
+source = "parent"
+publish = true
+reason = "The template a build starts from, so that the released tree holds what a rebuild from its directive needs."
+
+[[rule]]
+paths = [".ai/**", "blueprints/**", "scripts/**", ".claude/**", ".delta/**", "CLAUDE.md", "hard-assets.toml"]
+promote = "carry"
+source = "parent"
+publish = false
+reason = "The working record and a build's run files: ledger, backlog, reports (each promoted build's records under .ai/reports/builds/ among them), personas, a build's gate script and hooks, the console's session file. Reports carry absolute paths, so none is published."

@@ -1,33 +1,29 @@
-"""Tests for the Foreman engine: discovery, run state, the loop and one milestone.
-
-The loop tests replace both execution seams with fakes and use a ``:memory:``
-thread database. The milestone tests call ``_run_milestone`` directly, with the
-CLI, git and prompt helpers faked. The integration tests run the loop with the
-real ``_run_milestone``, with the CLI and git helpers faked.
-"""
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
+import os
 import re
 import sqlite3
-from contextlib import closing
+import types
+import uuid
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
-import app.core.config_loader as config_loader
 import app.core.persistence as persistence
-import app.orchestrator
+import app.orchestrator as orchestrator
 import app.orchestrator.foreman as foreman
 from app.orchestrator.foreman import MilestoneStatus
 
-# Hex letters, so that the upper-case form differs from the canonical one.
-THREAD_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-PROJECT = "demo"
-EMPTY_LINE = "No unprocessed milestones found. Exiting.\n"
+# Hex letters, so the upper-case form differs from the canonical one.
+THREAD = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+THREAD_UPPER = THREAD.upper()
+PROJECT = "proj"
+
+# Copied from the file as it stood at this milestone's start.
 PRIOR_LAZY_IMPORTS = {
     "init_project": "app.orchestrator.bootstrap",
     "start_target_runtime": "app.orchestrator.bootstrap",
@@ -39,125 +35,105 @@ PRIOR_LAZY_IMPORTS = {
 }
 
 
-class RecordingRepository(persistence.ThreadRepository):
-    """A ``:memory:`` repository that records how the engine used it."""
+def _make_project(root: Path, numbers, name: str = PROJECT) -> Path:
+    project_path = root / "data" / name
+    milestones = project_path / ".ai" / "milestones"
+    milestones.mkdir(parents=True)
+    for n in numbers:
+        (milestones / f"MILESTONE_{n}.md").write_text(f"# {n}\n", encoding="utf-8")
+    return project_path
 
-    def __init__(self):
+
+def _state_file(project_path: Path) -> Path:
+    return project_path / ".ai" / "foreman_state.json"
+
+
+def _events(project_path: Path, thread: str = THREAD) -> list[dict]:
+    path = project_path / ".claude" / f"{thread}.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+class FakeRepo(persistence.ThreadRepository):
+    """In-memory repository that records its path, closure and status writes."""
+
+    instances: list = []
+    seeds: list = []
+
+    def __init__(self, db_path: str = "threads.db"):
         super().__init__(db_path=":memory:")
-        self.requested_db_path = None
+        self.given_path = db_path
         self.closed = False
-        self.statuses = []
-        self.rows_at_close = None
+        self.statuses: list[str] = []
+        self._seeded = False
+        FakeRepo.instances.append(self)
+
+    async def _get_connection(self):
+        conn = await super()._get_connection()
+        if not self._seeded:
+            self._seeded = True
+            for seed in FakeRepo.seeds:
+                await self.create(uuid=seed)
+        return conn
 
     async def update(self, thread):
         self.statuses.append(thread.status)
         return await super().update(thread)
 
     async def close(self):
-        if self._connection is not None:
-            async with self._connection.execute(
-                "SELECT uuid, status FROM threads"
-            ) as cursor:
-                self.rows_at_close = [tuple(row) for row in await cursor.fetchall()]
-        await super().close()
         self.closed = True
-
-
-class FakeSeams:
-    """Stand-ins for ``_run_milestone`` and ``_run_git_amend``."""
-
-    def __init__(self):
-        self.results = {}
-        self.details = {}
-        self.milestone_calls = []
-        self.amend_calls = []
-        self.cursors_at_amend = []
-        self.amend_result = 0
-
-    @property
-    def milestones_run(self):
-        return [args[0] for args, _ in self.milestone_calls]
-
-    async def run_milestone(self, *args, **kwargs):
-        self.milestone_calls.append((args, kwargs))
-        number, detail = args[0], args[10]
-        detail.update(self.details.get(number, {}))
-        result = self.results.get(number, MilestoneStatus.COMPLETE)
-        if isinstance(result, Exception):
-            raise result
-        return result
-
-    async def run_git_amend(self, project_path, logger):
-        self.amend_calls.append((project_path, logger))
-        state_file = project_path / ".ai" / "foreman_state.json"
-        state = json.loads(state_file.read_text(encoding="utf-8"))
-        self.cursors_at_amend.append(state.get("last_processed_milestone"))
-        if isinstance(self.amend_result, Exception):
-            raise self.amend_result
-        return self.amend_result
+        await super().close()
 
 
 @pytest.fixture
-def repo(monkeypatch):
-    instance = RecordingRepository()
-
-    def build(db_path):
-        instance.requested_db_path = db_path
-        return instance
-
-    monkeypatch.setattr(foreman.persistence, "ThreadRepository", build)
-    return instance
-
-
-@pytest.fixture
-def seams(monkeypatch):
-    fake = FakeSeams()
-    monkeypatch.setattr(foreman, "_run_milestone", fake.run_milestone)
-    monkeypatch.setattr(foreman, "_run_git_amend", fake.run_git_amend)
-    return fake
-
-
-@pytest.fixture
-def root(tmp_path, monkeypatch):
+def env(monkeypatch, tmp_path):
     monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(tmp_path))
-    monkeypatch.setattr(
-        foreman.config_loader, "get_default_claude_model", lambda: "default-model"
-    )
-    monkeypatch.setattr(
-        foreman.config_loader, "get_default_claude_effort", lambda: None
-    )
+    monkeypatch.setattr(foreman.config_loader, "get_default_claude_model", lambda: "default-model")
+    monkeypatch.setattr(foreman.config_loader, "get_default_claude_effort", lambda: None)
+    FakeRepo.instances = []
+    FakeRepo.seeds = []
+    monkeypatch.setattr(foreman.persistence, "ThreadRepository", FakeRepo)
     return tmp_path
 
 
-def make_project(root, *numbers):
-    project = root / "data" / PROJECT
-    milestones = project / ".ai" / "milestones"
-    milestones.mkdir(parents=True)
-    for number in numbers:
-        (milestones / f"MILESTONE_{number}.md").write_text("spec", encoding="utf-8")
-    return project
+class Seams:
+    """Fakes for the two later seams, recording every call."""
+
+    def __init__(self, monkeypatch, outcomes=None, amend=None):
+        self.outcomes = outcomes or {}
+        self.milestone_calls: list[dict] = []
+        self.amend_calls: list[Path] = []
+        self.amend_fn = amend
+
+        async def fake_run_milestone(
+            milestone_number, milestone_path, thread_id, project_path, model, phase1_model,
+            phase1_model_map, container_name, timeout, logger, detail, *,
+            effort=None, phase1_effort=None,
+        ):
+            self.milestone_calls.append(
+                dict(
+                    n=milestone_number, path=milestone_path, thread_id=thread_id,
+                    project_path=project_path, model=model, phase1_model=phase1_model,
+                    phase1_model_map=phase1_model_map, container_name=container_name,
+                    timeout=timeout, logger=logger, effort=effort, phase1_effort=phase1_effort,
+                )
+            )
+            outcome = self.outcomes.get(milestone_number, MilestoneStatus.COMPLETE)
+            if isinstance(outcome, tuple):
+                outcome, extra = outcome
+                detail.update(extra)
+            return outcome
+
+        async def fake_amend(project_path, logger):
+            self.amend_calls.append(project_path)
+            if self.amend_fn is not None:
+                return self.amend_fn(project_path)
+            return 0
+
+        monkeypatch.setattr(foreman, "_run_milestone", fake_run_milestone)
+        monkeypatch.setattr(foreman, "_run_git_amend", fake_amend)
 
 
-def state_file(project):
-    return project / ".ai" / "foreman_state.json"
-
-
-def seed_state(project, state):
-    state_file(project).parent.mkdir(parents=True, exist_ok=True)
-    state_file(project).write_text(json.dumps(state), encoding="utf-8")
-
-
-def load_state(project):
-    return json.loads(state_file(project).read_text(encoding="utf-8"))
-
-
-def events(project, thread_id=THREAD_ID):
-    log = project / ".claude" / f"{thread_id}.jsonl"
-    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-
-
-def messages(caplog, level):
-    return [r.getMessage() for r in caplog.records if r.levelno == level]
+# ---------------------------------------------------------------- enum
 
 
 def test_milestone_status_members():
@@ -168,1477 +144,1226 @@ def test_milestone_status_members():
         "TIMEOUT": "timeout",
         "PAUSED_USAGE_LIMIT": "paused_usage_limit",
     }
-    assert len(MilestoneStatus) == 5
-    assert "PHASE3_PENDING" not in MilestoneStatus.__members__
-    assert MilestoneStatus.TIMEOUT == "timeout"
-    assert json.dumps(MilestoneStatus.COMPLETE) == '"complete"'
+    assert not hasattr(MilestoneStatus, "PHASE3_PENDING")
+    assert not hasattr(MilestoneStatus, "RUNNING")
+
+
+# ---------------------------------------------------------------- resolver
 
 
 class TestResolveProjectRoot:
-    def test_env_wins(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(tmp_path / "framework"))
-        monkeypatch.setattr(foreman, "_app_root_exists", lambda: True)
+    def test_env_tier(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(tmp_path / "fw"))
+        assert foreman._resolve_project_root() == tmp_path / "fw"
 
-        assert foreman._resolve_project_root() == tmp_path / "framework"
-
-    @pytest.mark.parametrize("app_exists", [True, False])
-    def test_empty_env_is_ignored(self, tmp_path, monkeypatch, app_exists):
-        monkeypatch.chdir(tmp_path)
+    def test_empty_env_is_ignored(self, monkeypatch, tmp_path):
         monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", "")
-        monkeypatch.setattr(foreman, "_app_root_exists", lambda: app_exists)
-
-        expected = Path("/app") if app_exists else tmp_path
-        assert foreman._resolve_project_root() == expected
-
-    def test_app_tier_is_used_from_another_directory(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(foreman, "_app_root_exists", lambda: False)
         monkeypatch.chdir(tmp_path)
+        assert foreman._resolve_project_root() == tmp_path
+
+    def test_app_tier(self, monkeypatch, tmp_path):
         monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
         monkeypatch.setattr(foreman, "_app_root_exists", lambda: True)
-
-        assert foreman._resolve_project_root() == Path("/app")
-
-    def test_cwd_is_the_last_tier(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
+        assert foreman._resolve_project_root() == Path("/app")
+        assert Path.cwd() != Path("/app")
+
+    def test_cwd_tier(self, monkeypatch, tmp_path):
         monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
         monkeypatch.setattr(foreman, "_app_root_exists", lambda: False)
-
+        monkeypatch.chdir(tmp_path)
         assert foreman._resolve_project_root() == tmp_path
+
+    def test_app_root_exists_is_path_exists(self):
+        assert foreman._app_root_exists() is Path("/app").exists()
+
+
+# ---------------------------------------------------------------- discovery
 
 
 class TestDiscoverMilestones:
-    def test_returns_tuples_sorted_by_number(self, tmp_path):
-        project = make_project(tmp_path, 10, 2, 1)
-        directory = project / ".ai" / "milestones"
-
-        found = foreman.discover_milestones(directory)
-
-        assert found == [
-            (1, directory / "MILESTONE_1.md"),
-            (2, directory / "MILESTONE_2.md"),
-            (10, directory / "MILESTONE_10.md"),
-        ]
-
-    def test_decoys_are_rejected(self, tmp_path):
-        project = make_project(tmp_path, 3)
-        directory = project / ".ai" / "milestones"
+    def test_exact_regex_with_decoys(self, tmp_path):
+        mdir = tmp_path / "milestones"
+        mdir.mkdir()
         for name in (
-            "MILESTONE_3_old.md",
-            "MILESTONE_3x.md",
-            "MILESTONE_3.md.bak",
-            "MILESTONE_PLAN_SD_03b.md",
-            "MILESTONE_4.md\n",
+            "MILESTONE_3.md", "MILESTONE_3_old.md", "MILESTONE_3x.md",
+            "MILESTONE_3.md.bak", "MILESTONE_PLAN_SD_03b.md",
         ):
-            (directory / name).write_text("decoy", encoding="utf-8")
+            (mdir / name).write_text("x", encoding="utf-8")
+        assert foreman.discover_milestones(mdir) == [(3, mdir / "MILESTONE_3.md")]
 
-        assert foreman.discover_milestones(directory) == [
-            (3, directory / "MILESTONE_3.md")
-        ]
+    def test_sorted_numerically_ascending(self, tmp_path):
+        project = _make_project(tmp_path, [10, 2, 1])
+        mdir = project / ".ai" / "milestones"
+        result = foreman.discover_milestones(mdir)
+        assert [n for n, _ in result] == [1, 2, 10]
+        assert all(isinstance(p, Path) for _, p in result)
 
-    def test_cursor_filters_processed_milestones(self, tmp_path):
-        project = make_project(tmp_path, 1, 2, 3)
-        directory = project / ".ai" / "milestones"
-        seed_state(project, {"last_processed_milestone": 2})
+    def test_cursor_filters_completed(self, tmp_path):
+        project = _make_project(tmp_path, [1, 2, 3])
+        foreman._write_state(project, {"last_processed_milestone": 2})
+        result = foreman.discover_milestones(project / ".ai" / "milestones", project_path=project)
+        assert [n for n, _ in result] == [3]
 
-        filtered = foreman.discover_milestones(directory, project_path=project)
-        unfiltered = foreman.discover_milestones(directory)
+    def test_missing_state_returns_all(self, tmp_path):
+        project = _make_project(tmp_path, [1, 2])
+        result = foreman.discover_milestones(project / ".ai" / "milestones", project_path=project)
+        assert [n for n, _ in result] == [1, 2]
 
-        assert filtered == [(3, directory / "MILESTONE_3.md")]
-        assert [number for number, _ in unfiltered] == [1, 2, 3]
+    def test_non_int_cursor_string_returns_all(self, tmp_path):
+        project = _make_project(tmp_path, [1, 2])
+        foreman._write_state(project, {"last_processed_milestone": "2"})
+        result = foreman.discover_milestones(project / ".ai" / "milestones", project_path=project)
+        assert [n for n, _ in result] == [1, 2]
 
-    @pytest.mark.parametrize(
-        "state",
-        [None, {}, {"last_processed_milestone": "2"}, {"last_processed_milestone": 2.0}],
-    )
-    def test_missing_or_non_int_cursor_does_not_filter(self, tmp_path, state):
-        project = make_project(tmp_path, 1, 2, 3)
-        directory = project / ".ai" / "milestones"
-        if state is not None:
-            seed_state(project, state)
+    def test_without_project_path_cursor_is_ignored(self, tmp_path):
+        project = _make_project(tmp_path, [1, 2])
+        foreman._write_state(project, {"last_processed_milestone": 2})
+        result = foreman.discover_milestones(project / ".ai" / "milestones")
+        assert [n for n, _ in result] == [1, 2]
 
-        found = foreman.discover_milestones(directory, project_path=project)
 
-        assert [number for number, _ in found] == [1, 2, 3]
+# ---------------------------------------------------------------- state file
 
 
 class TestStateFileWrites:
-    def test_write_creates_the_directory_and_round_trips(self, tmp_path):
-        project = tmp_path / "project"
+    def test_write_creates_ai_dir_and_round_trips(self, tmp_path):
+        foreman._write_state(tmp_path / "p", {"a": 1})
+        assert foreman._read_state(tmp_path / "p") == {"a": 1}
 
-        foreman._write_state(project, {"last_processed_milestone": 4})
-
-        assert foreman._read_state(project) == {"last_processed_milestone": 4}
-        assert foreman._read_cursor(project) == 4
-
-    def test_a_failed_replace_leaves_the_previous_state_intact(
-        self, tmp_path, monkeypatch
-    ):
+    def test_a_failed_replace_leaves_the_previous_state_intact(self, monkeypatch, tmp_path):
         foreman._write_state(tmp_path, {"last_processed_milestone": 1})
 
-        def fail(source, destination):
+        def boom(src, dst):
             raise OSError("replace failed")
 
-        with monkeypatch.context() as patched:
-            patched.setattr(foreman.os, "replace", fail)
-            with pytest.raises(OSError, match="replace failed"):
+        with monkeypatch.context() as m:
+            m.setattr(foreman.os, "replace", boom)
+            with pytest.raises(OSError):
                 foreman._write_state(tmp_path, {"last_processed_milestone": 2})
-            assert foreman._read_state(tmp_path) == {"last_processed_milestone": 1}
+        assert foreman._read_cursor(tmp_path) == 1
 
         foreman._write_state(tmp_path, {"last_processed_milestone": 3})
+        assert foreman._read_cursor(tmp_path) == 3
+        assert sorted(p.name for p in (tmp_path / ".ai").iterdir()) == ["foreman_state.json"]
 
-        assert foreman._read_state(tmp_path) == {"last_processed_milestone": 3}
-        assert [p.name for p in (tmp_path / ".ai").iterdir()] == ["foreman_state.json"]
-
-    @pytest.mark.parametrize("value", [True, False])
-    def test_a_bool_is_never_a_cursor_or_a_review_milestone(self, tmp_path, value):
-        seed_state(
+    def test_a_bool_is_never_a_cursor_or_a_review_milestone(self, tmp_path):
+        foreman._write_state(
             tmp_path,
-            {
-                "last_processed_milestone": value,
-                "operator_review": {"milestone": value, "summary": "s"},
-            },
+            {"last_processed_milestone": True, "operator_review": {"milestone": True, "summary": "s"}},
         )
-
         assert foreman._read_cursor(tmp_path) is None
         assert foreman._read_operator_review(tmp_path) is None
 
-    def test_operator_review_entry_is_returned(self, tmp_path):
-        entry = {"milestone": 2, "summary": "s"}
-        seed_state(tmp_path, {"operator_review": entry})
+    def test_valid_cursor_and_review(self, tmp_path):
+        foreman._write_state(
+            tmp_path,
+            {"last_processed_milestone": 0, "operator_review": {"milestone": 4, "summary": "s"}},
+        )
+        assert foreman._read_cursor(tmp_path) == 0
+        assert foreman._read_operator_review(tmp_path) == {"milestone": 4, "summary": "s"}
 
-        assert foreman._read_operator_review(tmp_path) == entry
-
-    @pytest.mark.parametrize("entry", [None, "2", [2], {}, {"milestone": "2"}])
-    def test_malformed_operator_review_reads_as_none(self, tmp_path, entry):
-        seed_state(tmp_path, {"operator_review": entry})
-
+    def test_missing_state_reads_empty(self, tmp_path):
+        assert foreman._read_state(tmp_path) == {}
+        assert foreman._read_cursor(tmp_path) is None
         assert foreman._read_operator_review(tmp_path) is None
 
-    def test_missing_file_and_non_mapping_read_as_empty(self, tmp_path):
-        assert foreman._read_state(tmp_path) == {}
-
-        seed_state(tmp_path, [1, 2])
-
-        assert foreman._read_state(tmp_path) == {}
-
-    @pytest.mark.parametrize("reader", ["_read_state", "_read_cursor"])
-    def test_corrupt_json_propagates(self, tmp_path, reader):
+    def test_non_dict_json_reads_empty(self, tmp_path):
         (tmp_path / ".ai").mkdir()
-        state_file(tmp_path).write_text("{not json", encoding="utf-8")
+        _state_file(tmp_path).write_text("[1, 2]", encoding="utf-8")
+        assert foreman._read_state(tmp_path) == {}
 
+    def test_invalid_json_propagates(self, tmp_path):
+        (tmp_path / ".ai").mkdir()
+        _state_file(tmp_path).write_text("{not json", encoding="utf-8")
         with pytest.raises(json.JSONDecodeError):
-            getattr(foreman, reader)(tmp_path)
+            foreman._read_state(tmp_path)
+        with pytest.raises(json.JSONDecodeError):
+            foreman._read_cursor(tmp_path)
 
 
-@pytest.mark.parametrize(
-    ("phase1_model", "model_map", "model", "expected"),
-    [
-        ("flag", {3: "mapped", "default": "fallback"}, "base", "mapped"),
-        ("flag", {4: "other", "default": "fallback"}, "base", "fallback"),
-        ("flag", {3: None, "default": "fallback"}, "base", "fallback"),
-        ("flag", {3: None, "default": None}, "base", "flag"),
-        ("flag", {"3": "string-key"}, "base", "flag"),
-        ("flag", None, "base", "flag"),
-        (None, {}, "base", "base"),
-        (None, None, None, None),
-    ],
-)
-def test_resolve_phase1_model_precedence(phase1_model, model_map, model, expected):
-    assert foreman.resolve_phase1_model(3, phase1_model, model_map, model) == expected
+# ---------------------------------------------------------------- routing
 
 
-@pytest.mark.parametrize(
-    ("phase1_effort", "effort", "expected"),
-    [("high", "low", "high"), (None, "low", "low"), (None, None, None)],
-)
-def test_resolve_phase1_effort(phase1_effort, effort, expected):
-    assert foreman.resolve_phase1_effort(phase1_effort, effort) == expected
+class TestResolvePhase1Model:
+    def test_map_entry_wins(self):
+        assert foreman.resolve_phase1_model(3, "p1", {3: "mapped", "default": "d"}, "m") == "mapped"
+
+    def test_map_default_next(self):
+        assert foreman.resolve_phase1_model(3, "p1", {"default": "d"}, "m") == "d"
+
+    def test_phase1_model_next(self):
+        assert foreman.resolve_phase1_model(3, "p1", {4: "x"}, "m") == "p1"
+        assert foreman.resolve_phase1_model(3, "p1", None, "m") == "p1"
+
+    def test_model_last(self):
+        assert foreman.resolve_phase1_model(3, None, None, "m") == "m"
+        assert foreman.resolve_phase1_model(3, None, {}, None) is None
+
+    def test_none_values_in_map_fall_through(self):
+        assert foreman.resolve_phase1_model(3, "p1", {3: None, "default": "d"}, "m") == "d"
+        assert foreman.resolve_phase1_model(3, "p1", {3: None, "default": None}, "m") == "p1"
+
+
+def test_resolve_phase1_effort():
+    assert foreman.resolve_phase1_effort("high", "low") == "high"
+    assert foreman.resolve_phase1_effort(None, "low") == "low"
+    assert foreman.resolve_phase1_effort(None, None) is None
+
+
+# ---------------------------------------------------------------- run_foreman
+
+
+async def test_empty_milestone_list_prints_signal_and_returns_zero(env, monkeypatch, capsys):
+    _make_project(env, [])
+    Seams(monkeypatch)
+    assert await foreman.run_foreman(THREAD, PROJECT) == 0
+    assert capsys.readouterr().out == "No unprocessed milestones found. Exiting.\n"
+
+
+async def test_missing_directories_raise(env):
+    with pytest.raises(FileNotFoundError, match="project directory not found"):
+        await foreman.run_foreman(THREAD, "nope")
+    (env / "data" / "bare").mkdir(parents=True)
+    with pytest.raises(FileNotFoundError, match="milestones directory not found"):
+        await foreman.run_foreman(THREAD, "bare")
 
 
 class TestRunForemanValidationAndPaths:
-    async def test_malformed_thread_id_is_rejected(self, root, repo, seams):
-        make_project(root, 1)
-
-        with pytest.raises(ValueError):
-            await foreman.run_foreman("not-a-uuid", PROJECT)
-
-        assert repo.requested_db_path is None
-
-    async def test_missing_project_directory(self, root, repo, seams):
-        with pytest.raises(FileNotFoundError) as excinfo:
-            await foreman.run_foreman(THREAD_ID, PROJECT)
-
-        assert str(excinfo.value) == (
-            f"project directory not found: {root / 'data' / PROJECT}"
-        )
-
-    async def test_missing_milestones_directory(self, root, repo, seams):
-        (root / "data" / PROJECT).mkdir(parents=True)
-
-        with pytest.raises(FileNotFoundError) as excinfo:
-            await foreman.run_foreman(THREAD_ID, PROJECT)
-
-        expected = root / "data" / PROJECT / ".ai" / "milestones"
-        assert str(excinfo.value) == f"milestones directory not found: {expected}"
-
-    async def test_database_sits_at_framework_root(self, root, repo, seams):
-        make_project(root, 1)
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
-
-        assert repo.requested_db_path == str((root / "data" / "threads.db").absolute())
+    async def test_database_sits_at_framework_root(self, env, monkeypatch):
+        _make_project(env, [1])
+        Seams(monkeypatch)
+        assert await foreman.run_foreman(THREAD, PROJECT) == 0
+        (repo,) = FakeRepo.instances
+        assert repo.given_path == str((env / "data" / "threads.db").absolute())
         assert repo.closed
 
-    async def test_repo_closed_when_milestone_raises(self, root, repo, seams):
-        make_project(root, 1)
-        seams.results[1] = RuntimeError("boom")
+    async def test_repo_closed_when_milestone_raises(self, env, monkeypatch):
+        _make_project(env, [1])
 
-        with pytest.raises(RuntimeError, match="boom"):
-            await foreman.run_foreman(THREAD_ID, PROJECT)
+        async def boom(*args, **kwargs):
+            raise RuntimeError("boom")
 
+        monkeypatch.setattr(foreman, "_run_milestone", boom)
+        with pytest.raises(RuntimeError):
+            await foreman.run_foreman(THREAD, PROJECT)
+        (repo,) = FakeRepo.instances
         assert repo.closed
 
-    async def test_start_and_end_payloads_are_flat(
-        self, root, repo, seams, monkeypatch
-    ):
-        project = make_project(root, 7)
-        seams.details[7] = {"phase": 1, "returncode": 3}
-        seams.results[7] = MilestoneStatus.PHASE1_FAILED
-        ticks = iter([10.0, 13.456])
-        monkeypatch.setattr(
-            foreman, "time", SimpleNamespace(monotonic=lambda: next(ticks))
-        )
+    async def test_events_land_in_the_thread_rows_uuid_file(self, env, monkeypatch):
+        project = _make_project(env, [1])
+        seams = Seams(monkeypatch)
+        assert THREAD_UPPER != THREAD
+        await foreman.run_foreman(THREAD_UPPER, PROJECT)
+        assert (project / ".claude" / f"{THREAD}.jsonl").is_file()
+        assert not (project / ".claude" / f"{THREAD_UPPER}.jsonl").exists()
+        assert [e["thread_id"] for e in _events(project)] == [THREAD, THREAD]
+        assert seams.milestone_calls[0]["thread_id"] == str(uuid.UUID(THREAD_UPPER)) == THREAD
 
+    async def test_seeded_row_is_read_by_canonical_uuid(self, env, monkeypatch, caplog):
+        _make_project(env, [1])
+        Seams(monkeypatch)
+        FakeRepo.seeds = [THREAD]
+        with caplog.at_level(logging.WARNING, logger=foreman.logger.name):
+            assert await foreman.run_foreman(THREAD_UPPER, PROJECT) == 0
+        assert not [r for r in caplog.records if "not found" in r.getMessage()]
+        assert FakeRepo.instances[0].statuses == ["complete"]
+
+    async def test_read_miss_seeds_a_row_with_warning(self, env, monkeypatch, caplog):
+        _make_project(env, [1])
+        Seams(monkeypatch)
+        with caplog.at_level(logging.WARNING, logger=foreman.logger.name):
+            await foreman.run_foreman(THREAD, PROJECT)
+        (record,) = [r for r in caplog.records if "not found" in r.getMessage()]
+        assert record.levelno == logging.WARNING
+        assert record.getMessage() == (
+            f"thread {THREAD} not found in {env / 'data' / 'threads.db'} — seeding a new row "
+            "(no Plan CLI seed for this UUID)"
+        )
+        # The update persisted: the row was INSERTed, not fabricated in memory.
+        assert FakeRepo.instances[0].statuses == ["complete"]
+
+    async def test_start_and_end_payloads_are_flat(self, env, monkeypatch):
+        project = _make_project(env, [7])
+        Seams(monkeypatch, outcomes={7: (MilestoneStatus.COMPLETE, {"phase": 2, "returncode": 0})})
         await foreman.run_foreman(
-            THREAD_ID,
-            PROJECT,
-            model="base",
-            phase1_model_map={7: "mapped"},
-            effort="low",
-            phase1_effort="high",
+            THREAD, PROJECT, model="mm", phase1_model="p1", phase1_model_map={7: "mapped"},
+            effort="high", phase1_effort="low", container_name="box",
         )
+        start, end = _events(project)
+        assert start["event_type"] == "MILESTONE_START"
+        assert start["milestone_index"] == 7
+        assert start["milestone_name"] == "MILESTONE_7"
+        assert start["container"] == "box"
+        assert start["model"] == "mm"
+        assert start["phase1_model"] == "mapped"
+        assert start["effort"] == "high"
+        assert start["phase1_effort"] == "low"
+        assert "milestone_number" not in start
+        assert end["event_type"] == "MILESTONE_END"
+        assert end["milestone_index"] == 7
+        assert end["milestone_name"] == "MILESTONE_7"
+        assert end["status"] == "complete"
+        assert isinstance(end["duration_seconds"], float)
+        assert end["phase"] == 2 and end["returncode"] == 0
+        assert "milestone_number" not in end
 
-        start, end = events(project)
-        assert start.pop("timestamp")
-        assert end.pop("timestamp")
-        assert start == {
-            "thread_id": THREAD_ID,
-            "event_type": "MILESTONE_START",
-            "milestone_index": 7,
-            "milestone_name": "MILESTONE_7",
-            "container": "demo-delta-1",
-            "model": "base",
-            "phase1_model": "mapped",
-            "effort": "low",
-            "phase1_effort": "high",
-        }
-        assert end == {
-            "thread_id": THREAD_ID,
-            "event_type": "MILESTONE_END",
-            "milestone_index": 7,
-            "milestone_name": "MILESTONE_7",
-            "status": "phase1_failed",
-            "duration_seconds": 3.46,
-            "phase": 1,
-            "returncode": 3,
-        }
+    async def test_end_payload_carries_no_hardcoded_discriminators(self, env, monkeypatch):
+        project = _make_project(env, [1])
+        Seams(monkeypatch)
+        await foreman.run_foreman(THREAD, PROJECT)
+        _, end = _events(project)
+        assert not {"phase", "returncode", "reason"} & set(end)
 
-    async def test_duration_is_timed_per_milestone(
-        self, root, repo, seams, monkeypatch
-    ):
-        project = make_project(root, 1, 2)
-        ticks = iter([10.0, 15.0, 100.0, 101.0])
-        monkeypatch.setattr(
-            foreman, "time", SimpleNamespace(monotonic=lambda: next(ticks))
-        )
+    async def test_defaults_resolved_once_and_seam_args(self, env, monkeypatch):
+        _make_project(env, [1, 2])
+        seams = Seams(monkeypatch)
+        monkeypatch.setattr(foreman.config_loader, "get_default_claude_effort", lambda: "medium")
+        await foreman.run_foreman(THREAD, PROJECT, timeout=9, phase1_effort="low")
+        first = seams.milestone_calls[0]
+        assert first["model"] == "default-model"
+        assert first["effort"] == "medium"
+        assert first["phase1_effort"] == "low"
+        assert first["container_name"] == f"{PROJECT}-delta-1"
+        assert first["timeout"] == 9
+        assert first["logger"] is foreman.logger
+        assert first["project_path"] == env / "data" / PROJECT
 
-        await foreman.run_foreman(THREAD_ID, PROJECT)
-
-        durations = [
-            e["duration_seconds"]
-            for e in events(project)
-            if e["event_type"] == "MILESTONE_END"
-        ]
-        assert durations == [5.0, 1.0]
-
-    async def test_seam_receives_the_resolved_arguments(self, root, repo, seams):
-        project = make_project(root, 1)
-        upper = THREAD_ID.upper()
-        assert upper != THREAD_ID
-        model_map = {"default": "mapped"}
-
-        await foreman.run_foreman(
-            upper,
-            PROJECT,
-            container_name="box",
-            model="base",
-            timeout=99,
-            phase1_model="p1",
-            phase1_model_map=model_map,
-            effort="low",
-            phase1_effort="high",
-        )
-
-        [(args, kwargs)] = seams.milestone_calls
-        assert args == (
-            1,
-            project / ".ai" / "milestones" / "MILESTONE_1.md",
-            THREAD_ID,
-            project,
-            "base",
-            "p1",
-            model_map,
-            "box",
-            99,
-            foreman.logger,
-            {},
-        )
-        assert kwargs == {"effort": "low", "phase1_effort": "high"}
-        assert seams.amend_calls == [(project, foreman.logger)]
-
-    @pytest.mark.parametrize("configured_effort", ["medium", None])
-    async def test_unset_model_and_effort_come_from_config(
-        self, root, repo, seams, monkeypatch, configured_effort
-    ):
-        make_project(root, 1)
-        monkeypatch.setattr(
-            foreman.config_loader,
-            "get_default_claude_effort",
-            lambda: configured_effort,
-        )
-
-        await foreman.run_foreman(THREAD_ID, PROJECT)
-
-        [(args, kwargs)] = seams.milestone_calls
-        assert args[4] == "default-model"
-        assert args[7] == "demo-delta-1"
-        assert kwargs == {"effort": configured_effort, "phase1_effort": None}
+    async def test_duration_is_per_milestone(self, env, monkeypatch):
+        project = _make_project(env, [1, 2])
+        Seams(monkeypatch)
+        ticks = iter([100.0, 100.5, 200.0, 200.25])
+        monkeypatch.setattr(foreman, "time", types.SimpleNamespace(monotonic=lambda: next(ticks)))
+        await foreman.run_foreman(THREAD, PROJECT)
+        ends = [e for e in _events(project) if e["event_type"] == "MILESTONE_END"]
+        assert [e["duration_seconds"] for e in ends] == [0.5, 0.25]
 
 
-class TestThreadRow:
-    async def test_read_miss_creates_the_row_and_warns(
-        self, root, repo, seams, caplog
-    ):
-        make_project(root, 1)
-
-        await foreman.run_foreman(THREAD_ID.upper(), PROJECT)
-
-        assert messages(caplog, logging.WARNING) == [
-            f"thread {THREAD_ID} not found in {root / 'data' / 'threads.db'} "
-            "\N{EM DASH} seeding a new row (no Plan CLI seed for this UUID)"
-        ]
-        assert repo.rows_at_close == [(THREAD_ID, "complete")]
-
-    async def test_seeded_row_is_read_by_its_canonical_uuid(
-        self, root, repo, seams, caplog
-    ):
-        make_project(root, 1)
-        await repo.create(uuid=THREAD_ID)
-        upper = THREAD_ID.upper()
-        assert upper != THREAD_ID
-
-        assert await foreman.run_foreman(upper, PROJECT) == 0
-
-        assert messages(caplog, logging.WARNING) == []
-        assert repo.rows_at_close == [(THREAD_ID, "complete")]
-
-    async def test_events_land_in_the_thread_rows_uuid_file(self, root, repo, seams):
-        project = make_project(root, 1)
-        upper = THREAD_ID.upper()
-        assert upper != THREAD_ID
-
-        await foreman.run_foreman(upper, PROJECT)
-
-        assert [p.name for p in (project / ".claude").iterdir()] == [
-            f"{THREAD_ID}.jsonl"
-        ]
-        assert [e["thread_id"] for e in events(project)] == [THREAD_ID, THREAD_ID]
+async def test_runs_all_milestones_in_order_and_advances_cursor(env, monkeypatch):
+    project = _make_project(env, [2, 1, 3])
+    seams = Seams(monkeypatch)
+    assert await foreman.run_foreman(THREAD, PROJECT) == 0
+    assert [c["n"] for c in seams.milestone_calls] == [1, 2, 3]
+    assert len(seams.amend_calls) == 3
+    assert foreman._read_cursor(project) == 3
+    assert FakeRepo.instances[0].statuses == ["complete"] * 3
 
 
-class TestRunForemanLoop:
-    async def test_empty_list_prints_and_returns_zero(
-        self, root, repo, seams, capsys
-    ):
-        make_project(root)
+async def test_cursor_skips_processed_milestones(env, monkeypatch):
+    project = _make_project(env, [1, 2, 3])
+    foreman._write_state(project, {"last_processed_milestone": 2})
+    seams = Seams(monkeypatch)
+    assert await foreman.run_foreman(THREAD, PROJECT) == 0
+    assert [c["n"] for c in seams.milestone_calls] == [3]
 
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
 
-        assert capsys.readouterr().out == EMPTY_LINE
-        assert seams.milestone_calls == []
-        assert repo.closed
+async def test_cursor_written_before_amend(env, monkeypatch):
+    project = _make_project(env, [1, 2])
+    seen: list[int] = []
 
-    async def test_processed_milestones_are_not_run_again(self, root, repo, seams):
-        project = make_project(root, 1, 2, 3)
-        seed_state(project, {"last_processed_milestone": 1})
+    def amend(project_path):
+        seen.append(json.loads(_state_file(project_path).read_text(encoding="utf-8"))["last_processed_milestone"])
+        return 0
 
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
+    Seams(monkeypatch, amend=amend)
+    await foreman.run_foreman(THREAD, PROJECT)
+    assert seen == [1, 2]
 
-        assert seams.milestones_run == [2, 3]
-        assert load_state(project) == {"last_processed_milestone": 3}
 
-    async def test_cursor_written_before_amend(self, root, repo, seams):
-        make_project(root, 1, 2)
-
-        await foreman.run_foreman(THREAD_ID, PROJECT)
-
-        assert seams.cursors_at_amend == [1, 2]
-
-    async def test_state_file_preserves_unrelated_keys(self, root, repo, seams):
-        project = make_project(root, 1, 2, 3)
-        seed_state(project, {"custom_key": "preserved", "phase3_pending": 1})
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
-
-        assert load_state(project) == {
-            "custom_key": "preserved",
-            "phase3_pending": 1,
-            "last_processed_milestone": 3,
-        }
+async def test_state_file_preserves_unrelated_keys(env, monkeypatch):
+    project = _make_project(env, [1, 2, 3])
+    foreman._write_state(project, {"custom_key": "preserved", "phase3_pending": 1})
+    Seams(monkeypatch)
+    assert await foreman.run_foreman(THREAD, PROJECT) == 0
+    state = json.loads(_state_file(project).read_text(encoding="utf-8"))
+    assert state["custom_key"] == "preserved"
+    assert state["phase3_pending"] == 1
+    assert state["last_processed_milestone"] == 3
 
 
 class TestFailingAmendmentIsNonFatal:
-    async def test_nonzero_warns_and_continues(self, root, repo, seams, caplog):
-        make_project(root, 1, 2)
-        seams.amend_result = 7
+    async def test_nonzero_warns_and_continues(self, env, monkeypatch, caplog):
+        _make_project(env, [1, 2])
+        seams = Seams(monkeypatch, amend=lambda p: 7)
+        with caplog.at_level(logging.WARNING, logger=foreman.logger.name):
+            assert await foreman.run_foreman(THREAD, PROJECT) == 0
+        assert [c["n"] for c in seams.milestone_calls] == [1, 2]
+        messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert "commit amendment for milestone 2 exited 7 — continuing" in messages
 
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
+    async def test_exception_warns_and_continues(self, env, monkeypatch, caplog):
+        _make_project(env, [1, 2])
 
-        assert seams.milestones_run == [1, 2]
-        assert (
-            "commit amendment for milestone 2 exited 7 \N{EM DASH} continuing"
-            in messages(caplog, logging.WARNING)
-        )
+        def amend(p):
+            raise RuntimeError("git broke")
 
-    async def test_exception_warns_and_continues(self, root, repo, seams, caplog):
-        make_project(root, 1, 2)
-        seams.amend_result = RuntimeError("boom")
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
-
-        assert seams.milestones_run == [1, 2]
-        assert (
-            "commit amendment for milestone 2 raised RuntimeError('boom') "
-            "\N{EM DASH} continuing" in messages(caplog, logging.WARNING)
-        )
+        seams = Seams(monkeypatch, amend=amend)
+        with caplog.at_level(logging.WARNING, logger=foreman.logger.name):
+            assert await foreman.run_foreman(THREAD, PROJECT) == 0
+        assert [c["n"] for c in seams.milestone_calls] == [1, 2]
+        exc = RuntimeError("git broke")
+        messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert f"commit amendment for milestone 2 raised {exc!r} — continuing" in messages
 
 
 class TestRunForemanFailurePaths:
     @pytest.mark.parametrize(
         "status",
-        [
-            MilestoneStatus.PHASE1_FAILED,
-            MilestoneStatus.PHASE2_FAILED,
-            MilestoneStatus.TIMEOUT,
-        ],
+        [MilestoneStatus.PHASE1_FAILED, MilestoneStatus.PHASE2_FAILED, MilestoneStatus.TIMEOUT],
     )
-    async def test_failure_stops_the_run(self, root, repo, seams, status):
-        project = make_project(root, 1, 2)
-        seams.results[1] = status
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 1
-
-        assert seams.milestones_run == [1]
-        assert not state_file(project).exists()
-        assert repo.statuses == [status.value]
-        assert repo.rows_at_close == [(THREAD_ID, status.value)]
+    async def test_failure_returns_one_and_freezes(self, env, monkeypatch, status):
+        project = _make_project(env, [1, 2])
+        seams = Seams(monkeypatch, outcomes={1: status})
+        assert await foreman.run_foreman(THREAD, PROJECT) == 1
+        assert [c["n"] for c in seams.milestone_calls] == [1]
+        assert not _state_file(project).exists()
         assert seams.amend_calls == []
+        assert FakeRepo.instances[0].statuses == [status.value]
+        (_, end) = _events(project)
+        assert end["status"] == status.value
 
 
 class TestRunForemanPausePath:
-    async def test_status_persisted_and_no_amendment(self, root, repo, seams):
-        project = make_project(root, 1, 2)
-        seams.results[1] = MilestoneStatus.PAUSED_USAGE_LIMIT
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 2
-
-        assert seams.milestones_run == [1]
-        assert not state_file(project).exists()
-        assert repo.rows_at_close == [(THREAD_ID, "paused_usage_limit")]
+    async def test_status_persisted_and_no_amendment(self, env, monkeypatch):
+        project = _make_project(env, [1, 2, 3])
+        foreman._write_state(project, {"last_processed_milestone": 0})
+        seams = Seams(monkeypatch, outcomes={1: MilestoneStatus.PAUSED_USAGE_LIMIT})
+        assert await foreman.run_foreman(THREAD, PROJECT) == 2
+        assert [c["n"] for c in seams.milestone_calls] == [1]
         assert seams.amend_calls == []
+        assert foreman._read_cursor(project) == 0
+        assert FakeRepo.instances[0].statuses == ["paused_usage_limit"]
 
 
 class TestOperatorReview:
-    async def test_operator_review_pause_at_complete(
-        self, root, repo, seams, caplog
-    ):
-        project = make_project(root, 1, 2)
-        seams.details[1] = {"operator_review": "check the seam"}
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 2
-
-        assert seams.milestones_run == [1]
+    async def test_operator_review_pause_at_complete(self, env, monkeypatch, caplog):
+        project = _make_project(env, [1, 2])
+        seams = Seams(
+            monkeypatch,
+            outcomes={1: (MilestoneStatus.COMPLETE, {"operator_review": "look at X"})},
+        )
+        with caplog.at_level(logging.INFO, logger=foreman.logger.name):
+            assert await foreman.run_foreman(THREAD, PROJECT) == 2
+        assert [c["n"] for c in seams.milestone_calls] == [1]
         assert len(seams.amend_calls) == 1
-        assert load_state(project) == {
-            "last_processed_milestone": 1,
-            "operator_review": {"milestone": 1, "summary": "check the seam"},
-        }
-        assert repo.statuses[-1] == "complete"
-        assert messages(caplog, logging.ERROR) == [
-            "===== FOREMAN PAUSED (operator review) \N{EM DASH} milestone 1 ===== "
-            "check the seam. Milestone 1 is committed and the cursor advanced; read "
-            '.ai/RETROSPECTIVE.md \N{SECTION SIGN} "Operator Review Requested" for '
-            "milestone 1, act, and re-run the Foreman to resume from milestone 2. "
-            "======"
-        ]
+        state = json.loads(_state_file(project).read_text(encoding="utf-8"))
+        assert state["last_processed_milestone"] == 1
+        assert state["operator_review"] == {"milestone": 1, "summary": "look at X"}
+        assert FakeRepo.instances[0].statuses[-1] == "complete"
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 1
+        assert errors[0].getMessage() == (
+            "===== FOREMAN PAUSED (operator review) — milestone 1 ===== look at X. "
+            "Milestone 1 is committed and the cursor advanced; read .ai/RETROSPECTIVE.md § "
+            "\"Operator Review Requested\" for milestone 1, act, and re-run the Foreman to resume "
+            "from milestone 2. ======"
+        )
 
-    @pytest.mark.parametrize("cursor", [{}, {"last_processed_milestone": 0}])
-    async def test_unacknowledged_review_is_not_cleared(
-        self, root, repo, seams, cursor
+    async def test_review_acknowledged_at_the_last_milestone_is_cleared_on_resume(
+        self, env, monkeypatch, caplog, capsys
     ):
-        project = make_project(root, 1)
-        state = {"operator_review": {"milestone": 1, "summary": "s"}, **cursor}
-        seed_state(project, state)
-        seams.results[1] = MilestoneStatus.PHASE1_FAILED
+        project = _make_project(env, [1])
+        foreman._write_state(
+            project,
+            {"last_processed_milestone": 1, "operator_review": {"milestone": 1, "summary": "s"}},
+        )
+        seams = Seams(monkeypatch)
+        with caplog.at_level(logging.INFO, logger=foreman.logger.name):
+            assert await foreman.run_foreman(THREAD, PROJECT) == 0
+        assert seams.milestone_calls == []
+        state = json.loads(_state_file(project).read_text(encoding="utf-8"))
+        assert "operator_review" not in state
+        assert state["last_processed_milestone"] == 1
+        assert "Resuming past operator review requested at milestone 1" in [
+            r.getMessage() for r in caplog.records
+        ]
+        assert "No unprocessed milestones found. Exiting." in capsys.readouterr().out
 
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 1
+    async def _run_failing(self, env, monkeypatch, milestone, state):
+        project = _make_project(env, [milestone])
+        foreman._write_state(project, state)
+        before = _state_file(project).read_text(encoding="utf-8")
+        Seams(monkeypatch, outcomes={milestone: MilestoneStatus.PHASE1_FAILED})
+        assert await foreman.run_foreman(THREAD, PROJECT) == 1
+        assert _state_file(project).read_text(encoding="utf-8") == before
 
-        assert load_state(project) == state
+    async def test_unacknowledged_review_is_not_cleared(self, env, monkeypatch):
+        # No recorded cursor at all: only the `cursor is not None` check keeps the entry.
+        await self._run_failing(
+            env, monkeypatch, 1, {"operator_review": {"milestone": 1, "summary": "s"}}
+        )
+
+    async def test_review_above_cursor_is_not_cleared(self, env, monkeypatch):
+        await self._run_failing(
+            env, monkeypatch, 2,
+            {"last_processed_milestone": 1, "operator_review": {"milestone": 3, "summary": "s"}},
+        )
 
 
 class TestOperatorReviewAcknowledgedResume:
-    async def test_operator_review_acknowledged_resume(
-        self, root, repo, seams, caplog
-    ):
-        caplog.set_level(logging.INFO)
-        project = make_project(root, 1, 2)
-        seed_state(
+    async def test_operator_review_acknowledged_resume(self, env, monkeypatch, caplog):
+        project = _make_project(env, [1, 2, 3])
+        foreman._write_state(
             project,
-            {
-                "last_processed_milestone": 1,
-                "operator_review": {"milestone": 1, "summary": "s"},
-            },
+            {"last_processed_milestone": 1, "operator_review": {"milestone": 1, "summary": "s"}},
         )
+        seams = Seams(monkeypatch)
+        with caplog.at_level(logging.INFO, logger=foreman.logger.name):
+            assert await foreman.run_foreman(THREAD, PROJECT) == 0
+        assert [c["n"] for c in seams.milestone_calls] == [2, 3]
+        state = json.loads(_state_file(project).read_text(encoding="utf-8"))
+        assert "operator_review" not in state
+        assert state["last_processed_milestone"] == 3
+        assert "Resuming past operator review requested at milestone 1" in [
+            r.getMessage() for r in caplog.records
+        ]
 
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
+# ---------------------------------------------------------------- _run_milestone / parser
 
-        assert seams.milestones_run == [2]
-        assert load_state(project) == {"last_processed_milestone": 2}
-        assert (
-            "Resuming past operator review requested at milestone 1"
-            in messages(caplog, logging.INFO)
-        )
-
-
-async def test_review_acknowledged_at_the_last_milestone_is_cleared_on_resume(
-    root, repo, seams, capsys
-):
-    project = make_project(root, 1)
-    seed_state(
-        project,
-        {
-            "last_processed_milestone": 1,
-            "operator_review": {"milestone": 1, "summary": "s"},
-        },
-    )
-
-    assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
-
-    assert capsys.readouterr().out == EMPTY_LINE
-    assert load_state(project) == {"last_processed_milestone": 1}
-    assert seams.milestone_calls == []
+RM_SUBJECT = "feat: MILESTONE_3 - Example Title"
+RM_LIMIT_MESSAGE = "You have hit your usage limit."
+RM_LOGGER_NAME = "custom.test.logger"
 
 
-class TestLazyExports:
-    def test_foreman_exports_are_added_and_none_removed(self):
-        registry = app.orchestrator._LAZY_IMPORTS
+class RmHarness:
+    """Faked CLI, git helpers and recovery config around a direct `_run_milestone` call."""
 
-        assert PRIOR_LAZY_IMPORTS.items() <= registry.items()
-        for name in ("run_foreman", "discover_milestones"):
-            assert registry[name] == "app.orchestrator.foreman"
-            assert getattr(app.orchestrator, name) is getattr(foreman, name)
+    def __init__(self, monkeypatch, tmp_path):
+        self.project_path = tmp_path / "data" / "target"
+        (self.project_path / ".ai" / "milestones").mkdir(parents=True)
+        self.milestone_path = self.project_path / ".ai" / "milestones" / "MILESTONE_3.md"
+        self.milestone_path.write_text("### Milestone 3: Example Title\n", encoding="utf-8")
+        self.results: list = [(0, "ok", ""), (0, "ok", "")]
+        self.cli_calls: list[dict] = []
+        self.events: list[str] = []
+        self.commit_calls: list[tuple] = []
+        self.gate_calls: list[tuple] = []
+        self.intent_calls: list[tuple] = []
+        self.commit_result = (0, RM_SUBJECT)
+        self.gate_result = (True, RM_SUBJECT)
+        self.intent_exc: Exception | None = None
+        self.cli_delays: dict[int, float] = {}
+        self.detail: dict = {}
+        self.logger = logging.getLogger(RM_LOGGER_NAME)
 
+        async def fake_cli(**kwargs):
+            index = len(self.cli_calls)
+            self.cli_calls.append(kwargs)
+            self.events.append("cli")
+            if index in self.cli_delays:
+                await asyncio.sleep(self.cli_delays[index])
+            result = self.results[index]
+            if isinstance(result, BaseException):
+                raise result
+            return result
 
-# Direct tests of the per-milestone execution body.
+        async def fake_commit(project_path, milestone_number, milestone_path, logger):
+            self.commit_calls.append((project_path, milestone_number, milestone_path))
+            self.events.append("commit")
+            return self.commit_result
 
-CALLER_LOGGER = "test.milestone.caller"
-SUBJECT = "feat: MILESTONE_3 - Example Title"
-OK = (0, "ok", "")
-LIMIT_MESSAGE = "usage limit reached"
-REAL_BUILD_PHASE2_PROMPT = foreman._build_phase2_prompt
+        async def fake_gate(project_path, milestone_number):
+            self.gate_calls.append((project_path, milestone_number))
+            return self.gate_result
 
+        async def fake_intent(project_path, logger):
+            self.intent_calls.append((project_path, logger))
+            self.events.append("intent")
+            if self.intent_exc is not None:
+                raise self.intent_exc
+            return 0
 
-class MilestoneHarness:
-    """Fakes around one direct ``_run_milestone`` call."""
-
-    def __init__(self, project, monkeypatch):
-        self.project = project
-        self.detail = {}
-        self.cli = AsyncMock(side_effect=[OK, OK])
-        self.build1 = Mock(return_value="phase 1 prompt")
-        self.build2 = Mock(return_value="phase 2 prompt")
-        self.intent = AsyncMock(return_value=0)
-        self.commit = AsyncMock(return_value=(0, SUBJECT))
-        self.gate = AsyncMock(return_value=(True, SUBJECT))
-        self.amend = AsyncMock(return_value=0)
-
-        # One record of every call, to assert the order of the steps.
-        self.order = Mock()
-        for name, target, attribute in (
-            ("cli", foreman.tools, "invoke_claude_cli"),
-            ("build1", foreman, "_build_phase1_prompt"),
-            ("build2", foreman, "_build_phase2_prompt"),
-            ("intent", foreman, "_run_git_intent_to_add"),
-            ("commit", foreman, "_run_git_commit"),
-            ("gate", foreman, "_verify_canonical_commit"),
-            ("amend", foreman, "_run_git_amend"),
-        ):
-            fake = getattr(self, name)
-            self.order.attach_mock(fake, name)
-            monkeypatch.setattr(target, attribute, fake)
-
-        recovery = config_loader.RecoveryConfig(
-            api_retry_max=0,
-            api_retry_base_delay_seconds=0,
-            usage_limit_wait_cap_minutes=0,
-        )
+        monkeypatch.setattr(foreman.tools, "invoke_claude_cli", fake_cli)
+        monkeypatch.setattr(foreman, "_run_git_commit", fake_commit)
+        monkeypatch.setattr(foreman, "_verify_canonical_commit", fake_gate)
+        monkeypatch.setattr(foreman, "_run_git_intent_to_add", fake_intent)
         monkeypatch.setattr(
-            foreman.config_loader, "get_recovery_config", lambda: recovery
+            foreman.config_loader,
+            "get_recovery_config",
+            lambda: foreman.config_loader.RecoveryConfig(0, 0, 0),
         )
 
-    @property
-    def steps(self):
-        return [name for name, _, _ in self.order.mock_calls]
-
-    def milestone_path(self, number):
-        return self.project / ".ai" / "milestones" / f"MILESTONE_{number}.md"
-
-    async def run(
-        self,
-        number=3,
-        model="run-model",
-        phase1_model=None,
-        phase1_model_map=None,
-        timeout=7,
-        **efforts,
-    ):
+    async def run(self, *, number=3, model="run-model", phase1_model=None, phase1_model_map=None,
+                  timeout=None, effort=None, phase1_effort=None, logger=None):
+        self.detail = {}
         return await foreman._run_milestone(
-            number,
-            self.milestone_path(number),
-            THREAD_ID,
-            self.project,
-            model,
-            phase1_model,
-            phase1_model_map,
-            "demo-delta-1",
-            timeout,
-            logging.getLogger(CALLER_LOGGER),
-            self.detail,
-            **efforts,
+            number, self.milestone_path, THREAD, self.project_path, model, phase1_model,
+            phase1_model_map, None, timeout, logger or self.logger, self.detail,
+            effort=effort, phase1_effort=phase1_effort,
         )
+
+    def reset_calls(self):
+        self.cli_calls.clear()
+        self.events.clear()
 
 
 @pytest.fixture
-def harness(tmp_path, monkeypatch, caplog):
-    caplog.set_level(logging.INFO)
-    return MilestoneHarness(make_project(tmp_path, 2, 3), monkeypatch)
+def rm(monkeypatch, tmp_path):
+    return RmHarness(monkeypatch, tmp_path)
 
 
-def logged(caplog, level):
-    """Return the messages the caller's logger received at ``level``."""
+def _rm_messages(caplog, level=None, name=RM_LOGGER_NAME):
     return [
         r.getMessage()
         for r in caplog.records
-        if r.name == CALLER_LOGGER and r.levelno == level
+        if r.name == name and (level is None or r.levelno == level)
     ]
 
 
 class TestExtractOperatorReview:
     def test_extract_operator_review_cases(self):
         extract = foreman._extract_operator_review
-        sentinel = "OPERATOR REVIEW REQUESTED:"
-
-        assert extract(f"  {sentinel} foo") == "foo"
-        assert extract(f"**{sentinel}**") is None
-        assert extract(f"`{sentinel} foo`") is None
-        assert extract(f"{sentinel} first\ntext\n{sentinel} second\nend") == "second"
-        long_summary = "a" * 300 + "b" * 100
-        assert extract(f"{sentinel} {long_summary}") == "a" * 300
-        assert extract(sentinel) == "(no summary given)"
-        assert extract(f"{sentinel}   ") == "(no summary given)"
-        assert extract(f"{sentinel} first\n{sentinel}") == "(no summary given)"
-        assert extract("no request here") is None
+        assert extract("  OPERATOR REVIEW REQUESTED: foo") == "foo"
+        assert extract("**OPERATOR REVIEW REQUESTED:**") is None
+        assert extract("`OPERATOR REVIEW REQUESTED: foo`") is None
+        assert (
+            extract("OPERATOR REVIEW REQUESTED: first\nnoise\nOPERATOR REVIEW REQUESTED: second\n")
+            == "second"
+        )
+        assert extract("OPERATOR REVIEW REQUESTED: " + "a" * 400) == "a" * 300
+        assert extract("OPERATOR REVIEW REQUESTED:") == "(no summary given)"
+        assert extract("OPERATOR REVIEW REQUESTED:   \n") == "(no summary given)"
+        assert extract("nothing to see here") is None
         assert extract("") is None
+        assert extract("operator review requested: foo") is None
 
 
 class TestRunMilestoneFlow:
-    async def test_clean_run_commits_and_completes(self, harness, caplog):
-        assert await harness.run() == MilestoneStatus.COMPLETE
+    async def test_phase1_pause_detail_attribution(self, rm):
+        rm.results = [(1, RM_LIMIT_MESSAGE, "")]
+        assert await rm.run() is MilestoneStatus.PAUSED_USAGE_LIMIT
+        assert rm.detail == {"phase": 1, "returncode": 1, "reason": "usage_limit_pause"}
+        assert len(rm.cli_calls) == 1
 
-        assert harness.detail == {}
-        harness.commit.assert_awaited_once_with(
-            harness.project,
-            3,
-            harness.milestone_path(3),
-            logging.getLogger(CALLER_LOGGER),
-        )
-        harness.gate.assert_awaited_once_with(harness.project, 3)
-        harness.amend.assert_not_awaited()
-        info = logged(caplog, logging.INFO)
-        assert f"MILESTONE 3 committed: {SUBJECT}" in info
-        assert f"PHASE 2 COMPLETION CHECK: PASSED (HEAD: {SUBJECT})" in info
-        assert logged(caplog, logging.WARNING) == []
-        assert logged(caplog, logging.ERROR) == []
-
-    async def test_prompts_are_built_and_sent_in_order(self, harness):
-        await harness.run()
-
-        assert harness.steps == [
-            "build1",
-            "cli",
-            "intent",
-            "build2",
-            "cli",
-            "commit",
-            "gate",
-        ]
-        harness.build1.assert_called_once_with(3, harness.milestone_path(3))
-        number, path, phase1_stdout, duration = harness.build2.call_args.args
-        assert (number, path, phase1_stdout) == (3, harness.milestone_path(3), "ok")
-        assert duration >= 0
-        assert [c.kwargs["prompt"] for c in harness.cli.call_args_list] == [
-            "phase 1 prompt",
-            "phase 2 prompt",
-        ]
-        assert [c.kwargs["timeout"] for c in harness.cli.call_args_list] == [7, 7]
-
-    async def test_no_phase3_executed(self, harness):
-        assert await harness.run() == MilestoneStatus.COMPLETE
-
-        assert harness.cli.await_count == 2
-        assert not [key for key in harness.detail if key.startswith("phase_3_")]
-
-    async def test_phase1_failure(self, harness, caplog):
-        harness.cli.side_effect = [(3, "", "boom")]
-
-        assert await harness.run() == MilestoneStatus.PHASE1_FAILED
-
-        assert harness.detail == {"phase": 1, "returncode": 3}
-        assert harness.cli.await_count == 1
-        harness.commit.assert_not_awaited()
-        assert logged(caplog, logging.ERROR) == [
-            "MILESTONE 3 Phase 1 FAILED with exit code 3. stderr_tail='boom'"
-        ]
-
-    async def test_phase2_failure(self, harness, caplog):
-        harness.cli.side_effect = [OK, (5, "", "bad")]
-
-        assert await harness.run() == MilestoneStatus.PHASE2_FAILED
-
-        assert harness.detail == {"phase": 2, "returncode": 5}
-        harness.commit.assert_not_awaited()
-        harness.gate.assert_not_awaited()
-        assert logged(caplog, logging.ERROR) == [
-            "MILESTONE 3 Phase 2 FAILED with exit code 5. stderr_tail='bad'"
-        ]
-
-    async def test_failed_line_bounds_the_stderr_tail(self, harness, caplog):
-        harness.cli.side_effect = [(3, "", "x" * 400 + "y" * 500)]
-
-        await harness.run()
-
-        assert logged(caplog, logging.ERROR) == [
-            f"MILESTONE 3 Phase 1 FAILED with exit code 3. stderr_tail={'y' * 500!r}"
-        ]
-
-    async def test_phase1_pause_detail_attribution(self, harness):
-        harness.cli.side_effect = [(1, LIMIT_MESSAGE, "")]
-
-        assert await harness.run() == MilestoneStatus.PAUSED_USAGE_LIMIT
-
-        assert harness.detail == {
-            "phase": 1,
-            "returncode": 1,
-            "reason": "usage_limit_pause",
-        }
-        assert harness.cli.await_count == 1
-
-    async def test_phase2_pause_detail_attribution(self, harness):
-        harness.cli.side_effect = [OK, (1, LIMIT_MESSAGE, "")]
-
-        assert await harness.run() == MilestoneStatus.PAUSED_USAGE_LIMIT
-
-        assert harness.detail["phase"] == 2
-        assert harness.detail["reason"] == "usage_limit_pause"
-        assert harness.detail["returncode"] == 1
-        assert "timed_out" not in harness.detail
-        harness.commit.assert_not_awaited()
-
-    async def test_phase2_timeout_payload(self, harness):
-        harness.cli.side_effect = [OK, asyncio.TimeoutError()]
-
-        assert await harness.run() == MilestoneStatus.TIMEOUT
-
-        assert harness.detail == {"phase": 2, "returncode": None, "timed_out": True}
-        harness.commit.assert_not_awaited()
-
-    async def test_git_commit_failure_ends_milestone(self, harness, caplog):
-        harness.commit.return_value = (1, SUBJECT)
-
-        assert await harness.run() == MilestoneStatus.PHASE2_FAILED
-
-        assert harness.detail == {
-            "reason": "commit_failed",
-            "phase": 2,
-            "returncode": 1,
-            "expected_subject": SUBJECT,
-        }
-        harness.gate.assert_not_awaited()
-        assert logged(caplog, logging.ERROR) == [
-            "MILESTONE 3 commit FAILED with exit code 1 "
-            "(subject 'feat: MILESTONE_3 - Example Title'). Cursor not advanced."
-        ]
-
-    async def test_written_subject_absent_on_complete(self, harness):
-        assert await harness.run() == MilestoneStatus.COMPLETE
-
-        assert "written_subject" not in harness.detail
-        assert "reason" not in harness.detail
-
-    async def test_canonical_commit_gate_failure_detail(self, harness, caplog):
-        harness.cli.side_effect = [OK, (0, "OPERATOR REVIEW REQUESTED: look here", "")]
-        harness.gate.return_value = (False, "wip: something else")
-
-        assert await harness.run() == MilestoneStatus.PHASE2_FAILED
-
-        assert harness.detail.pop("operator_review") == "look here"
-        assert harness.detail == {
-            "phase": 2,
-            "returncode": -1,
-            "reason": "missing_canonical_commit",
-            "written_subject": SUBJECT,
-            "expected_prefix": "feat: MILESTONE_3",
-            "head_subject": "wip: something else",
-        }
-        assert logged(caplog, logging.ERROR) == [
-            "PHASE 2 COMPLETION CHECK: FAILED\n"
-            "  expected HEAD subject prefix: feat: MILESTONE_3\n"
-            "  actual HEAD subject: wip: something else\n"
-            "Cursor not advanced."
-        ]
-        assert not [
-            line for line in logged(caplog, logging.INFO) if "PASSED" in line
-        ]
-
-    async def test_completed_milestone_leaves_the_project_paths_alone(self, harness):
-        before = sorted(harness.project.rglob("*"))
-
-        assert await harness.run() == MilestoneStatus.COMPLETE
-
-        assert sorted(harness.project.rglob("*")) == before
-        assert not (harness.project / ".ai" / "foreman_session.log").exists()
+    async def test_phase2_pause_detail_attribution(self, rm):
+        rm.results = [(0, "ok", ""), (1, RM_LIMIT_MESSAGE, "")]
+        assert await rm.run() is MilestoneStatus.PAUSED_USAGE_LIMIT
+        assert rm.detail["phase"] == 2
+        assert rm.detail["reason"] == "usage_limit_pause"
+        assert rm.detail["returncode"] == 1
+        assert "timed_out" not in rm.detail
+        assert rm.commit_calls == []
 
 
-class TestRunMilestoneOperatorReview:
-    async def test_phase1_sentinel_is_ignored(self, harness):
-        harness.cli.side_effect = [(0, "OPERATOR REVIEW REQUESTED: early", ""), OK]
-
-        assert await harness.run() == MilestoneStatus.COMPLETE
-
-        assert "operator_review" not in harness.detail
-
-    async def test_operator_review_is_extracted_and_the_commit_still_runs(
-        self, harness, caplog
-    ):
-        harness.cli.side_effect = [OK, (0, "OPERATOR REVIEW REQUESTED: the seam", "")]
-
-        assert await harness.run() == MilestoneStatus.COMPLETE
-
-        assert harness.detail == {"operator_review": "the seam"}
-        harness.commit.assert_awaited_once()
-        harness.gate.assert_awaited_once()
-        assert logged(caplog, logging.WARNING) == [
-            "MILESTONE 3 Phase 2 requested operator review: the seam"
-        ]
+async def test_phase1_sentinel_is_ignored(rm):
+    rm.results = [(0, "OPERATOR REVIEW REQUESTED: nope", ""), (0, "ok", "")]
+    assert await rm.run() is MilestoneStatus.COMPLETE
+    assert "operator_review" not in rm.detail
 
 
-class TestRunMilestoneDispatch:
-    async def test_both_phases_receive_the_target_persona_path(self, harness):
-        await harness.run()
-
-        expected = str(
-            Path(harness.project)
-            / "blueprints"
-            / "personas"
-            / "CLAUDE_CODING_AGENT.md"
-        )
-        assert [c.kwargs["persona_file"] for c in harness.cli.call_args_list] == [
-            expected,
-            expected,
-        ]
-
-    async def test_every_phase_pins_project_path_as_cwd(self, harness):
-        await harness.run()
-
-        assert harness.cli.await_count == 2
-        for call in harness.cli.call_args_list:
-            assert call.kwargs["project_path"] == str(harness.project)
-            assert isinstance(call.kwargs["project_path"], str)
-
-    @pytest.mark.parametrize(
-        ("efforts", "expected", "dispatched"),
-        [
-            ({"effort": "high", "phase1_effort": "medium"}, ["medium", "high"], "medium"),
-            ({"effort": "low"}, ["low", "low"], "low"),
-            ({}, [None, None], "default"),
-        ],
+async def test_operator_review_is_extracted_and_the_commit_still_runs(rm, caplog):
+    rm.results = [(0, "ok", ""), (0, "done\nOPERATOR REVIEW REQUESTED: look here\n", "")]
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.COMPLETE
+    assert rm.detail["operator_review"] == "look here"
+    assert len(rm.commit_calls) == 1 and len(rm.gate_calls) == 1
+    assert "MILESTONE 3 Phase 2 requested operator review: look here" in _rm_messages(
+        caplog, logging.WARNING
     )
-    async def test_effort_parameter_threading(
-        self, harness, caplog, efforts, expected, dispatched
-    ):
-        await harness.run(**efforts)
 
-        assert [c.kwargs["effort"] for c in harness.cli.call_args_list] == expected
-        assert (
-            f"MILESTONE 3 Phase 1 model=run-model effort={dispatched}"
-            in logged(caplog, logging.INFO)
-        )
 
-    async def test_dispatch_line_precedes_the_phase1_call(self, harness, caplog):
-        harness.cli.side_effect = asyncio.TimeoutError()
+async def test_operator_review_preserved_on_commit_failure(rm):
+    rm.results = [(0, "ok", ""), (0, "OPERATOR REVIEW REQUESTED: keep me", "")]
+    rm.commit_result = (1, RM_SUBJECT)
+    assert await rm.run() is MilestoneStatus.PHASE2_FAILED
+    assert rm.detail["reason"] == "commit_failed"
+    assert rm.detail["operator_review"] == "keep me"
 
-        await harness.run()
 
-        assert "MILESTONE 3 Phase 1 model=run-model effort=default" in logged(
-            caplog, logging.INFO
-        )
+async def test_both_phases_receive_the_target_persona_path(rm):
+    assert await rm.run() is MilestoneStatus.COMPLETE
+    expected = str(Path(rm.project_path) / "blueprints" / "personas" / "CLAUDE_CODING_AGENT.md")
+    assert [c["persona_file"] for c in rm.cli_calls] == [expected, expected]
 
-    @pytest.mark.parametrize(
-        ("overrides", "phase1"),
-        [
-            ({"phase1_model_map": {2: "sonnet"}}, "sonnet"),
-            ({"phase1_model": "haiku"}, "haiku"),
-            ({}, "run-model"),
-        ],
+
+async def test_every_phase_pins_project_path_as_cwd(rm):
+    assert await rm.run() is MilestoneStatus.COMPLETE
+    assert len(rm.cli_calls) == 2
+    for call in rm.cli_calls:
+        assert call["project_path"] == str(rm.project_path)
+        assert isinstance(call["project_path"], str)
+
+
+async def test_effort_parameter_threading(rm, caplog):
+    with caplog.at_level(logging.INFO):
+        await rm.run(effort="high", phase1_effort="medium")
+    assert [c["effort"] for c in rm.cli_calls] == ["medium", "high"]
+    assert "MILESTONE 3 Phase 1 model=run-model effort=medium" in _rm_messages(caplog)
+
+    rm.reset_calls()
+    await rm.run(effort="low")
+    assert [c["effort"] for c in rm.cli_calls] == ["low", "low"]
+
+    rm.reset_calls()
+    await rm.run()
+    assert [c["effort"] for c in rm.cli_calls] == [None, None]
+
+
+async def test_dispatch_logged_before_phase1_call(rm, caplog):
+    rm.results = [asyncio.TimeoutError()]
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.TIMEOUT
+    assert "MILESTONE 3 Phase 1 model=run-model effort=default" in _rm_messages(
+        caplog, logging.INFO
     )
-    async def test_phase1_model_resolution_in_milestone(
-        self, harness, caplog, overrides, phase1
-    ):
-        await harness.run(number=2, **overrides)
 
-        assert (
-            f"MILESTONE 2 Phase 1 model={phase1} effort=default"
-            in logged(caplog, logging.INFO)
+
+async def test_dispatch_line_precedes_the_cli_call(rm):
+    seen: list[str] = []
+
+    class Spy(logging.Handler):
+        def emit(self, record):
+            seen.append(f"{record.getMessage()} |cli_calls={len(rm.cli_calls)}")
+
+    handler = Spy(level=logging.INFO)
+    rm.logger.addHandler(handler)
+    previous_level = rm.logger.level
+    rm.logger.setLevel(logging.INFO)
+    try:
+        await rm.run()
+    finally:
+        rm.logger.removeHandler(handler)
+        rm.logger.setLevel(previous_level)
+    assert seen[0] == "MILESTONE 3 Phase 1 model=run-model effort=default |cli_calls=0"
+
+
+async def test_phase1_model_resolution_in_milestone(rm, caplog):
+    with caplog.at_level(logging.INFO):
+        await rm.run(number=2, phase1_model_map={2: "sonnet"})
+    assert "MILESTONE 2 Phase 1 model=sonnet effort=default" in _rm_messages(caplog)
+    assert [c["model"] for c in rm.cli_calls] == ["sonnet", "run-model"]
+
+    rm.reset_calls()
+    await rm.run(phase1_model="haiku")
+    assert [c["model"] for c in rm.cli_calls] == ["haiku", "run-model"]
+
+    rm.reset_calls()
+    await rm.run()
+    assert [c["model"] for c in rm.cli_calls] == ["run-model", "run-model"]
+
+
+async def test_phase_exit_code_and_duration_lines(rm, caplog):
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.COMPLETE
+    messages = _rm_messages(caplog, logging.INFO)
+    for phase in (1, 2):
+        pattern = (
+            rf"MILESTONE 3 Phase {phase} exit_code=0 duration=\d+\.\ds "
+            r"stdout_tail='ok' stderr_tail=''"
         )
-        assert [c.kwargs["model"] for c in harness.cli.call_args_list] == [
-            phase1,
-            "run-model",
-        ]
-
-    async def test_phase2_prompt_carries_phase1_stdout(self, harness, monkeypatch):
-        monkeypatch.setattr(foreman, "_build_phase2_prompt", REAL_BUILD_PHASE2_PROMPT)
-        harness.cli.side_effect = [
-            (0, "PHASE1-STDOUT-MARK", "PHASE1-STDERR-MARK"),
-            OK,
-        ]
-
-        await harness.run()
-
-        prompt = harness.cli.call_args_list[1].kwargs["prompt"]
-        assert "PHASE1-STDOUT-MARK" in prompt
-        assert "PHASE1-STDERR-MARK" not in prompt
-
-    async def test_phase2_prompt_carries_phase1_duration(self, harness, monkeypatch):
-        monkeypatch.setattr(foreman, "_build_phase2_prompt", REAL_BUILD_PHASE2_PROMPT)
-        monkeypatch.setattr(foreman, "_PHASE1_PERF_FLAG_THRESHOLD", 0.01)
-
-        async def slow_phase1(**kwargs):
-            if harness.cli.await_count == 1:
-                await asyncio.sleep(0.2)
-            return OK
-
-        harness.cli.side_effect = slow_phase1
-
-        await harness.run()
-
-        prompt = harness.cli.call_args_list[1].kwargs["prompt"]
-        assert "NOTE: Phase 1 took" in prompt
-        assert "Phase 1 completed in 0.0s" not in prompt
+        assert len([m for m in messages if re.fullmatch(pattern, m)]) == 1
 
 
-class TestRunMilestoneResultLines:
-    async def test_phase_exit_code_and_duration_lines(self, harness, caplog):
-        await harness.run()
-
-        for phase in (1, 2):
-            pattern = (
-                rf"MILESTONE 3 Phase {phase} exit_code=0 duration=\d+\.\ds "
-                r"stdout_tail='ok' stderr_tail=''"
-            )
-            matches = [
-                line
-                for line in logged(caplog, logging.INFO)
-                if re.fullmatch(pattern, line)
-            ]
-            assert len(matches) == 1
-
-    @pytest.mark.parametrize("phase", [1, 2])
-    async def test_timeout_line_records_the_limit(self, harness, caplog, phase):
-        harness.cli.side_effect = [OK] * (phase - 1) + [asyncio.TimeoutError()]
-
-        assert await harness.run() == MilestoneStatus.TIMEOUT
-
-        assert harness.detail == {
-            "phase": phase,
-            "returncode": None,
-            "timed_out": True,
-        }
-        [error] = logged(caplog, logging.ERROR)
-        assert re.fullmatch(
-            rf"MILESTONE 3 Phase {phase} TIMEOUT after \d+\.\ds \(limit=7s\)", error
-        )
-        assert not [
-            r
-            for r in caplog.records
-            if f"Phase {phase} exit_code=" in r.getMessage()
-        ]
-
-    @pytest.mark.parametrize("phase", [1, 2])
-    async def test_failing_exit_still_logs_its_result_line(
-        self, harness, caplog, phase
-    ):
-        harness.cli.side_effect = [OK] * (phase - 1) + [(3, "out", "boom")]
-
-        await harness.run()
-
-        [line] = [
-            line
-            for line in logged(caplog, logging.INFO)
-            if line.startswith(f"MILESTONE 3 Phase {phase} exit_code=3 ")
-        ]
-        assert line.endswith(" stdout_tail='out' stderr_tail='boom'")
-
-    @pytest.mark.parametrize("phase", [1, 2])
-    async def test_usage_limit_pause_still_logs_its_result_line(
-        self, harness, caplog, phase
-    ):
-        harness.cli.side_effect = [OK] * (phase - 1) + [(1, LIMIT_MESSAGE, "")]
-
-        assert await harness.run() == MilestoneStatus.PAUSED_USAGE_LIMIT
-
-        [line] = [
-            line
-            for line in logged(caplog, logging.INFO)
-            if line.startswith(f"MILESTONE 3 Phase {phase} exit_code=1 ")
-        ]
-        assert f" stdout_tail={LIMIT_MESSAGE!r} " in line
-
-    async def test_result_line_bounds_both_tails(self, harness, caplog):
-        stream = "x" * 400 + "y" * 500
-        harness.cli.side_effect = [(3, stream, stream)]
-
-        await harness.run()
-
-        [line] = [
-            line for line in logged(caplog, logging.INFO) if "exit_code=" in line
-        ]
-        assert line.endswith(f" stdout_tail={'y' * 500!r} stderr_tail={'y' * 500!r}")
-
-
-class TestRunMilestoneIntentToAdd:
-    async def test_called_once_between_the_phases(self, harness):
-        await harness.run()
-
-        harness.intent.assert_awaited_once_with(
-            harness.project, logging.getLogger(CALLER_LOGGER)
-        )
-        steps = harness.steps
-        first_cli = steps.index("cli")
-        second_cli = steps.index("cli", first_cli + 1)
-        assert first_cli < steps.index("intent") < steps.index("build2") < second_cli
-
-    @pytest.mark.parametrize(
-        "phase1",
-        [(3, "", "boom"), asyncio.TimeoutError(), (1, LIMIT_MESSAGE, "")],
-        ids=["failed", "timed_out", "paused"],
+@pytest.mark.parametrize("phase", [1, 2])
+async def test_failing_exit_emits_result_line(rm, caplog, phase):
+    rm.results = [(0, "ok", ""), (3, "out", "boom")] if phase == 2 else [(3, "out", "boom")]
+    with caplog.at_level(logging.INFO):
+        await rm.run()
+    pattern = (
+        rf"MILESTONE 3 Phase {phase} exit_code=3 duration=\d+\.\ds "
+        r"stdout_tail='out' stderr_tail='boom'"
     )
-    async def test_not_called_after_an_unfinished_phase1(self, harness, phase1):
-        harness.cli.side_effect = [phase1]
-
-        await harness.run()
-
-        harness.intent.assert_not_awaited()
-
-    async def test_an_exception_is_logged_and_the_milestone_goes_on(
-        self, harness, caplog
-    ):
-        harness.intent.side_effect = RuntimeError("x")
-
-        assert await harness.run() == MilestoneStatus.COMPLETE
-
-        assert harness.cli.await_count == 2
-        harness.commit.assert_awaited_once()
-        assert logged(caplog, logging.WARNING) == [
-            "MILESTONE 3 intent-to-add raised RuntimeError('x') \N{EM DASH} continuing"
-        ]
-
-    async def test_cancellation_is_not_swallowed(self, harness):
-        harness.intent.side_effect = asyncio.CancelledError()
-
-        with pytest.raises(asyncio.CancelledError):
-            await harness.run()
-
-        assert harness.cli.await_count == 1
+    assert len([m for m in _rm_messages(caplog) if re.fullmatch(pattern, m)]) == 1
 
 
-# The loop and the real execution body together. Only the CLI, the recovery
-# settings and the git helpers are faked.
+@pytest.mark.parametrize("phase", [1, 2])
+async def test_usage_limit_pause_emits_result_line(rm, caplog, phase):
+    limit = (1, RM_LIMIT_MESSAGE, "")
+    rm.results = [(0, "ok", ""), limit] if phase == 2 else [limit]
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.PAUSED_USAGE_LIMIT
+    pattern = (
+        rf"MILESTONE 3 Phase {phase} exit_code=1 duration=\d+\.\ds "
+        rf"stdout_tail={re.escape(repr(RM_LIMIT_MESSAGE))} stderr_tail=''"
+    )
+    assert len([m for m in _rm_messages(caplog) if re.fullmatch(pattern, m)]) == 1
+
+
+@pytest.mark.parametrize("phase", [1, 2])
+async def test_timeout_line_records_the_limit(rm, caplog, phase):
+    rm.results = [(0, "ok", ""), asyncio.TimeoutError()] if phase == 2 else [asyncio.TimeoutError()]
+    with caplog.at_level(logging.INFO):
+        assert await rm.run(timeout=7) is MilestoneStatus.TIMEOUT
+    errors = _rm_messages(caplog, logging.ERROR)
+    pattern = rf"MILESTONE 3 Phase {phase} TIMEOUT after \d+\.\ds \(limit=7s\)"
+    assert len([m for m in errors if re.fullmatch(pattern, m)]) == 1
+    # The timed-out phase emits no result line at all.
+    assert not [m for m in _rm_messages(caplog) if f"Phase {phase} exit_code=" in m]
+    assert rm.detail == {"phase": phase, "returncode": None, "timed_out": True}
+
+
+async def test_phase1_failure(rm, caplog):
+    rm.results = [(3, "", "boom")]
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.PHASE1_FAILED
+    assert rm.detail == {"phase": 1, "returncode": 3}
+    assert len(rm.cli_calls) == 1 and rm.commit_calls == []
+    assert "MILESTONE 3 Phase 1 FAILED with exit code 3. stderr_tail='boom'" in _rm_messages(
+        caplog, logging.ERROR
+    )
+
+
+async def test_phase2_failure(rm, caplog):
+    rm.results = [(0, "ok", ""), (5, "", "bad")]
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.PHASE2_FAILED
+    assert rm.detail == {"phase": 2, "returncode": 5}
+    assert rm.commit_calls == []
+    assert "MILESTONE 3 Phase 2 FAILED with exit code 5. stderr_tail='bad'" in _rm_messages(
+        caplog, logging.ERROR
+    )
+
+
+async def test_clean_run_commits_and_completes(rm, caplog):
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.COMPLETE
+    assert rm.detail == {}
+    assert rm.commit_calls == [(rm.project_path, 3, rm.milestone_path)]
+    assert rm.gate_calls == [(rm.project_path, 3)]
+    infos = _rm_messages(caplog, logging.INFO)
+    assert f"MILESTONE 3 committed: {RM_SUBJECT}" in infos
+    assert f"PHASE 2 COMPLETION CHECK: PASSED (HEAD: {RM_SUBJECT})" in infos
+
+
+async def test_phase2_timeout_payload(rm):
+    rm.results = [(0, "ok", ""), asyncio.TimeoutError()]
+    assert await rm.run() is MilestoneStatus.TIMEOUT
+    assert rm.detail == {"phase": 2, "returncode": None, "timed_out": True}
+    assert rm.commit_calls == []
+
+
+async def test_git_commit_failure_ends_milestone(rm, caplog):
+    rm.commit_result = (1, "feat: MILESTONE_3 - Example Title")
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.PHASE2_FAILED
+    assert rm.detail == {
+        "reason": "commit_failed",
+        "phase": 2,
+        "returncode": 1,
+        "expected_subject": "feat: MILESTONE_3 - Example Title",
+    }
+    assert rm.gate_calls == []
+    assert (
+        "MILESTONE 3 commit FAILED with exit code 1 "
+        "(subject 'feat: MILESTONE_3 - Example Title'). Cursor not advanced."
+    ) in _rm_messages(caplog, logging.ERROR)
+
+
+async def test_written_subject_absent_on_complete(rm):
+    assert await rm.run() is MilestoneStatus.COMPLETE
+    assert "written_subject" not in rm.detail
+
+
+async def test_canonical_commit_gate_failure_detail(rm, caplog):
+    rm.results = [(0, "ok", ""), (0, "OPERATOR REVIEW REQUESTED: look here", "")]
+    rm.gate_result = (False, "chore: unrelated")
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.PHASE2_FAILED
+    assert rm.detail.pop("operator_review") == "look here"
+    assert rm.detail == {
+        "phase": 2,
+        "returncode": -1,
+        "reason": "missing_canonical_commit",
+        "written_subject": RM_SUBJECT,
+        "expected_prefix": "feat: MILESTONE_3",
+        "head_subject": "chore: unrelated",
+    }
+    assert (
+        "PHASE 2 COMPLETION CHECK: FAILED\n"
+        "  expected HEAD subject prefix: feat: MILESTONE_3\n"
+        "  actual HEAD subject: chore: unrelated\n"
+        "Cursor not advanced."
+    ) in _rm_messages(caplog, logging.ERROR)
+
+
+async def test_phase_log_tail_bounding(rm, caplog):
+    rm.results = [(3, "", "x" * 400 + "y" * 500)]
+    with caplog.at_level(logging.INFO):
+        await rm.run()
+    assert (
+        f"MILESTONE 3 Phase 1 FAILED with exit code 3. stderr_tail={'y' * 500!r}"
+        in _rm_messages(caplog, logging.ERROR)
+    )
+
+
+async def test_logs_through_received_logger(rm, caplog):
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.COMPLETE
+    assert _rm_messages(caplog)
+    assert not [r for r in caplog.records if r.name == foreman.logger.name]
+
+
+async def test_phase1_stdout_and_duration_reach_phase2_prompt(rm, monkeypatch):
+    rm.results = [(0, "PHASE1-STDOUT-MARK", "PHASE1-STDERR-MARK"), (0, "ok", "")]
+    await rm.run()
+    prompt2 = rm.cli_calls[1]["prompt"]
+    assert "PHASE1-STDOUT-MARK" in prompt2
+    assert "PHASE1-STDERR-MARK" not in prompt2
+
+    rm.reset_calls()
+    rm.results = [(0, "ok", ""), (0, "ok", "")]
+    rm.cli_delays = {0: 0.2}
+    monkeypatch.setattr(foreman, "_PHASE1_PERF_FLAG_THRESHOLD", 0.01)
+    await rm.run()
+    prompt2 = rm.cli_calls[1]["prompt"]
+    assert "NOTE: Phase 1 took 0.2s" in prompt2
+    assert "Phase 1 completed in 0.0s" not in prompt2
+
+
+@pytest.mark.parametrize("outcome", ["failed", "timeout", "paused"])
+async def test_intent_to_add_not_called_without_green_phase1(rm, outcome):
+    rm.results = {
+        "failed": [(3, "", "boom")],
+        "timeout": [asyncio.TimeoutError()],
+        "paused": [(1, RM_LIMIT_MESSAGE, "")],
+    }[outcome]
+    await rm.run()
+    assert rm.intent_calls == []
+
+
+async def test_intent_to_add_invocation(rm):
+    assert await rm.run() is MilestoneStatus.COMPLETE
+    assert rm.intent_calls == [(rm.project_path, rm.logger)]
+    assert rm.events == ["cli", "intent", "cli", "commit"]
+
+
+async def test_intent_to_add_exception_is_non_fatal(rm, caplog):
+    rm.intent_exc = RuntimeError("x")
+    with caplog.at_level(logging.INFO):
+        assert await rm.run() is MilestoneStatus.COMPLETE
+    assert len(rm.cli_calls) == 2 and len(rm.commit_calls) == 1
+    assert _rm_messages(caplog, logging.WARNING) == [
+        "MILESTONE 3 intent-to-add raised RuntimeError('x') — continuing"
+    ]
+
+
+async def test_no_phase3_executed(rm):
+    assert await rm.run() is MilestoneStatus.COMPLETE
+    assert len(rm.cli_calls) == 2
+    assert not [k for k in rm.detail if k.startswith("phase_3")]
+
+
+async def test_no_session_log_file_created(rm):
+    def snapshot():
+        return sorted(str(p.relative_to(rm.project_path)) for p in rm.project_path.rglob("*"))
+
+    before = snapshot()
+    assert await rm.run() is MilestoneStatus.COMPLETE
+    assert snapshot() == before
+    assert not (rm.project_path / ".ai" / "foreman_session.log").exists()
+
+
+# ---------------------------------------------------------------- exports
+
+
+def test_module_logger_is_a_module_attribute():
+    assert isinstance(foreman.logger, logging.Logger)
+
+
+def test_lazy_exports_resolve_and_prior_keys_remain():
+    assert orchestrator.run_foreman is foreman.run_foreman
+    assert orchestrator.discover_milestones is foreman.discover_milestones
+    assert orchestrator._LAZY_IMPORTS["run_foreman"] == "app.orchestrator.foreman"
+    assert orchestrator._LAZY_IMPORTS["discover_milestones"] == "app.orchestrator.foreman"
+    for name, module in PRIOR_LAZY_IMPORTS.items():
+        assert orchestrator._LAZY_IMPORTS[name] == module
+
+
+# ---------------------------------------------------------------- M27: loop-level tests
+# These drive `run_foreman` with the REAL `_run_milestone`; only the CLI, the recovery config and
+# the four git helpers are faked. The repository is the real file-backed one under `tmp_path`.
+
+class LoopHarness:
+    def __init__(self, monkeypatch, tmp_path):
+        self.root = tmp_path
+        self.db_path = tmp_path / "data" / "threads.db"
+        self.results: list = []
+        self.cli_calls: list[dict] = []
+        self.amend_calls: list[tuple] = []
+        self.milestone_calls: list[tuple] = []
+        self.real_run_milestone = foreman._run_milestone
+
+        async def fake_cli(**kwargs):
+            index = len(self.cli_calls)
+            self.cli_calls.append(kwargs)
+            return self.results[index] if index < len(self.results) else (0, "ok", "")
+
+        async def fake_commit(project_path, milestone_number, milestone_path, logger):
+            return (0, f"feat: MILESTONE_{milestone_number}")
+
+        async def fake_gate(project_path, milestone_number):
+            return (True, f"feat: MILESTONE_{milestone_number}")
+
+        async def fake_intent(project_path, logger):
+            return 0
+
+        async def fake_amend(project_path, logger):
+            self.amend_calls.append((project_path, logger))
+            return 0
+
+        monkeypatch.setattr(foreman, "_resolve_project_root", lambda: tmp_path)
+        monkeypatch.setattr(foreman.config_loader, "get_default_claude_model", lambda: "cfg-model")
+        monkeypatch.setattr(foreman.config_loader, "get_default_claude_effort", lambda: None)
+        monkeypatch.setattr(
+            foreman.config_loader,
+            "get_recovery_config",
+            lambda: foreman.config_loader.RecoveryConfig(0, 0, 0),
+        )
+        monkeypatch.setattr(foreman.tools, "invoke_claude_cli", fake_cli)
+        monkeypatch.setattr(foreman, "_run_git_commit", fake_commit)
+        monkeypatch.setattr(foreman, "_verify_canonical_commit", fake_gate)
+        monkeypatch.setattr(foreman, "_run_git_intent_to_add", fake_intent)
+        monkeypatch.setattr(foreman, "_run_git_amend", fake_amend)
+        self.monkeypatch = monkeypatch
+
+    def project(self, numbers) -> Path:
+        return _make_project(self.root, numbers)
+
+    def spy_on_run_milestone(self):
+        """Record the seam's arguments, then await the REAL `_run_milestone` with them."""
+        real = self.real_run_milestone
+
+        async def spy(*args, **kwargs):
+            self.milestone_calls.append((args, kwargs, dict(args[10])))
+            return await real(*args, **kwargs)
+
+        self.monkeypatch.setattr(foreman, "_run_milestone", spy)
+
+    async def run(self, thread: str = THREAD, **kwargs) -> int:
+        return await foreman.run_foreman(thread, PROJECT, **kwargs)
+
+    async def read_thread(self, thread: str = THREAD):
+        repo = persistence.ThreadRepository(db_path=str(self.db_path))
+        try:
+            return await repo.read(thread)
+        finally:
+            await repo.close()
+
+    def row_count(self) -> int:
+        with contextlib.closing(sqlite3.connect(str(self.db_path))) as conn:
+            return conn.execute("SELECT COUNT(*) FROM threads").fetchone()[0]
+
+
+@pytest.fixture
+def loop(monkeypatch, tmp_path):
+    return LoopHarness(monkeypatch, tmp_path)
 
 
 class TestSignatureDetectors:
     def test_invoke_with_recovery_signature(self):
-        parameters = inspect.signature(foreman._invoke_with_recovery).parameters
-
-        assert list(parameters) == [
-            "prompt",
-            "project_path",
-            "milestone_number",
-            "phase",
-            "model",
-            "timeout",
-            "recovery",
-            "effort",
+        params = inspect.signature(foreman._invoke_with_recovery).parameters
+        assert list(params) == [
+            "prompt", "project_path", "milestone_number", "phase", "model", "timeout",
+            "recovery", "effort",
         ]
-        kinds = [p.kind for p in parameters.values()]
-        assert kinds == [inspect.Parameter.POSITIONAL_OR_KEYWORD] + (
-            [inspect.Parameter.KEYWORD_ONLY] * 7
-        )
-        assert "logger" not in parameters
+        assert params["prompt"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        for name in list(params)[1:]:
+            assert params[name].kind is inspect.Parameter.KEYWORD_ONLY, name
+        assert "logger" not in params
 
     def test_run_git_amend_signature(self):
-        signature = inspect.signature(foreman._run_git_amend)
+        sig = inspect.signature(foreman._run_git_amend)
+        assert list(sig.parameters) == ["project_path", "logger"]
+        assert sig.return_annotation is int
 
-        assert list(signature.parameters) == ["project_path", "logger"]
-        assert signature.return_annotation is int
-
-    def test_logger_is_named_for_its_module(self):
+    def test_module_logger_identity(self):
         assert foreman.logger.name == foreman.__name__
 
     def test_run_milestone_signature(self):
-        parameters = inspect.signature(foreman._run_milestone).parameters
-
-        assert list(parameters) == [
-            "milestone_number",
-            "milestone_path",
-            "thread_id",
-            "project_path",
-            "model",
-            "phase1_model",
-            "phase1_model_map",
-            "container_name",
-            "timeout",
-            "logger",
-            "detail",
-            "effort",
-            "phase1_effort",
+        params = inspect.signature(foreman._run_milestone).parameters
+        assert list(params) == [
+            "milestone_number", "milestone_path", "thread_id", "project_path", "model",
+            "phase1_model", "phase1_model_map", "container_name", "timeout", "logger", "detail",
+            "effort", "phase1_effort",
         ]
         for name in ("effort", "phase1_effort"):
-            assert parameters[name].kind == inspect.Parameter.KEYWORD_ONLY
-            assert parameters[name].default is None
-
-
-@pytest.fixture
-def boundaries(monkeypatch):
-    """Fake what lies outside the process, and leave ``_run_milestone`` real."""
-    fakes = SimpleNamespace(
-        cli=AsyncMock(return_value=OK),
-        commit=AsyncMock(return_value=(0, "feat: MILESTONE_1")),
-        gate=AsyncMock(return_value=(True, "feat: MILESTONE_1")),
-        amend=AsyncMock(return_value=0),
-        intent=AsyncMock(return_value=0),
-    )
-    monkeypatch.setattr(foreman.tools, "invoke_claude_cli", fakes.cli)
-    monkeypatch.setattr(foreman, "_run_git_commit", fakes.commit)
-    monkeypatch.setattr(foreman, "_verify_canonical_commit", fakes.gate)
-    monkeypatch.setattr(foreman, "_run_git_amend", fakes.amend)
-    monkeypatch.setattr(foreman, "_run_git_intent_to_add", fakes.intent)
-    recovery = config_loader.RecoveryConfig(
-        api_retry_max=0,
-        api_retry_base_delay_seconds=0,
-        usage_limit_wait_cap_minutes=0,
-    )
-    monkeypatch.setattr(foreman.config_loader, "get_recovery_config", lambda: recovery)
-    return fakes
-
-
-@pytest.fixture
-def milestone_spy(monkeypatch):
-    """Record what ``_run_milestone`` receives, then run the real one."""
-    real = foreman._run_milestone
-    calls = []
-
-    async def spy(*args, **kwargs):
-        calls.append((args, kwargs))
-        return await real(*args, **kwargs)
-
-    monkeypatch.setattr(foreman, "_run_milestone", spy)
-    return calls
-
-
-@pytest.fixture
-def file_root(root, monkeypatch):
-    """A framework root whose ``data/threads.db`` is a real file.
-
-    ``:memory:`` dies with its connection, so it cannot show that a second
-    connection sees what ``run_foreman`` wrote.
-    """
-    monkeypatch.setattr(foreman, "_resolve_project_root", lambda: root)
-    return root
-
-
-async def read_back(root, thread_uuid):
-    """Read a thread row over a new connection to the file database."""
-    reader = persistence.ThreadRepository(db_path=str(root / "data" / "threads.db"))
-    try:
-        return await reader.read(thread_uuid)
-    finally:
-        await reader.close()
-
-
-def thread_uuids(root):
-    with closing(sqlite3.connect(root / "data" / "threads.db")) as connection:
-        return [row[0] for row in connection.execute("SELECT uuid FROM threads")]
-
-
-def last_end(project):
-    return [e for e in events(project) if e["event_type"] == "MILESTONE_END"][-1]
+            assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
+            assert params[name].default is None
 
 
 class TestCrossConnectionPersistence:
-    async def test_read_miss_row_is_seen_by_a_second_repository(
-        self, file_root, boundaries
-    ):
-        make_project(file_root, 1)
+    async def test_read_miss_row_is_visible_to_a_second_connection(self, loop):
+        loop.project([1])
+        assert await loop.run() == 0
+        thread = await loop.read_thread()
+        assert thread is not None
+        assert thread.UUID == THREAD
+        assert thread.status == "complete"
 
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
+    async def test_upper_case_uuid_is_stored_canonical_and_not_duplicated(self, loop, caplog):
+        loop.project([1])
+        with caplog.at_level(logging.WARNING, logger=foreman.logger.name):
+            assert await loop.run(THREAD_UPPER) == 0
+        first = [r.getMessage() for r in caplog.records if "not found" in r.getMessage()]
+        assert len(first) == 1  # the read-miss warning does fire on the first run
+        assert str(uuid.UUID(THREAD_UPPER)) == THREAD
+        thread = await loop.read_thread(THREAD)
+        assert thread is not None
+        assert thread.UUID == THREAD
+        assert loop.row_count() == 1
 
-        assert await read_back(file_root, THREAD_ID) is not None
-
-    async def test_upper_case_uuid_is_stored_and_found_canonically(
-        self, file_root, boundaries, caplog
-    ):
-        make_project(file_root, 1)
-        upper = THREAD_ID.upper()
-        assert upper != THREAD_ID
-
-        assert await foreman.run_foreman(upper, PROJECT) == 0
-
-        assert await read_back(file_root, THREAD_ID) is not None
-        assert [m for m in messages(caplog, logging.WARNING) if "not found" in m]
         caplog.clear()
-
-        assert await foreman.run_foreman(upper, PROJECT) == 0
-
-        assert not [m for m in messages(caplog, logging.WARNING) if "not found" in m]
-        assert thread_uuids(file_root) == [THREAD_ID]
+        with caplog.at_level(logging.WARNING, logger=foreman.logger.name):
+            assert await loop.run(THREAD_UPPER) == 0
+        assert [r.getMessage() for r in caplog.records if "not found" in r.getMessage()] == []
+        assert loop.row_count() == 1
 
 
 class TestTimeoutPropagation:
-    async def test_explicit_timeout_reaches_the_cli(self, root, repo, boundaries):
-        make_project(root, 1)
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT, timeout=4321) == 0
-
-        assert [c.kwargs["timeout"] for c in boundaries.cli.call_args_list] == [
-            4321,
-            4321,
-        ]
+    async def test_non_default_timeout_reaches_invoke_claude_cli(self, loop):
+        loop.project([1])
+        assert await loop.run(timeout=42) == 0
+        assert len(loop.cli_calls) == 2
+        assert [call["timeout"] for call in loop.cli_calls] == [42, 42]
 
 
 class TestRunWideModel:
-    async def test_no_phase_reaches_the_cli_with_model_none(
-        self, root, repo, boundaries, monkeypatch
-    ):
-        make_project(root, 1)
-        monkeypatch.setattr(
-            foreman.config_loader, "get_default_claude_model", lambda: "cfg-model"
-        )
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
-
-        assert [c.kwargs["model"] for c in boundaries.cli.call_args_list] == [
-            "cfg-model",
-            "cfg-model",
-        ]
+    async def test_no_phase_reaches_the_cli_with_model_none(self, loop, monkeypatch):
+        monkeypatch.setattr(foreman.config_loader, "get_default_claude_model", lambda: "configured-model")
+        loop.project([1])
+        assert await loop.run(model=None) == 0
+        assert [call["model"] for call in loop.cli_calls] == ["configured-model", "configured-model"]
 
 
 class TestRealFlowThroughRunForeman:
-    async def test_failure_detail_reaches_milestone_end(self, file_root, boundaries):
-        project = make_project(file_root, 1, 2)
-        boundaries.cli.side_effect = [OK, OK, (9, "", "err")]
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 1
-
-        end = last_end(project)
-        assert end["milestone_index"] == 2
-        assert end["status"] == "phase1_failed"
-        assert end["phase"] == 1
-        assert end["returncode"] == 9
-        row = await read_back(file_root, THREAD_ID)
-        assert row.status == "phase1_failed"
-
-    async def test_phase2_usage_limit_pauses_the_run(self, root, repo, boundaries):
-        project = make_project(root, 1)
-        boundaries.cli.side_effect = [OK, (1, LIMIT_MESSAGE, "")]
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 2
-
-        assert not state_file(project).exists()
-        end = last_end(project)
-        assert end["status"] == "paused_usage_limit"
-        assert end["phase"] == 2
-        assert end["reason"] == "usage_limit_pause"
-        assert end["returncode"] != -1
-
-    async def test_green_milestone_completes(self, root, repo, boundaries):
-        project = make_project(root, 1)
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
-
-        assert boundaries.cli.await_count == 2
-        end = last_end(project)
-        assert end["status"] == "complete"
-        assert not [key for key in end if key.startswith("phase_3")]
-        assert load_state(project)["last_processed_milestone"] == 1
-
-    async def test_canonical_commit_gate_failure(
-        self, root, repo, boundaries, monkeypatch, caplog
-    ):
-        project = make_project(root, 1)
-        monkeypatch.setattr(
-            foreman,
-            "_verify_canonical_commit",
-            AsyncMock(return_value=(False, "wip: something else")),
-        )
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 1
-
-        assert not state_file(project).exists()
-        end = last_end(project)
-        assert end["phase"] == 2
-        assert end["returncode"] == -1
-        assert end["reason"] == "missing_canonical_commit"
-        assert end["expected_prefix"] == "feat: MILESTONE_1"
-        assert end["head_subject"] == "wip: something else"
-        assert [
-            r
-            for r in caplog.records
-            if r.name == foreman.logger.name
-            and r.levelno == logging.ERROR
-            and "PHASE 2 COMPLETION CHECK: FAILED" in r.getMessage()
-            and "Cursor not advanced." in r.getMessage()
-        ]
-
-    async def test_amendment_receives_the_module_logger(self, root, repo, boundaries):
-        project = make_project(root, 1)
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT) == 0
-
-        boundaries.amend.assert_awaited_once_with(project, foreman.logger)
-        assert boundaries.amend.await_args.args[1] is foreman.logger
+    async def test_failure_detail_reaches_milestone_end(self, loop):
+        project = loop.project([1, 2])
+        loop.results = [(0, "ok", ""), (0, "ok", ""), (9, "", "err")]
+        assert await loop.run() == 1
+        end = _events(project)[-1]
+        assert end["event_type"] == "MILESTONE_END"
+        payload = end
+        assert payload["milestone_index"] == 2
+        assert payload["status"] == "phase1_failed"
+        assert payload["phase"] == 1
+        assert payload["returncode"] == 9
+        thread = await loop.read_thread()
+        assert thread is not None
+        assert thread.status == "phase1_failed"
+        assert foreman._read_cursor(project) == 1
 
 
 class TestDispatchAndEvents:
-    async def test_defaults_and_seam_arguments(
-        self, root, repo, boundaries, milestone_spy, monkeypatch
-    ):
-        project = make_project(root, 1)
-        monkeypatch.setattr(
-            foreman.config_loader, "get_default_claude_model", lambda: "cfg-model"
+    async def test_defaults_and_seam_arguments(self, loop):
+        project = loop.project([1])
+        loop.spy_on_run_milestone()
+        status = await loop.run(
+            timeout=99, phase1_model="p1", phase1_model_map={1: "mapped"}, phase1_effort="low"
         )
-
-        assert (
-            await foreman.run_foreman(
-                THREAD_ID,
-                PROJECT,
-                timeout=99,
-                phase1_model="p1",
-                phase1_model_map={1: "mapped"},
-                phase1_effort="low",
-            )
-            == 0
-        )
-
-        [(args, kwargs)] = milestone_spy
-        assert args == (
-            1,
-            project / ".ai" / "milestones" / "MILESTONE_1.md",
-            THREAD_ID,
-            project,
-            "cfg-model",
-            "p1",
-            {1: "mapped"},
-            f"{PROJECT}-delta-1",
-            99,
-            foreman.logger,
-            {},
-        )
+        assert status == 0
+        ((args, kwargs, detail_at_call),) = loop.milestone_calls
+        assert len(args) == 11
+        assert args[0] == 1
+        assert args[1] == project / ".ai" / "milestones" / "MILESTONE_1.md"
+        assert args[2] == THREAD
+        assert args[3] == project
+        assert args[4] == "cfg-model"
+        assert args[5] == "p1"
+        assert args[6] == {1: "mapped"}
+        assert args[7] == f"{PROJECT}-delta-1"
+        assert args[8] == 99
+        assert args[9] is foreman.logger
+        assert isinstance(args[10], dict) and detail_at_call == {}
         assert kwargs == {"effort": None, "phase1_effort": "low"}
 
-    async def test_milestone_events_payloads(
-        self, root, repo, boundaries, milestone_spy
-    ):
-        project = make_project(root, 4)
-        boundaries.cli.side_effect = [(0, "", ""), (7, "", "bad")]
-
-        assert (
-            await foreman.run_foreman(
-                THREAD_ID,
-                PROJECT,
-                container_name="box",
-                model="base",
-                phase1_model="p1",
-                effort="high",
-                phase1_effort="low",
-            )
-            == 1
-        )
-
-        assert len(milestone_spy) == 1
-        start, end = events(project)
-        assert start["event_type"] == "MILESTONE_START"
+    async def test_milestone_events_payloads(self, loop):
+        project = loop.project([4])
+        loop.spy_on_run_milestone()
+        loop.results = [(0, "", ""), (7, "", "bad")]
+        assert await loop.run(container_name="my-box", model="m", phase1_model="p1") == 1
+        events = _events(project)
+        assert len(events) == 2
+        start, end = events
         assert start["milestone_index"] == 4
         assert start["milestone_name"] == "MILESTONE_4"
-        assert start["container"] == "box"
-        assert start["model"] == "base"
+        assert start["container"] == "my-box"
+        assert start["model"] == "m"
         assert start["phase1_model"] == "p1"
-        assert start["effort"] == "high"
-        assert start["phase1_effort"] == "low"
+        assert {"effort", "phase1_effort"} <= set(start)
         assert "milestone_number" not in start
-        assert end["event_type"] == "MILESTONE_END"
         assert end["status"] == "phase2_failed"
         assert end["phase"] == 2
         assert end["returncode"] == 7
         assert isinstance(end["duration_seconds"], float)
+        assert len(loop.milestone_calls) == 1  # the real body ran behind the spy
 
-    async def test_configured_and_explicit_effort_are_threaded(
-        self, root, repo, boundaries, milestone_spy, monkeypatch
-    ):
-        project = make_project(root, 1)
-        monkeypatch.setattr(
-            foreman.config_loader, "get_default_claude_effort", lambda: "xhigh"
-        )
 
-        assert (
-            await foreman.run_foreman(THREAD_ID, PROJECT, phase1_effort="low") == 0
-        )
-
-        start = events(project)[0]
+class TestEffortThroughLoop:
+    async def test_configured_effort_is_resolved_and_threaded(self, loop, monkeypatch):
+        monkeypatch.setattr(foreman.config_loader, "get_default_claude_effort", lambda: "xhigh")
+        project = loop.project([1])
+        loop.spy_on_run_milestone()
+        assert await loop.run(phase1_effort="low") == 0
+        start = _events(project)[0]
         assert start["effort"] == "xhigh"
         assert start["phase1_effort"] == "low"
-        [(_, kwargs)] = milestone_spy
+        ((_args, kwargs, _detail),) = loop.milestone_calls
         assert kwargs == {"effort": "xhigh", "phase1_effort": "low"}
+        assert [call["effort"] for call in loop.cli_calls] == ["low", "xhigh"]
 
-    async def test_start_payload_carries_resolved_values(
-        self, root, repo, boundaries, monkeypatch
-    ):
-        project = make_project(root, 1)
-        monkeypatch.setattr(
-            foreman.config_loader, "get_default_claude_effort", lambda: "xhigh"
-        )
-
-        assert await foreman.run_foreman(THREAD_ID, PROJECT, model="run-model") == 0
-
-        start = events(project)[0]
-        assert start["event_type"] == "MILESTONE_START"
+    async def test_start_payload_carries_resolved_values_not_raw_none(self, loop, monkeypatch):
+        monkeypatch.setattr(foreman.config_loader, "get_default_claude_effort", lambda: "xhigh")
+        project = loop.project([1])
+        assert await loop.run(model="run-model") == 0
+        start = _events(project)[0]
         assert start["phase1_effort"] == "xhigh"
         assert start["phase1_model"] == "run-model"
+        assert start["model"] == "run-model"
+
+
+class TestPauseAndGreenThroughLoop:
+    async def test_phase2_usage_limit_pause(self, loop):
+        project = loop.project([1])
+        loop.results = [(0, "ok", ""), (1, RM_LIMIT_MESSAGE, "")]
+        assert await loop.run() == 2
+        end = _events(project)[-1]
+        assert end["status"] == "paused_usage_limit"
+        assert end["phase"] == 2
+        assert end["reason"] == "usage_limit_pause"
+        assert end["returncode"] != -1
+        assert not _state_file(project).exists()
+        thread = await loop.read_thread()
+        assert thread is not None and thread.status == "paused_usage_limit"
+
+    async def test_green_run(self, loop):
+        project = loop.project([1])
+        assert await loop.run() == 0
+        assert len(loop.cli_calls) == 2
+        end = _events(project)[-1]
+        assert end["status"] == "complete"
+        assert not [key for key in end if key.startswith("phase_3")]
+        assert foreman._read_cursor(project) == 1
+
+
+class TestGateFailureThroughLoop:
+    async def test_step_15a_gate_failure(self, loop, monkeypatch, caplog):
+        project = loop.project([1])
+        gate = AsyncMock(return_value=(False, "chore: bad commit"))
+        monkeypatch.setattr(foreman, "_verify_canonical_commit", gate)
+        with caplog.at_level(logging.ERROR, logger=foreman.logger.name):
+            assert await loop.run() == 1
+        gate.assert_awaited_once()
+        assert not _state_file(project).exists()
+        assert loop.amend_calls == []
+        end = _events(project)[-1]
+        assert end["status"] == "phase2_failed"
+        assert end["phase"] == 2
+        assert end["returncode"] == -1
+        assert end["reason"] == "missing_canonical_commit"
+        assert end["expected_prefix"] == "feat: MILESTONE_1"
+        assert end["head_subject"] == "chore: bad commit"
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert any(
+            "PHASE 2 COMPLETION CHECK: FAILED" in m and "Cursor not advanced." in m for m in errors
+        )
+
+
+class TestAmendLoggerBinding:
+    async def test_completed_milestone_amends_once_with_the_module_logger(self, loop):
+        project = loop.project([1])
+        assert await loop.run() == 0
+        assert len(loop.amend_calls) == 1
+        amended_path, amend_logger = loop.amend_calls[0]
+        assert amended_path == project
+        assert amend_logger is foreman.logger

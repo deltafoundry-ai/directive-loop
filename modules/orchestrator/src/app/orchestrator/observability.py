@@ -1,8 +1,6 @@
-"""Append execution lifecycle events to a per-thread JSONL log.
+"""Observability event logger.
 
-Each event is one JSON object per line in
-``{project_path}/.claude/{thread_id}.jsonl``, with the payload's keys spread
-into the top level of the entry.
+Appends one flat JSON object per event to ``{project_path}/.claude/{thread_id}.jsonl``.
 """
 import json
 import logging
@@ -15,16 +13,8 @@ MILESTONE_START = "MILESTONE_START"
 MILESTONE_END = "MILESTONE_END"
 
 
-async def log_event(
-    project_path: str | Path, thread_id: str, event_type: str, payload: dict
-) -> None:
-    """Append one event to the thread's log.
-
-    A payload that cannot be serialized raises before anything touches the
-    disk. A disk fault is logged as a warning and the event is dropped.
-    """
-    log_dir = Path(project_path) / ".claude"
-    log_file = log_dir / f"{thread_id}.jsonl"
+async def log_event(project_path: str | Path, thread_id: str, event_type: str, payload: dict) -> None:
+    """Append one telemetry entry; a disk fault is logged and swallowed."""
     timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     entry = {
         "timestamp": timestamp,
@@ -32,16 +22,21 @@ async def log_event(
         "event_type": event_type,
         **payload,
     }
+    # Serialize before any disk access: a non-serializable payload raises TypeError
+    # here, leaving no partial or empty file behind.
     line = json.dumps(entry) + "\n"
 
+    log_dir = Path(project_path) / ".claude"
+    log_file = log_dir / f"{thread_id}.jsonl"
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
         with open(log_file, "a", encoding="utf-8") as handle:
             handle.write(line)
     except (IOError, OSError) as exc:
         logger.warning(
-            "observability: could not append %s to %s (%s) \N{EM DASH} event dropped",
+            "observability: could not append %s to %s (%s) — event dropped",
             event_type,
             log_dir,
             exc,
         )
+        return None

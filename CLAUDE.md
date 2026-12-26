@@ -77,4 +77,4 @@ amending directives or reviewing builds, unless the operator asks.
   one exists, holds a directive's history; no code reads it.
 - `.ai/milestones/`: a target's synthesized milestone specs. `.ai/RETROSPECTIVE.md` is its build
   log.
-- `blueprints/`: personas, contracts and meta-discipline; replicated into targets.
+- `blueprints/`: personas, contracts and meta-discipline, and `project-kit/`, the kit a project of its own starts from; replicated into targets.

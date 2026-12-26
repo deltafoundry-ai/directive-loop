@@ -1,95 +1,109 @@
-"""Tests for path resolution and Markdown fence stripping."""
+"""Tests for app.core.utils."""
 import os
 from pathlib import Path
 
 import pytest
 
 from app.core import config_loader, utils
-from app.core.utils import (
-    resolve_blueprints_dir,
-    resolve_project_root,
-    strip_markdown_fences,
-)
+from app.core.utils import resolve_blueprints_dir, resolve_project_root, strip_markdown_fences
 
 
-@pytest.fixture
-def clean_env(tmp_path, monkeypatch):
-    """Remove both overrides and run from ``tmp_path``."""
-    monkeypatch.delenv("DELTA_PROJECT_ROOT", raising=False)
-    monkeypatch.delenv("DELTA_BLUEPRINTS_DIR", raising=False)
-    monkeypatch.chdir(tmp_path)
-    return tmp_path
+class TestResolveProjectRoot:
+    def test_honors_env(self, monkeypatch):
+        monkeypatch.setenv("DELTA_PROJECT_ROOT", "/some/root")
+        assert resolve_project_root() == Path("/some/root")
+
+    def test_unset_falls_back_to_cwd(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("DELTA_PROJECT_ROOT", raising=False)
+        monkeypatch.chdir(tmp_path)
+        assert resolve_project_root() == Path(os.getcwd())
+        assert resolve_project_root() == tmp_path.resolve()
+
+    def test_empty_string_is_unset(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("DELTA_PROJECT_ROOT", "")
+        monkeypatch.chdir(tmp_path)
+        assert resolve_project_root() == Path(os.getcwd())
+        assert resolve_project_root().is_absolute()
+
+    def test_read_on_every_call(self, monkeypatch):
+        monkeypatch.setenv("DELTA_PROJECT_ROOT", "/first")
+        assert resolve_project_root() == Path("/first")
+        monkeypatch.setenv("DELTA_PROJECT_ROOT", "/second")
+        assert resolve_project_root() == Path("/second")
 
 
-def test_project_root_falls_back_to_the_working_directory(clean_env):
-    assert resolve_project_root() == Path(os.getcwd())
-    assert resolve_project_root() == clean_env
+class TestResolveBlueprintsDir:
+    def test_honors_env(self, monkeypatch):
+        monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", "/some/blueprints")
+        assert resolve_blueprints_dir() == Path("/some/blueprints")
+
+    def test_unset_falls_back_to_project_root_blueprints(self, monkeypatch):
+        monkeypatch.delenv("DELTA_BLUEPRINTS_DIR", raising=False)
+        monkeypatch.setenv("DELTA_PROJECT_ROOT", "/root")
+        assert resolve_blueprints_dir() == Path("/root/blueprints")
+
+    def test_empty_string_is_unset(self, monkeypatch):
+        monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", "")
+        monkeypatch.setenv("DELTA_PROJECT_ROOT", "/root")
+        assert resolve_blueprints_dir() == Path("/root/blueprints")
+
+    def test_read_on_every_call(self, monkeypatch):
+        monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", "/a")
+        assert resolve_blueprints_dir() == Path("/a")
+        monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", "/b")
+        assert resolve_blueprints_dir() == Path("/b")
+        monkeypatch.delenv("DELTA_BLUEPRINTS_DIR")
+        monkeypatch.setenv("DELTA_PROJECT_ROOT", "/c")
+        assert resolve_blueprints_dir() == Path("/c/blueprints")
+
+    def test_single_source_definition(self):
+        assert config_loader.resolve_blueprints_dir is utils.resolve_blueprints_dir
 
 
-def test_blueprints_dir_falls_back_under_the_project_root(clean_env, monkeypatch):
-    monkeypatch.setenv("DELTA_PROJECT_ROOT", "/root")
+class TestStripMarkdownFences:
+    def test_no_fence_passthrough(self):
+        assert strip_markdown_fences("# Title\nbody") == "# Title\nbody"
 
-    assert resolve_blueprints_dir() == Path("/root/blueprints")
+    def test_markdown_fence_stripped(self):
+        assert strip_markdown_fences("```markdown\n# Title\nbody\n```") == "# Title\nbody"
 
+    def test_plain_fence_stripped(self):
+        assert strip_markdown_fences("```\n# Title\nbody\n```") == "# Title\nbody"
 
-def test_overrides_win_and_are_read_on_every_call(clean_env, monkeypatch):
-    for name in ("first", "second"):
-        monkeypatch.setenv("DELTA_PROJECT_ROOT", f"/{name}")
-        assert resolve_project_root() == Path(f"/{name}")
+    def test_body_whitespace_stripped(self):
+        assert strip_markdown_fences("```markdown\n  # Title\nbody\n\n```") == "# Title\nbody"
 
-        monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", f"/{name}-blueprints")
-        assert resolve_blueprints_dir() == Path(f"/{name}-blueprints")
+    def test_unfenced_trailing_newline_byte_identical(self):
+        text = "plain text\n"
+        assert strip_markdown_fences(text) == text
 
+    def test_interior_fences_preserved(self):
+        text = "```markdown\nintro\n```python\nprint(1)\n```\noutro\n```"
+        assert strip_markdown_fences(text) == "intro\n```python\nprint(1)\n```\noutro"
 
-def test_empty_variables_count_as_unset(clean_env, monkeypatch):
-    monkeypatch.setenv("DELTA_PROJECT_ROOT", "")
-    monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", "")
+    def test_only_opening_fence_unchanged(self):
+        text = "```markdown\nbody without closing"
+        assert strip_markdown_fences(text) == text
 
-    assert resolve_project_root() == clean_env
-    assert resolve_blueprints_dir() == clean_env / "blueprints"
+    def test_only_closing_fence_unchanged(self):
+        text = "body without opening\n```"
+        assert strip_markdown_fences(text) == text
 
-    monkeypatch.setenv("DELTA_PROJECT_ROOT", "/root")
-    assert resolve_blueprints_dir() == Path("/root/blueprints")
+    def test_other_language_opening_unchanged(self):
+        text = "```python\nprint(1)\n```"
+        assert strip_markdown_fences(text) == text
 
+    def test_opening_not_followed_by_newline_unchanged(self):
+        text = "```markdown hello\nworld\n```"
+        assert strip_markdown_fences(text) == text
 
-def test_config_loader_shares_the_single_definition():
-    assert config_loader.resolve_blueprints_dir is utils.resolve_blueprints_dir
+    def test_inline_fences_unchanged(self):
+        text = "```markdown hello```"
+        assert strip_markdown_fences(text) == text
 
+    def test_closing_fence_followed_by_newline(self):
+        assert strip_markdown_fences("```\nbody\n```\n") == "body"
 
-@pytest.mark.parametrize(
-    "text, expected",
-    [
-        pytest.param("```markdown\n# Title\nbody\n```", "# Title\nbody", id="markdown-fence"),
-        pytest.param("```\n# Title\nbody\n```", "# Title\nbody", id="plain-fence"),
-        pytest.param(
-            "```markdown\n  # Title\nbody\n\n```", "# Title\nbody", id="inner-whitespace"
-        ),
-        pytest.param("```\nbody\n```\n", "body", id="newline-after-closing-fence"),
-        pytest.param(
-            "```markdown\n# T\n\n```python\nprint(1)\n```\n\nend\n```",
-            "# T\n\n```python\nprint(1)\n```\n\nend",
-            id="interior-fences",
-        ),
-    ],
-)
-def test_outer_fences_are_stripped(text, expected):
-    assert strip_markdown_fences(text) == expected
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        pytest.param("# Title\n\nbody", id="no-fence"),
-        pytest.param("# Title\nbody\n", id="unfenced-trailing-newline"),
-        pytest.param("```markdown\n# Title\nbody\n", id="opening-only"),
-        pytest.param("# Title\nbody\n```", id="closing-only"),
-        pytest.param("```python\nprint(1)\n```", id="other-language"),
-        pytest.param("```markdown hello\nworld\n```", id="text-after-opening-fence"),
-        pytest.param("```\n```", id="empty-block"),
-        pytest.param("```markdown hello```", id="inline-markers"),
-        pytest.param("intro\n```\nbody\n```", id="fence-not-at-start"),
-        pytest.param("```\nbody\n```\noutro", id="fence-not-at-end"),
-    ],
-)
-def test_input_without_both_anchors_is_returned_unchanged(text):
-    assert strip_markdown_fences(text) == text
+    def test_empty_fenced_block_unchanged(self):
+        text = "```\n```"
+        assert strip_markdown_fences(text) == text

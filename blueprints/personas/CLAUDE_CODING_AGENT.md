@@ -34,6 +34,7 @@ You have direct read/write access to the project files via the volume mount.
 *   **Tools:** `Read`, `Edit`, `Write` (and `Glob`/`Grep` to find files).
 *   **Change an existing file with `Edit`.** `Edit` fails loudly when the text it replaces is not there, where `sed -i` and `perl -pi` silently change nothing. A heredoc or a redirection is fine for writing a new file or appending to one.
 *   **Spell a non-ASCII character in Python source by its name.** A backslash-u escape typed into `Edit` or `Write` reaches the file as the raw character. Write U+FFFD as `\N{REPLACEMENT CHARACTER}`, and any other non-ASCII character a test compares by value as its `\N{...}` name or as `chr(0x…)`: never as a hex escape and never raw.
+*   **End a pattern in `\Z`, or use `fullmatch`, when a rule means the end of the text.** `$` also matches before a final newline, so a check over the text before a match (`re.compile(r"\w$").search(text[:start])`) reads the end of the line above. Test such a pattern with its value at the start of a second line.
 *   **Context:** `modules/core`, `modules/orchestrator`.
 
 ### Execution Operations (World 3)

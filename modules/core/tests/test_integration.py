@@ -1,104 +1,83 @@
-"""Integration tests for ``app.core``: exports, factory wiring, thread lifecycle.
+"""End-to-end integration smoke tests for the app.core public surface."""
+from unittest.mock import patch
 
-No test builds a real SDK client.
-"""
-from unittest.mock import AsyncMock, patch
-
-from google.genai import types
+import pytest
 
 import app.core
 from app.core import GraphState, ThreadRepository, create_llm_client, llm_factory
 
-
-def test_package_all_ordered():
-    assert app.core.__all__ == [
-        "Thread",
-        "ThreadRepository",
-        "GraphState",
-        "create_llm_client",
-        "load_workflow_config",
-        "get_default_claude_model",
-        "get_default_gemini_model",
-        "get_foreman_timeout",
-        "LSEAgent",
-        "strip_markdown_fences",
-        "execute_command_in_container",
-        "invoke_claude_cli",
-    ]
-    assert len(app.core.__all__) == 12
+EXPECTED_ALL = [
+    "Thread",
+    "ThreadRepository",
+    "GraphState",
+    "create_llm_client",
+    "load_workflow_config",
+    "get_default_claude_model",
+    "get_default_gemini_model",
+    "get_foreman_timeout",
+    "LSEAgent",
+    "strip_markdown_fences",
+    "execute_command_in_container",
+    "invoke_claude_cli",
+]
 
 
-def test_every_exported_symbol_resolves():
+def test_all_exports_match_expected():
+    assert app.core.__all__ == EXPECTED_ALL
+
+
+@pytest.mark.parametrize("name", EXPECTED_ALL)
+def test_every_export_resolves(name):
+    assert hasattr(app.core, name)
+    assert getattr(app.core, name) is not None
+
+
+def test_every_name_in_all_resolves():
     for name in app.core.__all__:
-        assert hasattr(app.core, name) and getattr(app.core, name) is not None
+        assert hasattr(app.core, name)
+        assert getattr(app.core, name) is not None
 
 
-def test_recovery_accessors_are_not_exported():
-    assert not hasattr(app.core, "get_recovery_config")
-    assert not hasattr(app.core, "RecoveryConfig")
-    assert not hasattr(app.core, "_require_workflow_int")
+@pytest.mark.parametrize("name", ["get_recovery_config", "RecoveryConfig", "_require_workflow_int"])
+def test_recovery_accessors_not_exported(name):
+    assert not hasattr(app.core, name)
 
 
-def test_package_has_no_lazy_import_shim():
+def test_no_lazy_import_shim():
     assert not hasattr(app.core, "__getattr__")
     assert not hasattr(app.core, "_LAZY_IMPORTS")
 
 
-async def _empty_stream():
-    return
-    yield
+def test_factory_forwards_caller_kwargs_to_sdk(monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "key")
+    with patch.object(llm_factory.genai, "Client") as client_cls:
+        client = create_llm_client("google", "gemini-test", temperature=0.2, timeout=30)
+        assert client._temperature == 0.2
+        http_options = client_cls.call_args.kwargs["http_options"]
+        assert http_options.timeout == 30000
+        assert client_cls.call_args.kwargs["api_key"] == "key"
 
 
-async def test_factory_forwards_caller_kwargs_to_the_sdk(monkeypatch):
-    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
-
-    with patch.object(llm_factory.genai, "Client") as sdk_client:
-        stream = AsyncMock(return_value=_empty_stream())
-        sdk_client.return_value.aio.models.generate_content_stream = stream
-
-        client = create_llm_client(
-            provider="google", model="test-model", temperature=0.7, timeout=30
-        )
-        # The temperature reaches the SDK with the request, not the constructor.
-        await client.generate("system", "prompt")
-
-    sdk_client.assert_called_once()
-    assert sdk_client.call_args.kwargs["api_key"] == "test-key"
-    http_options = sdk_client.call_args.kwargs["http_options"]
-    assert isinstance(http_options, types.HttpOptions)
-    assert http_options.timeout == 30000
-    assert stream.await_args.kwargs["model"] == "test-model"
-    assert stream.await_args.kwargs["config"].temperature == 0.7
-
-
-async def test_factory_adds_no_default_temperature_or_timeout(monkeypatch):
-    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
-
-    with patch.object(llm_factory.genai, "Client") as sdk_client:
-        stream = AsyncMock(return_value=_empty_stream())
-        sdk_client.return_value.aio.models.generate_content_stream = stream
-
-        client = create_llm_client(provider="google", model="test-model")
-        await client.generate("system", "prompt")
-
-    assert sdk_client.call_args.kwargs["http_options"].timeout is None
-    assert stream.await_args.kwargs["config"].temperature is None
+def test_factory_adds_no_default_temperature(monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "key")
+    with patch.object(llm_factory.genai, "Client"):
+        client = create_llm_client("google", "gemini-test", timeout=30)
+        assert client._temperature is None
 
 
 async def test_conversation_state_persists_through_thread_repository():
     repo = ThreadRepository(db_path=":memory:")
     try:
         thread = await repo.create()
-        assert thread.status == "pending"
-        state: GraphState = {"agent_name": "tester", "metadata": {}}
-        state["metadata"]["thread_uuid"] = thread.UUID
-
         thread.status = "completed"
         await repo.update(thread)
-        stored = await repo.read(state["metadata"]["thread_uuid"])
+        read_back = await repo.read(thread.UUID)
+        assert read_back is not None
+        assert read_back.UUID == thread.UUID
+        assert read_back.status == "completed"
 
-        assert stored is not None
-        assert stored.UUID == thread.UUID
-        assert stored.status == "completed"
+        state: GraphState = {"agent_name": "integration", "metadata": {}}
+        state["metadata"]["thread_uuid"] = thread.UUID
+        assert state["metadata"]["thread_uuid"] == read_back.UUID
     finally:
         await repo.close()

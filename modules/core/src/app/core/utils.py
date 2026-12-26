@@ -1,7 +1,4 @@
-"""Shared path resolution and LLM response text utilities.
-
-The environment is read on every call, and an empty variable counts as unset.
-"""
+"""Shared path and text utilities."""
 import os
 import re
 from pathlib import Path
@@ -11,7 +8,7 @@ _CLOSING_FENCE = re.compile(r"\n```\s*\Z")
 
 
 def resolve_project_root() -> Path:
-    """Return ``DELTA_PROJECT_ROOT`` if set, else the working directory."""
+    """Return DELTA_PROJECT_ROOT if set and non-empty, else the current directory."""
     override = os.environ.get("DELTA_PROJECT_ROOT")
     if override:
         return Path(override)
@@ -19,7 +16,7 @@ def resolve_project_root() -> Path:
 
 
 def resolve_blueprints_dir() -> Path:
-    """Return ``DELTA_BLUEPRINTS_DIR`` if set, else ``<project root>/blueprints``."""
+    """Return DELTA_BLUEPRINTS_DIR if set and non-empty, else <project root>/blueprints."""
     override = os.environ.get("DELTA_BLUEPRINTS_DIR")
     if override:
         return Path(override)
@@ -27,10 +24,10 @@ def resolve_blueprints_dir() -> Path:
 
 
 def strip_markdown_fences(text: str) -> str:
-    """Return the body of a fenced LLM response, without surrounding whitespace.
+    """Strip an outermost ```markdown / ``` fence pair from LLM output.
 
-    Only the outer pair is removed: an opening ``` or ```markdown line and a
-    closing fence that ends the text. Without both, ``text`` is returned as is.
+    Both a line-anchored opening fence and a line-anchored closing fence must be
+    present; otherwise the input is returned unchanged. The body is `.strip()`-ed.
     """
     opening = _OPENING_FENCE.match(text)
     if opening is None:
@@ -38,4 +35,4 @@ def strip_markdown_fences(text: str) -> str:
     closing = _CLOSING_FENCE.search(text, opening.end())
     if closing is None:
         return text
-    return text[opening.end() : closing.start()].strip()
+    return text[opening.end():closing.start()].strip()

@@ -132,6 +132,8 @@ _load_dotenv()
 _SHELL_GUARD_VAR = "DELTA_SHELL_GUARD"
 _CLAUDE_SESSION_VARS = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT")
 _CLAUDE_SESSION_PREFIX = "CLAUDE_CODE_"
+# The operator's Claude Code login, which the prefix would match: a child keeps it.
+_CLAUDE_LOGIN_VARS = ("CLAUDE_CODE_OAUTH_TOKEN",)
 
 
 def is_calling_session_var(name: str) -> bool:
@@ -139,7 +141,7 @@ def is_calling_session_var(name: str) -> bool:
     return (
         name == _SHELL_GUARD_VAR
         or name in _CLAUDE_SESSION_VARS
-        or name.startswith(_CLAUDE_SESSION_PREFIX)
+        or (name.startswith(_CLAUDE_SESSION_PREFIX) and name not in _CLAUDE_LOGIN_VARS)
     )
 
 
