@@ -148,7 +148,9 @@ The split exists because the boundary between implementation and closure was unr
     line: it still commits your milestone, then pauses the build before
     the next milestone starts, so the operator reads your paragraph before anything is
     built on it. It is a pause, not a failure — re-running the build resumes from the next
-    milestone. Do not raise it to ask a question you can answer by reading the tree.
+    milestone. Do not raise it to ask a question you can answer by reading the tree. When none
+    of the three holds, do not write that line at all, not even with `none`: the engine reads any
+    such line as a request and pauses the build.
 
 2.  **STOP:** do **NOT** commit, and do not stage anything. The engine writes the commit — subject and all — once this invocation returns, and it commits the whole working tree. A commit made here produces a subject the engine did not author and a milestone with two commits.
 
@@ -238,7 +240,8 @@ A brief **subjective** Phase-2 reflection on how Phase 1 went — the causation 
 One paragraph: which of the three triggers holds, what you chose, and what the operator
 should look at before the next milestone is built on it. Omit the section entirely when
 none holds. When present, the last line of your final message is
-`OPERATOR REVIEW REQUESTED: <one line>`.
+`OPERATOR REVIEW REQUESTED: <one line>`. When none holds, your final message has no such line, not
+even with `none`.
 
 ### Future Improvements (Optional)
 - Suggestions for optimizing this milestone.

@@ -1,10 +1,7 @@
-"""Shared path and text utilities."""
+"""Shared path-resolution utilities."""
 import os
 import re
 from pathlib import Path
-
-_OPENING_FENCE = re.compile(r"^```(?:markdown)?\n")
-_CLOSING_FENCE = re.compile(r"\n```\s*\Z")
 
 
 def resolve_project_root() -> Path:
@@ -23,11 +20,15 @@ def resolve_blueprints_dir() -> Path:
     return resolve_project_root() / "blueprints"
 
 
-def strip_markdown_fences(text: str) -> str:
-    """Strip an outermost ```markdown / ``` fence pair from LLM output.
+_OPENING_FENCE = re.compile(r"^```(?:markdown)?\n")
+_CLOSING_FENCE = re.compile(r"\n```\s*\Z")
 
-    Both a line-anchored opening fence and a line-anchored closing fence must be
-    present; otherwise the input is returned unchanged. The body is `.strip()`-ed.
+
+def strip_markdown_fences(text: str) -> str:
+    """Strip the outermost Markdown fence pair from an LLM response.
+
+    Strips only when the text begins with an opening fence line and ends with a
+    closing fence; otherwise the input is returned unchanged.
     """
     opening = _OPENING_FENCE.match(text)
     if opening is None:

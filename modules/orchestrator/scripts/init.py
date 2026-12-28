@@ -1,4 +1,4 @@
-"""Operator CLI: bootstrap a target project and optionally start its runtime."""
+"""Operator CLI: scaffold a target project and start its runtime."""
 import argparse
 import asyncio
 import logging
@@ -10,7 +10,7 @@ logger = logging.getLogger("scripts.init")
 
 
 def setup_logging() -> None:
-    """Configure process logging. All logging configuration lives here."""
+    """Configure process-wide logging (the only place logging is configured)."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -18,21 +18,19 @@ def setup_logging() -> None:
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Initialize a target project from a scaffold template."
-    )
-    parser.add_argument("--name", type=str, required=True, help="Target project name")
+    parser = argparse.ArgumentParser(description="Initialize a target project.")
+    parser.add_argument("--name", required=True, help="Target project name")
     parser.add_argument(
-        "--template", type=str, default="epoch-framework", help="Scaffold template name"
+        "--template", default="epoch-framework", help="Blueprint template name"
     )
     parser.add_argument(
         "--no-runtime",
         action="store_true",
         default=False,
-        help="Skip starting the target runtime",
+        help="Skip container startup",
     )
     parser.add_argument(
-        "--source", type=str, default=None, help="Satellite source root"
+        "--source", default=None, help="Satellite framework root"
     )
     return parser.parse_args(argv)
 

@@ -1,20 +1,16 @@
-"""Workflow execution state schema."""
+"""Core graph state definition."""
 from typing import List, Optional, TypedDict, Union
 
 
 class _GraphStateRequired(TypedDict):
-    """Required SD-01 base fields shared across execution nodes."""
-
     agent_name: str
     metadata: dict
 
 
 class GraphState(_GraphStateRequired, total=False):
-    """Shared state passed across execution nodes.
-
-    Inherits the required base fields; the planning-phase fields are optional.
-    """
-
+    # Absolute path to data/{project_name}.
     project_context: Optional[str]
+    # Full strategic directive text.
     directive: Optional[str]
+    # List of written milestone file paths (canonical); str kept for legacy tolerance.
     milestones_content: Optional[Union[List[str], str]]

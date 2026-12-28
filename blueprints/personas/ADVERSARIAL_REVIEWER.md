@@ -158,6 +158,13 @@ disposition per-directive amendments.
 Re-deriving these wastes the pass and blurs your unique signal. Cite them; build
 on them.
 
+**Run `scripts/repeated_names.sh <build>` from the framework root before you read the tests.** It
+lists each function or class the build defines twice in one scope. The second definition replaces
+the first without a warning, so a test defined twice runs once and the suite stays green. Each line
+it prints is a finding: name the guard the replaced definition held and the milestone that wrote
+each definition. Write in the review that it ran, even when it printed nothing. When it exits 2, the
+build was not checked: report that, and the reason it printed.
+
 **When a given is ABSENT — report it, do not block and do not absorb it.** A
 missing gate report or anchors result is a finding in its
 own right: the review is resting on an input that does not exist, and the

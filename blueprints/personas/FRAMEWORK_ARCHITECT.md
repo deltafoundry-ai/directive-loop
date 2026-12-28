@@ -206,19 +206,22 @@ as the next step. A build re-planned as a new build ends its cycle with one comm
 `Close-Packet: <old build>` and `Superseded-By: <new build>`; `deltactl next` then names the new build.
 
 **Disposition the planner's detector warnings before the build starts.** `deltactl plan` logs the plan-time detectors' WARNINGs: a placeholder pin, an
-unguarded absence prescription, a regex literal the `@produces` strip cut, a citation of the
-carried section for text it does not hold, a phrase the synthesis states without the `NOT` or
-`NEVER` the directive put on it, a signature whose return type the contract never states. The planner also
+unguarded absence prescription, a regex literal the `@produces` strip cut, a phrase the synthesis
+states without the `NOT` or `NEVER` the directive put on it, a signature whose return type the
+contract never states. The planner also
 writes each one, as it is logged, to the build's `.ai/synthesis/WARNINGS.md`, a section per
 directive that ends with its count; read them there. Read each one before
 the build and dispose of it like a pause: in the target, as a `plan:` hand-edit commit that fixes
 the line; or as a false positive with the reason. Write every disposition to
 `.ai/reports/PLAN_WARNINGS_<build>.md` before the plan review, even when every warning was a false
 positive: `deltactl next` reads the record's existence as this step done. An unread warning is a
-detector nobody runs. In the same pass, run `deltactl eval anchors --directive <d> --build <build>` with and
+detector nobody runs. In the same pass, run `scripts/carried_citations.sh <build>`, which lists each
+line that cites carried text its milestone does not hold, or that hands the coder to the carried
+text without naming a section (read the carried text: does it hold what the line leaves out?), dispose of every line it prints in the same
+record, and write there that it ran, even when it printed none. Then run `deltactl eval anchors --directive <d> --build <build>` with and
 without `--golden` for every directive in the plan, read every WEAK and DARK row, and give the
-results to the Adversarial Reviewer with the warning dispositions. Re-record them after any
-`plan:` hand-edit. **When a closure rests on a golden literal, read the synthesis prompt, not only the
+results to the Adversarial Reviewer with the warning dispositions. Run both again after any
+`plan:` hand-edit, and record the new results. **When a closure rests on a golden literal, read the synthesis prompt, not only the
 golden** (`.ai/synthesis/MILESTONE_<N>.prompt.md` is what the planner received).
 
 **Name the amendment a hand-edit brings in.** Commit the directive amendment first. The `plan:`
@@ -228,6 +231,21 @@ It must descend from the others and from the commit the plan was synthesized fro
 takes the newest such trailer as the build's plan source and releases the directives at that
 commit, so a hand-edit without it ships the synthesis-time directives. A hand-edit with no
 amendment behind it carries no trailer.
+
+**Commit each review input before you hand the build on.** A review rests on its inputs as
+committed: its findings cite a fixed state, and an edit made after it cannot change what it read.
+Commit your own records as the last act of each step, before you name the next step, and do not ask
+the Operator whether to. Never commit another role's file; a request you write into another
+repository stays uncommitted there (Requests, under §Satellite Repositories). Your commits, in order:
+- before the plan review: `PLAN_WARNINGS_<build>.md`, with the `scripts/carried_citations.sh` run, and
+  the anchor results, in one commit;
+- after it, before the run: each amendment in its own commit; then the `plan:` hand-edits in the
+  target, each naming its amendment; then the plan review's dispositions, with the warnings and
+  anchors run again on the edited plan;
+- before the build review: the preconditions record;
+- after it: the amendments, then the close packet.
+
+The Adversarial Reviewer commits its own reports.
 
 **Keep every ledger short.** Undischarged leaves are the declared half of that repo's
 promotion gap and the RC bar is met only when both halves are empty — a release-gating

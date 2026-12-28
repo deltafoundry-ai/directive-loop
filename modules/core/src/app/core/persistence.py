@@ -1,13 +1,16 @@
-"""SQLite-backed thread persistence."""
-import uuid as uuid_lib
+"""Async SQLite persistence for execution threads."""
+import logging
+import uuid as uuid_module
 from datetime import datetime, timezone
 
 import aiosqlite
 from pydantic import BaseModel, Field
 
+logger = logging.getLogger(__name__)
+
 
 class Thread(BaseModel):
-    UUID: str = Field(default_factory=lambda: str(uuid_lib.uuid4()))
+    UUID: str = Field(default_factory=lambda: str(uuid_module.uuid4()))
     status: str = "pending"
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -30,12 +33,18 @@ class ThreadRepository:
             await conn.commit()
         except BaseException:
             await conn.close()
+            self._connection = None
             raise
         self._connection = conn
         return conn
 
+    async def close(self) -> None:
+        if self._connection is not None:
+            await self._connection.close()
+            self._connection = None
+
     @staticmethod
-    def _row_to_thread(row) -> Thread:
+    def _from_row(row) -> Thread:
         return Thread(
             UUID=row[0],
             status=row[1],
@@ -46,16 +55,20 @@ class ThreadRepository:
     async def create(self, uuid: str | None = None) -> Thread:
         conn = await self._get_connection()
         thread = Thread() if uuid is None else Thread(UUID=uuid)
-        await conn.execute(
-            "INSERT INTO threads (uuid, status, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (
-                thread.UUID,
-                thread.status,
-                thread.created_at.isoformat(),
-                thread.updated_at.isoformat(),
-            ),
-        )
-        await conn.commit()
+        try:
+            await conn.execute(
+                "INSERT INTO threads (uuid, status, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (
+                    thread.UUID,
+                    thread.status,
+                    thread.created_at.isoformat(),
+                    thread.updated_at.isoformat(),
+                ),
+            )
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
         return thread
 
     async def read(self, uuid: str) -> Thread | None:
@@ -65,9 +78,7 @@ class ThreadRepository:
             (uuid,),
         ) as cursor:
             row = await cursor.fetchone()
-        if row is None:
-            return None
-        return self._row_to_thread(row)
+        return None if row is None else self._from_row(row)
 
     async def update(self, thread: Thread) -> Thread:
         conn = await self._get_connection()
@@ -83,8 +94,3 @@ class ThreadRepository:
         conn = await self._get_connection()
         await conn.execute("DELETE FROM threads WHERE uuid = ?", (uuid,))
         await conn.commit()
-
-    async def close(self) -> None:
-        if self._connection is not None:
-            await self._connection.close()
-            self._connection = None

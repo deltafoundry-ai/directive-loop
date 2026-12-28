@@ -1,4 +1,4 @@
-"""Workflow configuration loader: fail-loud accessors over blueprints/personas/workflow.yaml."""
+"""Workflow configuration loader (fail-loud accessors over workflow.yaml)."""
 import logging
 from collections import namedtuple
 from typing import Any
@@ -16,9 +16,10 @@ RecoveryConfig = namedtuple(
 
 
 def load_workflow_config() -> dict:
-    """Return the parsed workflow.yaml mapping whole, or {} when absent/empty/non-mapping.
+    """Return the parsed workflow.yaml mapping whole; always a dict.
 
-    Malformed YAML propagates yaml.YAMLError.
+    Missing file, empty file, or a non-mapping top level yield ``{}``.
+    ``yaml.YAMLError`` propagates.
     """
     try:
         import yaml
@@ -44,12 +45,7 @@ def load_workflow_config() -> dict:
 
 
 def _require_workflow_key(key: str) -> Any:
-    """Read `defaults.<key>` from workflow.yaml; raise ValueError if missing or empty.
-
-    Mirrors `_require_env` (§4.6) — fail-loud-by-default; zero silent-false-PASS
-    exposure on workflow configuration. Per cde-38-12 SD-01 PA-1-SD01 (fourth-
-    generation cde-31-10 SD-01 incident class).
-    """
+    """Return ``defaults[key]`` from workflow.yaml or raise ValueError."""
     defaults = load_workflow_config().get("defaults") or {}
     if key not in defaults or defaults[key] is None or defaults[key] == "":
         raise ValueError(
@@ -85,7 +81,7 @@ def get_foreman_timeout() -> int:
     try:
         return int(value)
     except (ValueError, TypeError):
-        raise ValueError(f"Invalid integer for defaults.foreman_timeout: {value}")
+        raise ValueError(f"Invalid integer for defaults.foreman_timeout: {value}") from None
 
 
 def _require_workflow_int(key: str) -> int:
@@ -95,7 +91,7 @@ def _require_workflow_int(key: str) -> int:
     try:
         return int(value)
     except (ValueError, TypeError):
-        raise ValueError(f"Invalid integer for defaults.{key}: {value}")
+        raise ValueError(f"Invalid integer for defaults.{key}: {value}") from None
 
 
 def get_recovery_config() -> RecoveryConfig:

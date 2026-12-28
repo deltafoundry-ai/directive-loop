@@ -1,24 +1,26 @@
-"""Operator CLI: plan a directive into milestone specs with the LSE agent."""
+"""Operator CLI: plan a project from a strategic directive (or inspect with --dry-run)."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "core" / "src"))
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
 import argparse
 import asyncio
 import os
 import re
-import sys
 import traceback
-from pathlib import Path
 
-from dotenv import load_dotenv
+import app.core.persistence as persistence
+from app.core.persistence import Thread
+from app.core.state import GraphState
 
-_MODULES_DIR = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(_MODULES_DIR / "orchestrator" / "src"))
-sys.path.insert(0, str(_MODULES_DIR / "core" / "src"))
-
-load_dotenv()
-
-import app.core.persistence as persistence  # noqa: E402
-
-PROJECT_NAME_PATTERN = r"^(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]*\Z"
-_PROJECT_NAME_RE = re.compile(PROJECT_NAME_PATTERN)
+_PROJECT_NAME_PATTERN = r"^(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]*\Z"
+_PROJECT_NAME_RE = re.compile(_PROJECT_NAME_PATTERN)
 
 
 def _app_root_exists() -> bool:
@@ -26,7 +28,7 @@ def _app_root_exists() -> bool:
 
 
 def _resolve_db_path() -> Path:
-    """The shared thread database: {root}/data/threads.db at every tier."""
+    """Return the canonical thread database path: <root>/data/threads.db."""
     framework_root = os.environ.get("DELTA_FRAMEWORK_ROOT")
     if framework_root:
         return Path(framework_root) / "data" / "threads.db"
@@ -36,7 +38,7 @@ def _resolve_db_path() -> Path:
 
 
 def _resolve_project_path() -> Path:
-    """The directory holding every project: {root}/data."""
+    """Return the directory that holds project roots: <root>/data."""
     framework_root = os.environ.get("DELTA_FRAMEWORK_ROOT")
     if framework_root:
         return Path(framework_root) / "data"
@@ -46,30 +48,28 @@ def _resolve_project_path() -> Path:
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Plan a strategic directive into milestone specifications."
-    )
-    parser.add_argument("--directive", type=str, required=True, help="Path to the directive file")
-    parser.add_argument(
-        "--build", type=str, default=None, help="Build/project name (required)"
-    )
+    parser = argparse.ArgumentParser(description="Plan a project from a strategic directive.")
+    parser.add_argument("--directive", required=True, help="Path to the strategic directive file")
+    parser.add_argument("--build", required=True, help="Build (project) name")
     parser.add_argument(
         "--dry-run",
         action="store_true",
         default=False,
-        help="Validate inputs and create the milestones directory without planning",
+        help="Validate inputs and create the milestones directory, then stop",
     )
-    parser.add_argument("--project", type=str, default=None, help=argparse.SUPPRESS)
-    args = parser.parse_args(argv)
-    if args.project is not None:
-        parser.error(f"--project is not supported; did you mean --build {args.project}?")
-    if args.build is None:
-        parser.error("the following arguments are required: --build")
-    return args
+    tokens = sys.argv[1:] if argv is None else list(argv)
+    refused: str | None = None
+    for index, token in enumerate(tokens):
+        if token == "--project":
+            refused = tokens[index + 1] if index + 1 < len(tokens) else ""
+        elif token.startswith("--project="):
+            refused = token[len("--project="):]
+    if refused is not None:
+        parser.error(f"--project is not accepted; did you mean --build {refused}?")
+    return parser.parse_args(argv)
 
 
-def validate_inputs(directive_path: str, project_name: str) -> None:
-    """Check the directive file first, then the project name."""
+def validate_inputs(directive_path: str | Path, project_name: str) -> None:
     if not Path(directive_path).is_file():
         raise FileNotFoundError(f"Directive file not found: {directive_path}")
     if not project_name or _PROJECT_NAME_RE.match(project_name) is None:
@@ -77,13 +77,12 @@ def validate_inputs(directive_path: str, project_name: str) -> None:
 
 
 def bootstrap_project_directory(project_name: str) -> Path:
-    """Create and return data/<project>/.ai/milestones."""
     milestones_dir = (_resolve_project_path() / project_name).absolute() / ".ai" / "milestones"
     milestones_dir.mkdir(parents=True, exist_ok=True)
     return milestones_dir
 
 
-def load_context(project_name: str, directive_path: str) -> dict:
+def load_context(project_name: str, directive_path: str | Path) -> dict:
     directive = Path(directive_path).read_text(encoding="utf-8")
     return {
         "project_name": project_name,
@@ -93,21 +92,21 @@ def load_context(project_name: str, directive_path: str) -> dict:
     }
 
 
-def initialize_graph_state(context: dict, thread: persistence.Thread) -> dict:
+def initialize_graph_state(context: dict, thread: Thread) -> GraphState:
     return {
         "agent_name": "lead_systems_engineer",
-        "directive": context["directive"],
-        "project_context": str(context["project_root"]),
+        "directive": context.get("directive", ""),
+        "project_context": str(context.get("project_root", "")),
         "milestones_content": [],
         "metadata": {
             "thread": thread,
-            "directive_path": context["directive_path"],
+            "directive_path": str(context.get("directive_path", "")),
             "thread_uuid": str(thread.UUID),
         },
     }
 
 
-async def run_dry_run(directive_path: str, project_name: str) -> int:
+async def run_dry_run(directive_path: str | Path, project_name: str) -> int:
     validate_inputs(directive_path, project_name)
     bootstrap_project_directory(project_name)
     context = load_context(project_name, directive_path)
@@ -116,7 +115,7 @@ async def run_dry_run(directive_path: str, project_name: str) -> int:
     return 0
 
 
-async def run_planning_workflow(directive_path: str, project_name: str) -> int:
+async def run_planning_workflow(directive_path: str | Path, project_name: str) -> int:
     validate_inputs(directive_path, project_name)
     bootstrap_project_directory(project_name)
 
@@ -128,14 +127,12 @@ async def run_planning_workflow(directive_path: str, project_name: str) -> int:
     repo = persistence.ThreadRepository(db_path=str(db_path))
     try:
         thread = await repo.create()
-        context = load_context(project_name, directive_path)
-        state = initialize_graph_state(context, thread)
-        agent = LSEAgent()
-        await agent.execute(state)
-        print(f"Thread: {thread.UUID}")
+        state = initialize_graph_state(load_context(project_name, directive_path), thread)
+        await LSEAgent().execute(state)
+        print(f"Thread: {str(thread.UUID)}")
+        return 0
     finally:
         await repo.close()
-    return 0
 
 
 async def main(argv: list[str] | None = None) -> int:
@@ -150,7 +147,7 @@ async def main(argv: list[str] | None = None) -> int:
         print(f"Error: Directive file not found: {args.directive}", file=sys.stderr)
         return 1
     except Exception:
-        traceback.print_exc()
+        traceback.print_exc(file=sys.stderr)
         return 1
 
 

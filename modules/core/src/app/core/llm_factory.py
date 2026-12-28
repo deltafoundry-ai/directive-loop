@@ -1,5 +1,4 @@
-"""LLM client factory and the streaming Gemini client."""
-import asyncio  # noqa: F401  (declared by the milestone's import list)
+"""Provider-dispatched LLM client factory (Gemini via the google-genai SDK)."""
 import logging
 import os
 import sys
@@ -9,9 +8,11 @@ from dataclasses import dataclass
 from google import genai
 from google.genai import types
 
+logger = logging.getLogger(__name__)
+
 _HTTP_ATTEMPTS = 6
 
-logger = logging.getLogger(__name__)
+_stderr_handler_installed = False
 
 
 @dataclass(frozen=True)
@@ -23,15 +24,14 @@ class LLMResult:
 
 
 def _require_env(key: str, provider: str) -> str:
-    """Return the environment variable, or raise ValueError when missing or empty."""
-    if not os.environ.get(key):
+    """Return the environment variable ``key`` or raise ValueError if missing/empty."""
+    value = os.environ.get(key)
+    if not value:
         raise ValueError(f"Missing {key} environment variable for provider {provider!r}")
-    return os.environ[key]
+    return value
 
 
 class GeminiClient:
-    """Streaming client on the google-genai SDK."""
-
     def __init__(
         self,
         model: str,
@@ -50,42 +50,45 @@ class GeminiClient:
         self._temperature = temperature
 
     async def generate(self, system: str, prompt: str) -> LLMResult:
-        config = types.GenerateContentConfig(
-            system_instruction=system or None,
-            max_output_tokens=self._max_output_tokens,
-            temperature=self._temperature,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            thinking_config=types.ThinkingConfig(include_thoughts=True),
-        )
         start = time.monotonic()
         try:
-            texts: list[str] = []
+            stream = await self._client.aio.models.generate_content_stream(
+                model=self._model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system or None,
+                    max_output_tokens=self._max_output_tokens,
+                    temperature=self._temperature,
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                        disable=True
+                    ),
+                    thinking_config=types.ThinkingConfig(include_thoughts=True),
+                ),
+            )
+            text_parts: list[str] = []
             finish_reason = ""
             usage = None
-            stream = await self._client.aio.models.generate_content_stream(
-                model=self._model, contents=prompt, config=config
-            )
             async for chunk in stream:
+                candidates = chunk.candidates
+                if candidates:
+                    candidate = candidates[0]
+                    content = candidate.content
+                    for part in (content.parts if content is not None else None) or []:
+                        if part.text and not part.thought:
+                            text_parts.append(part.text)
+                    if candidate.finish_reason is not None:
+                        finish_reason = candidate.finish_reason.name
                 if chunk.usage_metadata is not None:
                     usage = chunk.usage_metadata
-                if not chunk.candidates:
-                    continue
-                candidate = chunk.candidates[0]
-                if candidate.finish_reason is not None:
-                    finish_reason = candidate.finish_reason.name
-                content = candidate.content
-                for part in (content.parts or []) if content is not None else []:
-                    if part.text and not getattr(part, "thought", False):
-                        texts.append(part.text)
-            thoughts = (usage.thoughts_token_count or 0) if usage is not None else 0
-            candidates = (usage.candidates_token_count or 0) if usage is not None else 0
+            candidates_tokens = (usage.candidates_token_count if usage else None) or 0
+            thoughts_tokens = (usage.thoughts_token_count if usage else None) or 0
             result = LLMResult(
-                text="".join(texts),
+                text="".join(text_parts),
                 finish_reason=finish_reason,
-                output_tokens=candidates + thoughts,
-                reasoning_tokens=thoughts,
+                output_tokens=candidates_tokens + thoughts_tokens,
+                reasoning_tokens=thoughts_tokens,
             )
-        except Exception as exc:
+        except BaseException as exc:
             logger.info(
                 "LLM call failed: model=%s duration=%.1fs error=%s",
                 self._model,
@@ -104,19 +107,24 @@ class GeminiClient:
         return result
 
 
+def create_llm_client(provider: str, model: str, **kwargs) -> GeminiClient:
+    """Build the client for ``provider`` (case-insensitive: 'google' or 'gemini')."""
+    if provider.lower() in {"google", "gemini"}:
+        return GeminiClient(
+            model=model, api_key=_require_env("GOOGLE_API_KEY", "google"), **kwargs
+        )
+    raise ValueError(
+        f"Unknown provider {provider!r}. Supported providers: 'google', 'gemini'."
+    )
+
+
 def log_calls_to_stderr() -> None:
-    """Attach one stderr handler to this module's logger, once."""
-    if logger.handlers:
+    """Attach one stderr handler to this module's logger and set it to INFO (idempotent)."""
+    global _stderr_handler_installed
+    if _stderr_handler_installed:
         return
+    _stderr_handler_installed = True
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(message)s"))
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
-
-
-def create_llm_client(provider: str, model: str, **kwargs) -> GeminiClient:
-    """Build the client for a provider; only 'google' / 'gemini' are supported."""
-    if provider.lower() in ("google", "gemini"):
-        api_key = _require_env("GOOGLE_API_KEY", "google")
-        return GeminiClient(model=model, api_key=api_key, **kwargs)
-    raise ValueError(f"Unknown provider {provider!r}. Supported providers: 'google', 'gemini'.")

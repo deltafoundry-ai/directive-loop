@@ -1,8 +1,4 @@
-"""Operator-gate connectivity probe for the Google LLM provider.
-
-Run with `python3 -m app.core.validate_llm`. Pass/fail is carried by the exit
-code only; stdout is operator-facing legibility and must not be parsed.
-"""
+"""Operator gate: live Google LLM connectivity check (``python3 -m app.core.validate_llm``)."""
 import argparse
 import asyncio
 import sys
@@ -12,38 +8,35 @@ import app.core.llm_factory as llm_factory
 
 
 def validate_google(google_model: str | None = None) -> bool:
-    """Probe Google with a live generate call; True iff the response text is non-empty."""
+    """Probe Google with a real generate call; return True iff it yields non-empty text."""
     try:
         model = google_model or config_loader.get_default_gemini_model()
     except Exception as exc:
-        print(f"[google] FAIL: could not resolve model: {exc}")
+        print(f"Google: FAIL (could not resolve model: {exc})")
         return False
-
     try:
         client = llm_factory.create_llm_client(provider="google", model=model, timeout=30)
     except Exception as exc:
-        print(f"[google] FAIL: could not create client for {model}: {exc}")
+        print(f"Google ({model}): FAIL (client construction: {exc})")
         return False
-
     try:
         result = asyncio.run(client.generate("", "Respond with the single word: ok"))
     except Exception as exc:
-        print(f"[google] FAIL: {model}: {exc}")
+        print(f"Google ({model}): FAIL ({exc})")
         return False
-
-    if result.text:
-        print(f"[google] OK: {model} responded")
+    if bool(result.text):
+        print(f"Google ({model}): OK")
         return True
-    print(f"[google] FAIL: {model} returned an empty response")
+    print(f"Google ({model}): FAIL (empty response)")
     return False
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Validate LLM provider connectivity.")
+    parser = argparse.ArgumentParser(description="Validate Google LLM connectivity.")
     parser.add_argument(
         "--google-model",
         default=None,
-        help="Google model override (default: defaults.gemini_model from workflow.yaml)",
+        help="Google model name (default: defaults.gemini_model from workflow.yaml).",
     )
     return parser.parse_args(argv)
 
