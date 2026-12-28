@@ -1,4 +1,5 @@
-"""Observability event logger: the sole Foreman on-disk artifact (`.claude/{thread_id}.jsonl`)."""
+"""JSONL observability events, one log file per thread."""
+
 import json
 import logging
 from datetime import datetime, timezone
@@ -10,13 +11,14 @@ MILESTONE_START = "MILESTONE_START"
 MILESTONE_END = "MILESTONE_END"
 
 
-async def log_event(project_path: str | Path, thread_id: str, event_type: str, payload: dict) -> None:
-    """Append one flat-spread JSONL event to `{project_path}/.claude/{thread_id}.jsonl`.
+async def log_event(
+    project_path: str | Path, thread_id: str, event_type: str, payload: dict
+) -> None:
+    """Append one event to ``{project_path}/.claude/{thread_id}.jsonl``.
 
-    Serialization errors propagate; disk I/O errors are logged and suppressed.
+    Payload keys are spread into the top level of the entry. A disk fault drops
+    the event with a warning; a payload that cannot be serialized raises.
     """
-    log_dir = Path(project_path) / ".claude"
-    log_file = log_dir / f"{thread_id}.jsonl"
     timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     entry = {
         "timestamp": timestamp,
@@ -24,7 +26,11 @@ async def log_event(project_path: str | Path, thread_id: str, event_type: str, p
         "event_type": event_type,
         **payload,
     }
+    # Serialized before any disk access, so a bad payload leaves nothing behind.
     line = json.dumps(entry) + "\n"
+
+    log_dir = Path(project_path) / ".claude"
+    log_file = log_dir / f"{thread_id}.jsonl"
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
         with open(log_file, "a", encoding="utf-8") as handle:
@@ -36,4 +42,3 @@ async def log_event(project_path: str | Path, thread_id: str, event_type: str, p
             log_dir,
             exc,
         )
-        return

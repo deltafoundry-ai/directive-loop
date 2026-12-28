@@ -1,4 +1,5 @@
-"""Unit tests for the Foreman engine git helpers (M24): title parser, commit, amend, intent-to-add, gate."""
+"""Tests of the engine's git helpers in `app.orchestrator.foreman`."""
+
 import asyncio
 import logging
 import os
@@ -6,492 +7,652 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import app.orchestrator.foreman as foreman
-from app.orchestrator.foreman import (
-    _COMMIT_TITLE_HEADING_RE,
-    _COMMIT_TITLE_MAX_CHARS,
-    _GIT_REAP_TIMEOUT_SECONDS,
-    _GIT_SUBPROCESS_TIMEOUT_SECONDS,
-    _GIT_TIMEOUT_RETURNCODE,
-    _PHASE_LOG_TAIL_CHARS,
-    _milestone_title,
-    _run_git_amend,
-    _run_git_commit,
-    _run_git_intent_to_add,
-    _tail,
-    _verify_canonical_commit,
-)
 
-EXEC = "asyncio.create_subprocess_exec"
-REPLACEMENT = "\N{REPLACEMENT CHARACTER}"
+LOGGER_NAME = "test.foreman.git"
+LOG = logging.getLogger(LOGGER_NAME)
+
+ADD = ("git", "add", ".")
+AMEND = ("git", "commit", "--amend", "--no-edit")
+INTENT = ("git", "add", "--intent-to-add", ".")
 
 
-class FakeProc:
-    def __init__(self, rc=0, stdout=b"", stderr=b"", hang=False, pid=4242, wait_exc=None, wait_hang=False):
-        self.returncode = rc
+class FakeProcess:
+    """A scripted git process. With `hang`, `communicate()` never returns."""
+
+    def __init__(
+        self,
+        returncode=0,
+        stdout=b"",
+        stderr=b"",
+        hang=False,
+        wait_hangs=False,
+        wait_error=None,
+        pid=4242,
+    ):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.hang = hang
+        self.wait_hangs = wait_hangs
+        self.wait_error = wait_error
         self.pid = pid
-        self._stdout = stdout
-        self._stderr = stderr
-        self._hang = hang
-        self.wait_calls = 0
-        self._wait_exc = wait_exc
-        self._wait_hang = wait_hang
+        self.waits = 0
 
     async def communicate(self):
-        if self._hang:
-            await asyncio.sleep(3600)
-        return self._stdout, self._stderr
+        if self.hang:
+            await asyncio.Event().wait()
+        return self.stdout, self.stderr
 
     async def wait(self):
-        self.wait_calls += 1
-        if self._wait_exc is not None:
-            raise self._wait_exc
-        if self._wait_hang:
-            await asyncio.sleep(3600)
-        return self.returncode
+        self.waits += 1
+        if self.wait_hangs:
+            await asyncio.Event().wait()
+        if self.wait_error is not None:
+            raise self.wait_error
+        return -9
 
 
-def exec_mock(*procs):
-    return AsyncMock(side_effect=list(procs))
+class FakeGit:
+    """Replaces `create_subprocess_exec` and `killpg`, and records both."""
+
+    def __init__(self, monkeypatch):
+        self.processes: list[FakeProcess] = []
+        self.calls: list[tuple[tuple, dict]] = []
+        self.kills: list[tuple[int, int]] = []
+        self.spawn_error: BaseException | None = None
+        self.kill_error: BaseException | None = None
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", self._exec)
+        monkeypatch.setattr(asyncio, "create_subprocess_shell", self._shell)
+        # Always patched: a fake pid must never reach the real `killpg`.
+        monkeypatch.setattr(os, "killpg", self._killpg)
+
+    def script(self, *processes: FakeProcess) -> None:
+        self.processes = list(processes)
+
+    @property
+    def argvs(self):
+        return [args for args, _ in self.calls]
+
+    async def _exec(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        if self.spawn_error is not None:
+            raise self.spawn_error
+        return self.processes[len(self.calls) - 1]
+
+    async def _shell(self, *args, **kwargs):
+        raise AssertionError("create_subprocess_shell is banned")
+
+    def _killpg(self, pid, sig):
+        self.kills.append((pid, sig))
+        if self.kill_error is not None:
+            raise self.kill_error
 
 
 @pytest.fixture
-def fast_timeouts(monkeypatch):
-    monkeypatch.setattr(foreman, "_GIT_SUBPROCESS_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr(foreman, "_GIT_REAP_TIMEOUT_SECONDS", 0.05)
+def fake_git(monkeypatch):
+    return FakeGit(monkeypatch)
 
 
-def write_spec(tmp_path, text):
-    path = tmp_path / "MILESTONE_1.md"
-    path.write_text(text, encoding="utf-8")
+@pytest.fixture
+def bounds(monkeypatch):
+    """Shorten the 10s bound without changing the constant the log line prints.
+
+    Returns every timeout handed to `wait_for`.
+    """
+    real_wait_for = asyncio.wait_for
+    seen: list = []
+
+    async def shortened(awaitable, timeout):
+        seen.append(timeout)
+        return await real_wait_for(awaitable, 0.05 if timeout == 10 else timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", shortened)
+    return seen
+
+
+@pytest.fixture(autouse=True)
+def _capture_all_levels(caplog):
+    caplog.set_level(logging.DEBUG)
+
+
+def records_at(caplog, level):
+    return [r for r in caplog.records if r.levelno >= level and r.name != "asyncio"]
+
+
+def lines_at(caplog, level):
+    return [r.getMessage() for r in records_at(caplog, level)]
+
+
+def timed_out_line(what: str, project: Path) -> str:
+    return f"{what} timed out after 10s in {project} \N{EM DASH} killed."
+
+
+def write_spec(tmp_path: Path, content: str | bytes) -> Path:
+    path = tmp_path / "MILESTONE_3.md"
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
     return path
 
 
-def test_constants():
-    assert _GIT_SUBPROCESS_TIMEOUT_SECONDS == 10
-    assert _GIT_REAP_TIMEOUT_SECONDS == 2
-    assert _GIT_TIMEOUT_RETURNCODE == 124
-    assert _COMMIT_TITLE_MAX_CHARS == 60
-    assert _PHASE_LOG_TAIL_CHARS == 500
+def test_constant_values():
+    assert foreman._GIT_SUBPROCESS_TIMEOUT_SECONDS == 10
+    assert foreman._GIT_REAP_TIMEOUT_SECONDS == 2
+    assert foreman._GIT_TIMEOUT_RETURNCODE == 124
+    assert foreman._COMMIT_TITLE_MAX_CHARS == 60
+    assert foreman._PHASE_LOG_TAIL_CHARS == 500
 
 
-def test_tail():
-    assert _tail(None, 5) == ""
-    assert _tail("abcdefgh", 3) == "fgh"
-    assert _tail("ab", 5) == "ab"
+@pytest.mark.parametrize(
+    "text, limit, expected",
+    [(None, 5, ""), ("", 5, ""), ("abc", 5, "abc"), ("abcdefg", 3, "efg")],
+)
+def test_tail(text, limit, expected):
+    assert foreman._tail(text, limit) == expected
 
 
 class TestMilestoneTitle:
-    def test_regex_literal(self):
-        assert _COMMIT_TITLE_HEADING_RE.pattern == r"^#{2,4}[ \t]+Milestone[ \t]+\d+[ \t]*[:\-—][ \t]*([^\n]+)$"
-        assert "—" in _COMMIT_TITLE_HEADING_RE.pattern
-
     @pytest.mark.parametrize(
         "heading",
-        ["## Milestone 1: Title", "### Milestone 1 - Title", "#### Milestone 1 — Title"],
+        [
+            "## Milestone 1: Title",
+            "### Milestone 1 - Title",
+            "#### Milestone 1 \N{EM DASH} Title",
+        ],
     )
-    def test_heading_forms(self, tmp_path, heading):
-        assert _milestone_title(write_spec(tmp_path, heading + "\n\nbody\n")) == "Title"
-
-    @pytest.mark.parametrize("heading", ["# Milestone 7: X", "##### Milestone 7: X"])
-    def test_non_heading_forms(self, tmp_path, heading):
-        assert _milestone_title(write_spec(tmp_path, heading + "\n")) is None
+    def test_each_heading_form_yields_the_title(self, tmp_path, heading):
+        spec = write_spec(tmp_path, f"{heading}\n\n**Objective:** x\n")
+        assert foreman._milestone_title(spec) == "Title"
 
     @pytest.mark.parametrize(
-        "text", ["### Milestone 13: \n**Objective:** do x\n", "### Milestone 13:\n\n## Next\n"]
+        "heading", ["# Milestone 7: X", "##### Milestone 7: X"]
     )
-    def test_titleless_heading(self, tmp_path, text):
-        assert _milestone_title(write_spec(tmp_path, text)) is None
+    def test_other_heading_levels_yield_none(self, tmp_path, heading):
+        assert foreman._milestone_title(write_spec(tmp_path, f"{heading}\n")) is None
 
-    def test_backticks_all_removed_and_whitespace_collapsed(self, tmp_path):
-        spec = write_spec(tmp_path, "### Milestone 2: `Engine`   `Git`  Helpers\n")
-        assert _milestone_title(spec) == "Engine Git Helpers"
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "### Milestone 13: \n**Objective:** do x\n",
+            "### Milestone 13:\n\n## Next\n",
+            "### Milestone 13: ``\n",
+        ],
+    )
+    def test_a_titleless_heading_yields_none(self, tmp_path, content):
+        assert foreman._milestone_title(write_spec(tmp_path, content)) is None
+
+    def test_backticks_are_removed_and_whitespace_collapsed(self, tmp_path):
+        spec = write_spec(tmp_path, "### Milestone 3: The `a_b`  and\t`c` Helpers  \n")
+        assert foreman._milestone_title(spec) == "The a_b and c Helpers"
+
+    def test_a_long_title_is_cut_to_60_characters(self, tmp_path):
+        spec = write_spec(tmp_path, f"### Milestone 3: {'x' * 59}yz\n")
+        assert foreman._milestone_title(spec) == "x" * 59 + "y"
 
     def test_a_cut_at_a_space_leaves_no_trailing_space(self, tmp_path):
-        spec = write_spec(tmp_path, "### Milestone 2: " + "a" * 59 + " more text\n")
-        assert _milestone_title(spec) == "a" * 59
+        spec = write_spec(tmp_path, f"### Milestone 3: {'x' * 59} more text\n")
+        assert foreman._milestone_title(spec) == "x" * 59
 
-    def test_non_utf8_spec_returns_none(self, tmp_path):
-        path = tmp_path / "MILESTONE_3.md"
-        path.write_bytes(b"### Milestone 3: Title \xff\n")
-        assert _milestone_title(path) is None
+    def test_non_utf8_bytes_yield_none(self, tmp_path):
+        spec = write_spec(tmp_path, b"### Milestone 3: Title \xff\n")
+        assert foreman._milestone_title(spec) is None
 
-    def test_missing_file_returns_none(self, tmp_path):
-        assert _milestone_title(tmp_path / "nope.md") is None
+    async def test_non_utf8_spec_commits_the_bare_subject(self, tmp_path, fake_git):
+        spec = write_spec(tmp_path, b"### Milestone 3: Title \xff\n")
+        fake_git.script(FakeProcess(), FakeProcess())
+        result = await foreman._run_git_commit(tmp_path, 3, spec, LOG)
+        assert result == (0, "feat: MILESTONE_3")
+
+    def test_missing_file_yields_none(self, tmp_path):
+        assert foreman._milestone_title(tmp_path / "absent.md") is None
 
 
 class TestRunGitCommit:
     @pytest.mark.parametrize(
-        "text",
+        "content, expected",
         [
-            "## Milestone 4: Title\n",
-            "### Milestone 4 - Title\n",
-            "#### Milestone 4 — Title\n",
-            "### Milestone 4: \n**Objective:** x\n",
-            "no heading at all\n",
-            None,
+            ("## Milestone 2: Title\n", "feat: MILESTONE_2 - Title"),
+            ("### Milestone 2 - Title\n", "feat: MILESTONE_2 - Title"),
+            ("#### Milestone 2 \N{EM DASH} Title\n", "feat: MILESTONE_2 - Title"),
+            ("### Milestone 2:\n\nbody\n", "feat: MILESTONE_2"),
+            ("no heading\n", "feat: MILESTONE_2"),
+            (None, "feat: MILESTONE_2"),
         ],
     )
-    def test_git_commit_subject_property(self, tmp_path, text):
-        path = tmp_path / "MILESTONE_4.md"
-        if text is not None:
-            path.write_text(text, encoding="utf-8")
-        with patch(EXEC, exec_mock(FakeProc(), FakeProc())):
-            rc, subject = asyncio.run(_run_git_commit(tmp_path, 4, path, logging.getLogger("t")))
+    async def test_git_commit_subject_property(
+        self, tmp_path, fake_git, content, expected
+    ):
+        spec = (
+            tmp_path / "absent.md" if content is None else write_spec(tmp_path, content)
+        )
+        fake_git.script(FakeProcess(), FakeProcess())
+        rc, subject = await foreman._run_git_commit(tmp_path, 2, spec, LOG)
         assert rc == 0
-        assert subject == "feat: MILESTONE_4" or subject.startswith("feat: MILESTONE_4 - ")
-        if text and "Title" in text:
-            assert subject == "feat: MILESTONE_4 - Title"
+        assert subject == expected
+        assert subject == "feat: MILESTONE_2" or subject.startswith(
+            "feat: MILESTONE_2 "
+        )
+        assert fake_git.argvs[1] == ("git", "commit", "-m", subject)
 
-    def test_two_exec_calls_and_no_allow_empty(self, tmp_path):
-        spec = write_spec(tmp_path, "### Milestone 1: Title\n")
-        mock = exec_mock(FakeProc(), FakeProc())
-        with patch(EXEC, mock):
-            rc, subject = asyncio.run(_run_git_commit(tmp_path, 1, spec, logging.getLogger("t")))
-        assert (rc, subject) == (0, "feat: MILESTONE_1 - Title")
-        assert [c.args for c in mock.call_args_list] == [
-            ("git", "add", "."),
-            ("git", "commit", "-m", subject),
+    async def test_two_exec_calls_and_no_allow_empty(
+        self, tmp_path, fake_git, caplog
+    ):
+        spec = write_spec(tmp_path, "### Milestone 2: Title\n")
+        fake_git.script(FakeProcess(), FakeProcess())
+        await foreman._run_git_commit(tmp_path, 2, spec, LOG)
+        assert fake_git.argvs == [
+            ADD,
+            ("git", "commit", "-m", "feat: MILESTONE_2 - Title"),
         ]
-        for call in mock.call_args_list:
-            assert call.kwargs["start_new_session"] is True
-            assert call.kwargs["stdin"] == asyncio.subprocess.DEVNULL
-            assert call.kwargs["cwd"] == str(tmp_path)
-            assert "--allow-empty" not in call.args
+        for argv, kwargs in fake_git.calls:
+            assert "--allow-empty" not in argv
+            assert kwargs == {
+                "cwd": str(tmp_path),
+                "stdin": asyncio.subprocess.DEVNULL,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+                "start_new_session": True,
+            }
+        assert lines_at(caplog, logging.WARNING) == []
 
-    def test_git_add_failure_skips_commit(self, tmp_path, caplog):
-        spec = tmp_path / "missing.md"
-        mock = exec_mock(FakeProc(rc=128, stderr=b"fatal: \xff"))
-        with caplog.at_level(logging.ERROR), patch(EXEC, mock):
-            result = asyncio.run(_run_git_commit(tmp_path, 2, spec, logging.getLogger("t")))
+    async def test_git_add_failure_skips_commit(self, tmp_path, fake_git, caplog):
+        fake_git.script(FakeProcess(returncode=128, stderr=b"fatal: \xff"))
+        result = await foreman._run_git_commit(
+            tmp_path, 2, tmp_path / "absent.md", LOG
+        )
         assert result == (128, "feat: MILESTONE_2")
-        assert mock.call_count == 1
-        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        assert errors == [
-            f"git add exited 128 in {tmp_path} — no commit written. stderr_tail='fatal: {REPLACEMENT}'"
+        assert fake_git.argvs == [ADD]
+        assert lines_at(caplog, logging.ERROR) == [
+            f"git add exited 128 in {tmp_path} \N{EM DASH} no commit written. "
+            "stderr_tail='fatal: \N{REPLACEMENT CHARACTER}'"
         ]
 
-    def test_git_commit_failure_decodes_stdout_with_replacement(self, tmp_path, caplog):
-        spec = tmp_path / "missing.md"
-        mock = exec_mock(FakeProc(), FakeProc(rc=1, stdout=b"out \xff", stderr=b"err"))
-        with caplog.at_level(logging.ERROR), patch(EXEC, mock):
-            result = asyncio.run(_run_git_commit(tmp_path, 2, spec, logging.getLogger("t")))
+    async def test_commit_failure_returns_rc_with_decoded_tails(
+        self, tmp_path, fake_git, caplog
+    ):
+        fake_git.script(
+            FakeProcess(),
+            FakeProcess(returncode=1, stdout=b"out \xff", stderr=b"err \xff"),
+        )
+        result = await foreman._run_git_commit(
+            tmp_path, 2, tmp_path / "absent.md", LOG
+        )
         assert result == (1, "feat: MILESTONE_2")
-        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        assert errors == [
-            f"git commit exited 1 in {tmp_path}. stdout_tail='out {REPLACEMENT}' stderr_tail='err'"
+        assert lines_at(caplog, logging.ERROR) == [
+            f"git commit exited 1 in {tmp_path}. "
+            "stdout_tail='out \N{REPLACEMENT CHARACTER}' "
+            "stderr_tail='err \N{REPLACEMENT CHARACTER}'"
         ]
 
-    @pytest.mark.parametrize("hung_call", ["add", "commit"])
-    def test_bounded_timeout_kills_and_returns_124(self, tmp_path, caplog, fast_timeouts, hung_call):
-        spec = tmp_path / "missing.md"
-        hung = FakeProc(hang=True)
-        procs = [hung] if hung_call == "add" else [FakeProc(), hung]
-        mock = exec_mock(*procs)
-        with caplog.at_level(logging.ERROR), patch(EXEC, mock), patch("os.killpg") as killpg:
-            result = asyncio.run(_run_git_commit(tmp_path, 2, spec, logging.getLogger("t")))
+    async def test_logged_tails_keep_only_the_last_500_characters(
+        self, tmp_path, fake_git, caplog
+    ):
+        fake_git.script(
+            FakeProcess(), FakeProcess(returncode=1, stdout=b"a" + b"b" * 500)
+        )
+        await foreman._run_git_commit(tmp_path, 2, tmp_path / "absent.md", LOG)
+        [line] = lines_at(caplog, logging.ERROR)
+        assert f"stdout_tail='{'b' * 500}' " in line
+
+    @pytest.mark.parametrize(
+        "hung, what", [(0, "git add"), (1, "git commit")], ids=["add", "commit"]
+    )
+    async def test_bounded_timeout_kills_and_returns_124(
+        self, tmp_path, fake_git, bounds, caplog, hung, what
+    ):
+        processes = [FakeProcess(pid=1001), FakeProcess(pid=1002)]
+        processes[hung].hang = True
+        fake_git.script(*processes)
+        result = await foreman._run_git_commit(
+            tmp_path, 2, tmp_path / "absent.md", LOG
+        )
         assert result == (124, "feat: MILESTONE_2")
-        assert mock.call_count == len(procs)
-        killpg.assert_called_once_with(hung.pid, signal.SIGKILL)
-        assert hung.wait_calls == 1
-        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        what = "git add" if hung_call == "add" else "git commit"
-        assert errors == [f"{what} timed out after 0.05s in {tmp_path} — killed."]
+        assert len(fake_git.calls) == hung + 1
+        assert fake_git.kills == [(processes[hung].pid, signal.SIGKILL)]
+        assert processes[hung].waits == 1
+        assert bounds[-2:] == [10, 2]
+        assert lines_at(caplog, logging.ERROR) == [timed_out_line(what, tmp_path)]
 
-    def test_timeout_message_names_ten_seconds(self, tmp_path, caplog, monkeypatch):
-        monkeypatch.setattr(foreman.asyncio, "wait_for", _instant_timeout_wait_for)
-        with caplog.at_level(logging.ERROR), patch(EXEC, exec_mock(FakeProc(hang=True))), patch("os.killpg"):
-            asyncio.run(_run_git_commit(tmp_path, 2, tmp_path / "x.md", logging.getLogger("t")))
-        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        assert errors == [f"git add timed out after 10s in {tmp_path} — killed."]
+    async def test_a_group_already_gone_still_returns_124(
+        self, tmp_path, fake_git, bounds
+    ):
+        process = FakeProcess(hang=True)
+        fake_git.script(process)
+        fake_git.kill_error = ProcessLookupError()
+        rc, _ = await foreman._run_git_commit(tmp_path, 2, tmp_path / "a.md", LOG)
+        assert rc == 124
+        assert fake_git.kills == [(process.pid, signal.SIGKILL)]
+        assert process.waits == 1
 
-    def test_process_lookup_error_is_caught(self, tmp_path, fast_timeouts):
-        hung = FakeProc(hang=True)
-        with patch(EXEC, exec_mock(hung)), patch("os.killpg", side_effect=ProcessLookupError) as killpg:
-            result = asyncio.run(_run_git_commit(tmp_path, 2, tmp_path / "x.md", logging.getLogger("t")))
-        assert result[0] == 124
-        killpg.assert_called_once_with(hung.pid, signal.SIGKILL)
-        assert hung.wait_calls == 1
+    async def test_a_reap_that_never_returns_is_bounded(
+        self, tmp_path, fake_git, bounds, monkeypatch
+    ):
+        monkeypatch.setattr(foreman, "_GIT_REAP_TIMEOUT_SECONDS", 0.05)
+        fake_git.script(FakeProcess(hang=True, wait_hangs=True))
+        started = time.monotonic()
+        rc, _ = await foreman._run_git_commit(tmp_path, 2, tmp_path / "a.md", LOG)
+        assert rc == 124
+        assert time.monotonic() - started < 2
 
-    def test_hanging_reap_is_bounded(self, tmp_path, fast_timeouts):
-        hung = FakeProc(hang=True, wait_hang=True)
-        start = time.monotonic()
-        with patch(EXEC, exec_mock(hung)), patch("os.killpg"):
-            result = asyncio.run(_run_git_commit(tmp_path, 2, tmp_path / "x.md", logging.getLogger("t")))
-        assert result[0] == 124
-        assert time.monotonic() - start < 2
+    async def test_another_reap_error_propagates(self, tmp_path, fake_git, bounds):
+        fake_git.script(FakeProcess(hang=True, wait_error=RuntimeError("x")))
+        with pytest.raises(RuntimeError, match="x"):
+            await foreman._run_git_commit(tmp_path, 2, tmp_path / "a.md", LOG)
 
-    def test_wait_runtime_error_propagates(self, tmp_path, fast_timeouts):
-        hung = FakeProc(hang=True, wait_exc=RuntimeError("x"))
-        with patch(EXEC, exec_mock(hung)), patch("os.killpg"):
-            with pytest.raises(RuntimeError, match="x"):
-                asyncio.run(_run_git_commit(tmp_path, 2, tmp_path / "x.md", logging.getLogger("t")))
-
-    def test_spawn_oserror_propagates(self, tmp_path):
-        with patch(EXEC, AsyncMock(side_effect=OSError("no git"))):
-            with pytest.raises(OSError):
-                asyncio.run(_run_git_commit(tmp_path, 2, tmp_path / "x.md", logging.getLogger("t")))
-
-
-async def _instant_timeout_wait_for(aw, timeout):
-    if timeout == foreman._GIT_SUBPROCESS_TIMEOUT_SECONDS:
-        aw.close() if hasattr(aw, "close") else None
-        raise asyncio.TimeoutError()
-    return await aw
+    async def test_spawn_oserror_propagates(self, tmp_path, fake_git):
+        fake_git.spawn_error = FileNotFoundError("git")
+        with pytest.raises(FileNotFoundError):
+            await foreman._run_git_commit(tmp_path, 2, tmp_path / "a.md", LOG)
 
 
 class TestRunGitAmend:
-    def test_two_exec_calls(self, tmp_path):
-        mock = exec_mock(FakeProc(), FakeProc())
-        with patch(EXEC, mock):
-            assert asyncio.run(_run_git_amend(tmp_path, logging.getLogger("t"))) == 0
-        assert [c.args for c in mock.call_args_list] == [
-            ("git", "add", "."),
-            ("git", "commit", "--amend", "--no-edit"),
+    async def test_success_runs_add_then_amend(self, tmp_path, fake_git, caplog):
+        fake_git.script(FakeProcess(), FakeProcess())
+        assert await foreman._run_git_amend(tmp_path, LOG) == 0
+        assert fake_git.argvs == [ADD, AMEND]
+        for _, kwargs in fake_git.calls:
+            assert kwargs["cwd"] == str(tmp_path)
+            assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
+            assert kwargs["start_new_session"] is True
+        assert lines_at(caplog, logging.WARNING) == []
+
+    async def test_amend_failure_returns_rc(self, tmp_path, fake_git, caplog):
+        fake_git.script(FakeProcess(), FakeProcess(returncode=3, stderr=b"no \xff"))
+        assert await foreman._run_git_amend(tmp_path, LOG) == 3
+        assert lines_at(caplog, logging.ERROR) == [
+            f"git commit --amend exited 3 in {tmp_path}. "
+            "stderr_tail='no \N{REPLACEMENT CHARACTER}'"
         ]
-        for call in mock.call_args_list:
-            assert call.kwargs["start_new_session"] is True
-            assert call.kwargs["stdin"] == asyncio.subprocess.DEVNULL
 
-    def test_amend_failure_returns_rc(self, tmp_path, caplog):
-        mock = exec_mock(FakeProc(), FakeProc(rc=3, stderr=b"boom"))
-        with caplog.at_level(logging.ERROR), patch(EXEC, mock):
-            assert asyncio.run(_run_git_amend(tmp_path, logging.getLogger("t"))) == 3
-        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        assert errors == [f"git commit --amend exited 3 in {tmp_path}. stderr_tail='boom'"]
+    @pytest.mark.parametrize(
+        "hung, what",
+        [(0, "git add"), (1, "git commit --amend")],
+        ids=["add", "amend"],
+    )
+    async def test_bounded_timeout_kills_and_returns_124(
+        self, tmp_path, fake_git, bounds, caplog, hung, what
+    ):
+        processes = [FakeProcess(pid=1001), FakeProcess(pid=1002)]
+        processes[hung].hang = True
+        fake_git.script(*processes)
+        assert await foreman._run_git_amend(tmp_path, LOG) == 124
+        assert len(fake_git.calls) == hung + 1
+        assert fake_git.kills == [(processes[hung].pid, signal.SIGKILL)]
+        assert processes[hung].waits == 1
+        assert bounds[-2:] == [10, 2]
+        assert lines_at(caplog, logging.ERROR) == [timed_out_line(what, tmp_path)]
 
-    def test_add_failure_skips_amend_and_uses_passed_logger(self, tmp_path, caplog):
-        mock = exec_mock(FakeProc(rc=128, stderr=b"nope"))
-        with caplog.at_level(logging.ERROR), patch(EXEC, mock):
-            rc = asyncio.run(_run_git_amend(tmp_path, logging.getLogger("some.other.logger")))
-        assert rc == 128
-        assert mock.call_count == 1
-        records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert len(records) == 1
-        assert all(r.name == "some.other.logger" for r in records)
+    async def test_logs_through_the_passed_logger(self, tmp_path, fake_git, caplog):
+        fake_git.script(FakeProcess(returncode=128, stderr=b"fatal"))
+        other = logging.getLogger("some.other.logger")
+        assert await foreman._run_git_amend(tmp_path, other) == 128
+        assert fake_git.argvs == [ADD]
+        records = records_at(caplog, logging.ERROR)
+        assert [r.name for r in records] == ["some.other.logger"]
         assert records[0].getMessage() == (
-            f"git add exited 128 in {tmp_path} — skipping the amend. stderr_tail='nope'"
+            f"git add exited 128 in {tmp_path} \N{EM DASH} skipping the amend. "
+            "stderr_tail='fatal'"
         )
 
-    @pytest.mark.parametrize("hung_call", ["add", "commit"])
-    def test_bounded_timeout_kills_and_returns_124(self, tmp_path, caplog, fast_timeouts, hung_call):
-        hung = FakeProc(hang=True)
-        procs = [hung] if hung_call == "add" else [FakeProc(), hung]
-        mock = exec_mock(*procs)
-        with caplog.at_level(logging.ERROR), patch(EXEC, mock), patch("os.killpg") as killpg:
-            assert asyncio.run(_run_git_amend(tmp_path, logging.getLogger("t"))) == 124
-        assert mock.call_count == len(procs)
-        killpg.assert_called_once_with(hung.pid, signal.SIGKILL)
-        assert hung.wait_calls == 1
-        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        what = "git add" if hung_call == "add" else "git commit --amend"
-        assert errors == [f"{what} timed out after 0.05s in {tmp_path} — killed."]
+    async def test_spawn_oserror_propagates(self, tmp_path, fake_git):
+        fake_git.spawn_error = PermissionError("git")
+        with pytest.raises(PermissionError):
+            await foreman._run_git_amend(tmp_path, LOG)
 
-    def test_spawn_oserror_propagates(self, tmp_path):
-        with patch(EXEC, AsyncMock(side_effect=OSError("no git"))):
-            with pytest.raises(OSError):
-                asyncio.run(_run_git_amend(tmp_path, logging.getLogger("t")))
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    ).stdout
+
+
+@pytest.fixture
+async def settle():
+    """Let a real child's pipe transports close while the loop is still running."""
+    yield
+    await asyncio.sleep(0.2)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    path = tmp_path / "repo"
+    path.mkdir()
+    git(path, "init", "-q")
+    git(path, "config", "user.name", "Test")
+    git(path, "config", "user.email", "test@example.invalid")
+    git(path, "config", "commit.gpgsign", "false")
+    (path / "tracked.txt").write_text("one\n")
+    (path / ".gitignore").write_text("ignored.txt\n")
+    git(path, "add", ".")
+    git(path, "commit", "-q", "-m", "initial")
+    return path
 
 
 class TestRunGitIntentToAdd:
-    def test_argv_and_kwargs(self, tmp_path):
-        mock = exec_mock(FakeProc())
-        with patch(EXEC, mock):
-            assert asyncio.run(_run_git_intent_to_add(tmp_path, logging.getLogger("t"))) == 0
-        assert mock.call_count == 1
-        call = mock.call_args
-        assert call.args == ("git", "add", "--intent-to-add", ".")
-        assert call.kwargs["start_new_session"] is True
-        assert call.kwargs["stdin"] == asyncio.subprocess.DEVNULL
-        assert call.kwargs["cwd"] == str(tmp_path)
+    async def test_one_exec_call(self, tmp_path, fake_git):
+        fake_git.script(FakeProcess())
+        assert await foreman._run_git_intent_to_add(tmp_path, LOG) == 0
+        [(argv, kwargs)] = fake_git.calls
+        assert argv == INTENT
+        assert kwargs["start_new_session"] is True
+        assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
+        assert kwargs["cwd"] == str(tmp_path)
 
-    def test_nonzero_exit_warns_through_passed_logger(self, tmp_path, caplog):
-        with caplog.at_level(logging.WARNING), patch(EXEC, exec_mock(FakeProc(rc=128, stderr=b"fatal \xff"))):
-            rc = asyncio.run(_run_git_intent_to_add(tmp_path, logging.getLogger("passed.logger")))
-        assert rc == 128
-        records = [r for r in caplog.records if r.levelno >= logging.WARNING]
-        assert len(records) == 1
-        assert records[0].levelno == logging.WARNING
-        assert records[0].name == "passed.logger"
-        assert records[0].getMessage() == (
-            f"git add --intent-to-add exited 128 in {tmp_path} — Phase 2 runs without it. "
-            f"stderr_tail='fatal {REPLACEMENT}'"
+    async def test_failure_warns_and_returns_rc(self, tmp_path, fake_git, caplog):
+        fake_git.script(FakeProcess(returncode=128, stderr=b"fatal \xff"))
+        assert await foreman._run_git_intent_to_add(tmp_path, LOG) == 128
+        [record] = records_at(caplog, logging.WARNING)
+        assert record.levelno == logging.WARNING
+        assert record.name == LOGGER_NAME
+        assert record.getMessage() == (
+            f"git add --intent-to-add exited 128 in {tmp_path} \N{EM DASH} "
+            "Phase 2 runs without it. stderr_tail='fatal \N{REPLACEMENT CHARACTER}'"
         )
 
-    def test_timeout_returns_124(self, tmp_path, caplog, fast_timeouts):
-        hung = FakeProc(hang=True)
-        with caplog.at_level(logging.WARNING), patch(EXEC, exec_mock(hung)), patch("os.killpg") as killpg:
-            rc = asyncio.run(_run_git_intent_to_add(tmp_path, logging.getLogger("t")))
-        assert rc == 124
-        killpg.assert_called_once_with(hung.pid, signal.SIGKILL)
-        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        assert errors == [
-            f"git add --intent-to-add timed out after 0.05s in {tmp_path} — killed."
+    async def test_hang_kills_and_returns_124(
+        self, tmp_path, fake_git, bounds, caplog
+    ):
+        process = FakeProcess(hang=True)
+        fake_git.script(process)
+        assert await foreman._run_git_intent_to_add(tmp_path, LOG) == 124
+        assert fake_git.kills == [(process.pid, signal.SIGKILL)]
+        assert process.waits == 1
+        assert bounds == [10, 2]
+        assert lines_at(caplog, logging.ERROR) == [
+            timed_out_line("git add --intent-to-add", tmp_path)
         ]
 
-    def test_spawn_oserror_propagates(self, tmp_path):
-        with patch(EXEC, AsyncMock(side_effect=OSError("no git"))):
-            with pytest.raises(OSError):
-                asyncio.run(_run_git_intent_to_add(tmp_path, logging.getLogger("t")))
+    async def test_spawn_oserror_propagates(self, tmp_path, fake_git):
+        fake_git.spawn_error = OSError("boom")
+        with pytest.raises(OSError, match="boom"):
+            await foreman._run_git_intent_to_add(tmp_path, LOG)
 
-    def test_real_repo(self, tmp_path):
-        def git(*args):
-            return subprocess.run(
-                ["git", *args], cwd=tmp_path, capture_output=True, text=True, timeout=10, check=True
-            ).stdout
+    async def test_real_repository(self, repo, tmp_path, settle):
+        head = git(repo, "rev-parse", "HEAD")
+        (repo / "new.py").write_text("VALUE = 1\nOTHER = 2\n")
+        (repo / "ignored.txt").write_text("secret\n")
 
-        git("init", "-q")
-        git("config", "user.email", "t@example.com")
-        git("config", "user.name", "t")
-        git("config", "commit.gpgsign", "false")
-        (tmp_path / "old.txt").write_text("old\n")
-        (tmp_path / ".gitignore").write_text("ignored.txt\n")
-        git("add", ".")
-        git("commit", "-q", "-m", "init")
-        head = git("rev-parse", "HEAD")
-        (tmp_path / "new.py").write_text("print('new')\n")
-        (tmp_path / "ignored.txt").write_text("secret\n")
+        assert await foreman._run_git_intent_to_add(repo, LOG) == 0
 
-        assert asyncio.run(_run_git_intent_to_add(tmp_path, logging.getLogger("t"))) == 0
-        files = git("ls-files").split()
-        assert "new.py" in files
-        assert "ignored.txt" not in files
-        assert "+print('new')" in git("diff")
-        assert git("rev-parse", "HEAD") == head
+        listed = git(repo, "ls-files").splitlines()
+        assert "new.py" in listed
+        assert "ignored.txt" not in listed
+        diff = git(repo, "diff")
+        assert "+VALUE = 1\n+OTHER = 2\n" in diff
+        assert git(repo, "rev-parse", "HEAD") == head
 
-        spec = tmp_path / "MILESTONE_9.md"  # untracked; committed along with new.py
-        spec.write_text("### Milestone 9: Real\n")
-        rc, subject = asyncio.run(_run_git_commit(tmp_path, 9, spec, logging.getLogger("t")))
-        assert (rc, subject) == (0, "feat: MILESTONE_9 - Real")
-        assert git("show", "HEAD:new.py") == "print('new')\n"
-        assert git("status", "--porcelain") == ""
+        spec = write_spec(tmp_path, "### Milestone 3: Real Commit\n")
+        result = await foreman._run_git_commit(repo, 3, spec, LOG)
+
+        assert result == (0, "feat: MILESTONE_3 - Real Commit")
+        assert git(repo, "show", "HEAD:new.py") == "VALUE = 1\nOTHER = 2\n"
+        assert git(repo, "status", "--porcelain") == ""
+        assert await foreman._verify_canonical_commit(repo, 3) == (
+            True,
+            "feat: MILESTONE_3 - Real Commit",
+        )
+
+        (repo / "late.txt").write_text("late\n")
+        assert await foreman._run_git_amend(repo, LOG) == 0
+        assert git(repo, "show", "HEAD:late.txt") == "late\n"
+        assert git(repo, "log", "-1", "--pretty=%s") == (
+            "feat: MILESTONE_3 - Real Commit\n"
+        )
 
 
 class TestVerifyCanonicalCommit:
-    def test_runs_in_project_path(self, tmp_path):
-        mock = exec_mock(FakeProc(stdout=b"feat: MILESTONE_1"))
-        with patch(EXEC, mock):
-            assert asyncio.run(_verify_canonical_commit(tmp_path, 1)) == (True, "feat: MILESTONE_1")
-        assert mock.call_args.args == ("git", "log", "-1", "--pretty=format:%s")
-        assert mock.call_args.kwargs["cwd"] == str(tmp_path)
-
-    def test_timeout(self, tmp_path, fast_timeouts):
-        with patch(EXEC, exec_mock(FakeProc(hang=True))), patch("os.killpg"):
-            ok, detail = asyncio.run(_verify_canonical_commit(tmp_path, 1))
-        assert ok is False
-        assert detail == f"git log timed out after 0.05s in {tmp_path}"
-        assert "could not be started" not in detail
-
-    def test_oserror(self, tmp_path):
-        exc = OSError("no git")
-        with patch(EXEC, AsyncMock(side_effect=exc)):
-            assert asyncio.run(_verify_canonical_commit(tmp_path, 1)) == (
-                False,
-                f"git log could not be started: {exc!r}",
-            )
-
-    def test_nonzero_exit(self, tmp_path):
-        with patch(EXEC, exec_mock(FakeProc(rc=128, stderr=b"fatal: bad\n"))):
-            assert asyncio.run(_verify_canonical_commit(tmp_path, 1)) == (False, "git log exited 128: fatal: bad")
+    async def test_one_exec_call(self, tmp_path, fake_git):
+        fake_git.script(FakeProcess(stdout=b"feat: MILESTONE_1"))
+        await foreman._verify_canonical_commit(tmp_path, 1)
+        [(argv, kwargs)] = fake_git.calls
+        assert argv == ("git", "log", "-1", "--pretty=format:%s")
+        assert kwargs["cwd"] == str(tmp_path)
+        assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
+        assert kwargs["start_new_session"] is True
 
     @pytest.mark.parametrize(
-        "subject,number,expected",
+        "number, head, matched",
         [
-            (b"feat: MILESTONE_1", 1, True),
-            (b"feat: MILESTONE_1 - Foundation\n", 1, True),
-            (b"feat: MILESTONE_10 - Add scope detection", 1, False),
-            (b"feat: MILESTONE_24 - x", 2, False),
-            (b"feat: MILESTONE_1: Add scope", 1, False),
-            (b"feat: MILESTONE_1\tx", 1, False),
-            (b"feat: M1", 1, False),
-            (b"feat: [Milestone Title]", 1, False),
-            (b"feat(milestone): 1", 1, False),
-            (b"[milestone-1] feat: x", 1, False),
+            (1, b"feat: MILESTONE_1", True),
+            (1, b"feat: MILESTONE_1 - Foundation", True),
+            (1, b"feat: MILESTONE_1 - Foundation\n", True),
+            (1, b"feat: MILESTONE_10 - Add scope", False),
+            (1, b"feat: MILESTONE_1: Add scope", False),
+            (1, b"feat: MILESTONE_1\tx", False),
+            (1, b"feat: M1", False),
+            (2, b"feat: MILESTONE_24 - x", False),
         ],
     )
-    def test_canonical_commit_gate_match(self, tmp_path, subject, number, expected):
-        with patch(EXEC, exec_mock(FakeProc(stdout=subject))):
-            matched, head = asyncio.run(_verify_canonical_commit(tmp_path, number))
-        assert matched is expected
-        assert head == subject.decode().strip()
+    async def test_canonical_commit_gate_match(
+        self, tmp_path, fake_git, number, head, matched
+    ):
+        fake_git.script(FakeProcess(stdout=head))
+        result = await foreman._verify_canonical_commit(tmp_path, number)
+        assert result == (matched, head.decode().strip())
 
-    def test_stdout_decodes_with_replacement(self, tmp_path):
-        with patch(EXEC, exec_mock(FakeProc(stdout=b"feat: MILESTONE_1 - caf\xe9\n"))):
-            assert asyncio.run(_verify_canonical_commit(tmp_path, 1)) == (
-                True,
-                f"feat: MILESTONE_1 - caf{REPLACEMENT}",
-            )
+    async def test_head_subject_decodes_with_replacement(self, tmp_path, fake_git):
+        fake_git.script(FakeProcess(stdout=b"feat: MILESTONE_1 - caf\xe9\n"))
+        assert await foreman._verify_canonical_commit(tmp_path, 1) == (
+            True,
+            "feat: MILESTONE_1 - caf\N{REPLACEMENT CHARACTER}",
+        )
 
-    def test_cancellation_before_process_exists(self, tmp_path):
-        with patch(EXEC, AsyncMock(side_effect=asyncio.CancelledError)), patch("os.killpg") as killpg:
-            with pytest.raises(asyncio.CancelledError):
-                asyncio.run(_verify_canonical_commit(tmp_path, 1))
-        killpg.assert_not_called()
+    async def test_nonzero_exit(self, tmp_path, fake_git):
+        fake_git.script(FakeProcess(returncode=128, stderr=b"fatal: \xff\n"))
+        assert await foreman._verify_canonical_commit(tmp_path, 1) == (
+            False,
+            "git log exited 128: fatal: \N{REPLACEMENT CHARACTER}",
+        )
+
+    async def test_timeout(self, tmp_path, fake_git, bounds):
+        process = FakeProcess(hang=True)
+        fake_git.script(process)
+        assert await foreman._verify_canonical_commit(tmp_path, 1) == (
+            False,
+            f"git log timed out after 10s in {tmp_path}",
+        )
+        assert fake_git.kills == [(process.pid, signal.SIGKILL)]
+        assert process.waits == 1
+        assert bounds == [10, 2]
+
+    async def test_oserror(self, tmp_path, fake_git):
+        error = FileNotFoundError(2, "No such file or directory", "git")
+        fake_git.spawn_error = error
+        assert await foreman._verify_canonical_commit(tmp_path, 1) == (
+            False,
+            f"git log could not be started: {error!r}",
+        )
+
+    async def test_cancelled_before_the_process_exists(self, tmp_path, fake_git):
+        fake_git.spawn_error = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            await foreman._verify_canonical_commit(tmp_path, 1)
+        assert fake_git.kills == []
 
 
-def _fake_git_dir(tmp_path: Path) -> tuple[Path, Path]:
-    """A `git` on PATH that backgrounds a grandchild holding the pipes, then hangs."""
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    pidfile = tmp_path / "grandchild.pid"
-    script = bindir / "git"
-    script.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {pidfile}\nwait\n")
+@pytest.fixture
+def hanging_git(tmp_path, monkeypatch):
+    """Put a `git` on PATH that hangs, with a grandchild holding its pipes.
+
+    Returns the file that receives the grandchild's pid.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pid_file = tmp_path / "grandchild.pid"
+    script = bin_dir / "git"
+    script.write_text(
+        "#!/bin/sh\n"
+        "sleep 15 &\n"
+        f'echo $! > "{pid_file}.part"\n'
+        f'mv "{pid_file}.part" "{pid_file}"\n'
+        "wait\n"
+    )
     script.chmod(0o755)
-    return bindir, pidfile
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    yield pid_file
+    # A failing test must not leave the sleeper behind.
+    if pid_file.exists() and not is_dead(int(pid_file.read_text())):
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
 
-def _pid_alive(pid: int) -> bool:
+def is_dead(pid: int) -> bool:
+    """A zombie counts as dead: it only waits for init to collect it."""
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return stat.rpartition(")")[2].split()[0] in ("Z", "X")
+
+
+async def until(condition, seconds: float = 3.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        await asyncio.sleep(0.02)
     return True
 
 
-def _wait_dead(pid: int, limit: float = 3.0) -> bool:
-    deadline = time.monotonic() + limit
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid):
-            return True
-        time.sleep(0.05)
-    return not _pid_alive(pid)
+class TestRealSubprocess:
+    async def test_a_git_hang_held_by_a_grandchild_is_bounded(
+        self, tmp_path, hanging_git, monkeypatch, settle
+    ):
+        monkeypatch.setattr(foreman, "_GIT_SUBPROCESS_TIMEOUT_SECONDS", 1)
+        started = time.monotonic()
+        assert await foreman._run_git_amend(tmp_path, LOG) == 124
+        assert time.monotonic() - started < 2.5
+        grandchild = int(hanging_git.read_text())
+        assert await until(lambda: is_dead(grandchild))
 
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda path: foreman._run_git_amend(path, LOG),
+            lambda path: foreman._verify_canonical_commit(path, 1),
+        ],
+        ids=["amend", "verify"],
+    )
+    async def test_cancellation_kills_the_grandchild(
+        self, tmp_path, hanging_git, caplog, settle, call
+    ):
+        task = asyncio.create_task(call(tmp_path))
+        assert await until(hanging_git.exists)
+        grandchild = int(hanging_git.read_text())
+        assert not is_dead(grandchild)
 
-class TestProcessGroupDiscipline:
-    def test_a_git_hang_held_by_a_grandchild_is_bounded(self, tmp_path, monkeypatch):
-        bindir, pidfile = _fake_git_dir(tmp_path)
-        monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
-        monkeypatch.setattr(foreman, "_GIT_SUBPROCESS_TIMEOUT_SECONDS", 0.5)
-        monkeypatch.setattr(foreman, "_GIT_REAP_TIMEOUT_SECONDS", 1)
-        start = time.monotonic()
-        rc = asyncio.run(_run_git_amend(tmp_path, logging.getLogger("t")))
-        elapsed = time.monotonic() - start
-        assert rc == 124
-        assert elapsed < 0.5 + 1 + 2
-        assert _wait_dead(int(pidfile.read_text().strip()))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
-    @pytest.mark.parametrize("which", ["amend", "verify"])
-    def test_cancellation_kills_group_and_reraises(self, tmp_path, monkeypatch, which):
-        bindir, pidfile = _fake_git_dir(tmp_path)
-        monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
-
-        async def scenario():
-            if which == "amend":
-                coro = _run_git_amend(tmp_path, logging.getLogger("t"))
-            else:
-                coro = _verify_canonical_commit(tmp_path, 1)
-            task = asyncio.ensure_future(coro)
-            for _ in range(100):
-                if pidfile.exists() and pidfile.read_text().strip():
-                    break
-                await asyncio.sleep(0.05)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        asyncio.run(scenario())
-        assert _wait_dead(int(pidfile.read_text().strip()))
+        assert await until(lambda: is_dead(grandchild))
+        assert lines_at(caplog, logging.WARNING) == []

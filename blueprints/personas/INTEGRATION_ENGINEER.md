@@ -132,7 +132,9 @@ until it prints no FAIL. A STOP is the Operator's: report it, with the remedy it
       the directive's second failed run. File the report as FAIL or PARTIAL and ask the Operator.
 5.  **Report** `GATE_<SD_ID>_OPERATOR_PASS.md` (§Gate Result Artifact).
 6.  **Commit** the script, the report, `RUNS.md` and that directive's run logs, one commit per
-    directive: `gate: <SD-ID> gate script and report (<n>/<n> PASS, <k> attempt(s))`. Do not push.
+    directive: `gate: <SD-ID> gate script and report (<n>/<n> PASS, <k> attempt(s))`. A FAIL is
+    committed the same way, before you stop: the next commit that changes a path outside `.ai/` is
+    read as its fix. Do not push.
 7.  **Confirm released:** `docker ps` shows no running container of this directive's subjects.
     `deltactl gate run` refuses to start the next directive while one runs. If one does, run
     `deltactl gate cleanup --build <build>` and add its project to the script's `compose_projects`.
@@ -314,7 +316,9 @@ written is recorded as FAIL with the reason, never as a PASS of a different comm
 **One assertion per Verify clause.** A step whose Verify lists several outcomes (exit code, a log
 line, a state key, a commit, a call count) is recorded with
 `run.record_arms(name, arms, verify=[...])`: copy every clause of the step's Verify list into
-`verify`, split at each outcome, and key `arms` by those exact clause strings. The template fails
+`verify`, split at each outcome, and key `arms` by those exact clause strings. Never compute
+`verify` from the arms (`verify=list(arms)`): a forgotten clause would then be missing from both,
+so the template fails a step that does. The template also fails
 the step for any clause without an arm (UNASSERTED) and for any arm that names no clause, so
 asserting only the exit code can no longer pass a step. The report prints each clause with its
 result: paste that block into the step's Notes cell. A retired step is recorded with

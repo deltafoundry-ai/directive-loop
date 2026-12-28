@@ -1,170 +1,192 @@
 import asyncio
 import sqlite3
 import uuid
+from datetime import datetime, timezone
 
-import aiosqlite
 import pytest
 
 from app.core import persistence
-from app.core.persistence import Thread, ThreadRepository
+from app.core.persistence import ThreadRepository
 
 
 @pytest.fixture
 async def repo():
-    r = ThreadRepository(db_path=":memory:")
+    repository = ThreadRepository(db_path=":memory:")
     try:
-        yield r
+        yield repository
     finally:
-        await r.close()
+        await repository.close()
 
 
-async def test_crud(repo):
-    t = await repo.create()
-    got = await repo.read(t.UUID)
-    assert got is not None and got.UUID == t.UUID and got.status == "pending"
-    assert got.created_at == t.created_at
-    t.status = "done"
-    await repo.update(t)
-    assert (await repo.read(t.UUID)).status == "done"
-    await repo.delete(t.UUID)
-    assert await repo.read(t.UUID) is None
+async def test_crud_round_trip(repo):
+    created = await repo.create()
+
+    stored = await repo.read(created.UUID)
+    assert stored == created
+
+    stored.status = "running"
+    await repo.update(stored)
+    assert (await repo.read(created.UUID)).status == "running"
+
+    await repo.delete(created.UUID)
+    assert await repo.read(created.UUID) is None
 
 
-async def test_read_missing_returns_none(repo):
-    assert await repo.read("nope") is None
+async def test_zero_argument_create_returns_pending_thread_with_canonical_uuid(repo):
+    thread = await repo.create()
+
+    assert thread.status == "pending"
+    assert str(uuid.UUID(thread.UUID)) == thread.UUID
 
 
-async def test_close_is_idempotent_and_noop_when_unopened():
-    r = ThreadRepository(db_path=":memory:")
-    await r.close()
-    await r.create()
-    await r.close()
-    await r.close()
-    assert r._connection is None
+async def test_supplied_uuid_is_read_by_a_second_repository(tmp_path):
+    db_path = str(tmp_path / "threads.db")
+    supplied = "11111111-2222-3333-4444-555555555555"
+    first = ThreadRepository(db_path=db_path)
+    second = ThreadRepository(db_path=db_path)
+    try:
+        created = await first.create(uuid=supplied)
+        stored = await second.read(supplied)
 
-
-async def test_zero_arg_create_is_pending_with_canonical_uuid(repo):
-    t = await repo.create()
-    assert t.status == "pending"
-    assert str(uuid.UUID(t.UUID)) == t.UUID
-
-
-async def test_create_with_supplied_uuid(repo):
-    t = await repo.create(uuid="abc")
-    assert t.UUID == "abc"
-    assert (await repo.read("abc")).UUID == "abc"
-
-
-async def test_update_changes_status_and_updated_at(repo):
-    t = await repo.create()
-    before = t.updated_at
-    await asyncio.sleep(0.01)
-    t.status = "running"
-    updated = await repo.update(t)
-    assert updated.status == "running"
-    assert updated.updated_at > before
-    got = await repo.read(t.UUID)
-    assert got.status == "running"
-    assert got.updated_at == updated.updated_at
-
-
-async def test_update_does_not_change_created_at(repo):
-    t = await repo.create()
-    original = t.created_at
-    t.created_at = original.replace(year=2000)
-    await repo.update(t)
-    assert (await repo.read(t.UUID)).created_at == original
-
-
-async def test_update_missing_uuid_is_silent_noop(repo):
-    await repo.update(Thread(UUID="ghost"))
-    assert await repo.read("ghost") is None
+        assert created.UUID == supplied
+        assert stored == created
+    finally:
+        await first.close()
+        await second.close()
 
 
 async def test_duplicate_uuid_raises_integrity_error(repo):
-    await repo.create(uuid="X")
+    await repo.create(uuid="duplicate")
+
     with pytest.raises(sqlite3.IntegrityError):
-        await repo.create(uuid="X")
+        await repo.create(uuid="duplicate")
 
 
-async def test_failed_insert_releases_write_lock(tmp_path):
-    db = str(tmp_path / "threads.db")
-    repo1 = ThreadRepository(db_path=db)
-    repo2 = ThreadRepository(db_path=db)
+async def test_failed_insert_releases_the_write_lock(tmp_path):
+    db_path = str(tmp_path / "threads.db")
+    first = ThreadRepository(db_path=db_path)
+    second = ThreadRepository(db_path=db_path)
     try:
-        await repo1.create(uuid="X")
+        await first.create(uuid="duplicate")
         with pytest.raises(sqlite3.IntegrityError):
-            await repo1.create(uuid="X")
-        t = await repo2.create()
-        assert t.status == "pending"
+            await first.create(uuid="duplicate")
+
+        thread = await second.create()
+
+        assert await second.read(thread.UUID) == thread
     finally:
-        await repo1.close()
-        await repo2.close()
+        await first.close()
+        await second.close()
 
 
-async def test_cross_connection_persistence(tmp_path):
-    db = str(tmp_path / "threads.db")
-    repo1 = ThreadRepository(db_path=db)
-    repo2 = ThreadRepository(db_path=db)
-    try:
-        await repo1.create(uuid="fixed-uuid")
-        await repo1.close()
-        got = await repo2.read("fixed-uuid")
-        assert got is not None and got.UUID == "fixed-uuid"
-    finally:
-        await repo1.close()
-        await repo2.close()
+def _fail_first_schema_step(monkeypatch, error):
+    """Make the first connection raise `error`; return every connection opened."""
+    real_connect = persistence.aiosqlite.connect
+    opened = []
+
+    async def fail(*args, **kwargs):
+        raise error
+
+    def connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        if not opened:
+            connection.execute = fail
+            connection.executescript = fail
+            connection.commit = fail
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(persistence.aiosqlite, "connect", connect)
+    return opened
 
 
-def _patch_first_connection(monkeypatch, exc, opened):
-    real_connect = aiosqlite.connect
-
-    async def failing(*args, **kwargs):
-        raise exc
-
-    async def fake_connect(*args, **kwargs):
-        conn = await real_connect(*args, **kwargs)
-        opened.append(conn)
-        if len(opened) == 1:
-            conn.execute = failing
-            conn.executescript = failing
-            conn.commit = failing
-        return conn
-
-    monkeypatch.setattr(persistence.aiosqlite, "connect", fake_connect)
+async def _assert_closed(connection):
+    # Through the class: the instance's `execute` is the patched one.
+    with pytest.raises(ValueError):
+        await type(connection).execute(connection, "SELECT 1")
 
 
 async def test_a_failed_schema_step_caches_nothing_and_closes(monkeypatch):
-    opened = []
-    _patch_first_connection(monkeypatch, sqlite3.OperationalError("boom"), opened)
+    opened = _fail_first_schema_step(monkeypatch, sqlite3.OperationalError("boom"))
     repo = ThreadRepository(db_path=":memory:")
     try:
         with pytest.raises(sqlite3.OperationalError):
             await repo.create()
-        assert repo._connection is None
-        conn = opened[0]
-        with pytest.raises(ValueError):
-            await type(conn).execute(conn, "SELECT 1")
-        t = await repo.create()
-        assert (await repo.read(t.UUID)) is not None
+        await _assert_closed(opened[0])
+
+        thread = await repo.create()
+        assert await repo.read(thread.UUID) == thread
     finally:
         await repo.close()
-        for c in opened:
-            await c.close()
+        for connection in opened:
+            await connection.close()
 
 
-async def test_cancelled_schema_step_caches_nothing_and_closes(monkeypatch):
-    opened = []
-    _patch_first_connection(monkeypatch, asyncio.CancelledError(), opened)
+async def test_a_cancelled_schema_step_caches_nothing_and_closes(monkeypatch):
+    opened = _fail_first_schema_step(monkeypatch, asyncio.CancelledError())
     repo = ThreadRepository(db_path=":memory:")
     try:
         with pytest.raises(asyncio.CancelledError):
             await repo.create()
+
         assert repo._connection is None
-        conn = opened[0]
-        with pytest.raises(ValueError):
-            await type(conn).execute(conn, "SELECT 1")
+        await _assert_closed(opened[0])
     finally:
         await repo.close()
-        for c in opened:
-            await c.close()
+        for connection in opened:
+            await connection.close()
+
+
+async def test_update_changes_status_and_updated_at(repo):
+    thread = await repo.create()
+    created_updated_at = thread.updated_at
+
+    thread.status = "completed"
+    updated = await repo.update(thread)
+
+    assert updated.status == "completed"
+    assert updated.updated_at > created_updated_at
+    assert await repo.read(thread.UUID) == updated
+
+
+async def test_update_does_not_change_stored_created_at(repo):
+    thread = await repo.create()
+    original = thread.created_at
+
+    thread.created_at = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    await repo.update(thread)
+
+    assert (await repo.read(thread.UUID)).created_at == original
+
+
+async def test_update_of_a_missing_row_is_a_no_op(repo):
+    missing = persistence.Thread()
+
+    assert await repo.update(missing) is missing
+    assert await repo.read(missing.UUID) is None
+
+
+async def test_delete_is_visible_to_a_second_repository(tmp_path):
+    db_path = str(tmp_path / "threads.db")
+    first = ThreadRepository(db_path=db_path)
+    second = ThreadRepository(db_path=db_path)
+    try:
+        thread = await first.create()
+        assert await second.read(thread.UUID) == thread
+
+        await first.delete(thread.UUID)
+
+        assert await second.read(thread.UUID) is None
+    finally:
+        await first.close()
+        await second.close()
+
+
+async def test_close_is_a_no_op_on_an_unused_repository():
+    repo = ThreadRepository(db_path=":memory:")
+    try:
+        await repo.close()
+        await repo.close()
+        assert repo._connection is None
+    finally:
+        await repo.close()

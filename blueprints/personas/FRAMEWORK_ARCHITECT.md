@@ -168,7 +168,18 @@ with a label that names its cause:
 - `deferred: decision — <what>` — it waits on an audit or an operator decision, made before the
   next build is planned.
 
-A repeat takes the label of the row it repeats, and names that row. Treat a declaration that names
+A repeat takes the label of the row it repeats, and names that row.
+
+**Settle a repeated ask instead of declining it a third time.** The table's `rep` column names the
+earlier builds whose rows a row repeats. Once a `declined` ask has come from three builds, the close
+packet amends the golden entry the coding agent reads with a `*Settled (amendment #N):*` line. The
+line gives the answer and its reason: the rule that already decides it, the gate step that runs it,
+or that the choice is the builder's and why a review accepts any form. Then the next coding agent has
+nothing to declare. Each close packet reports how many rows repeat, how many it settled, and any
+settled ask that came back. One that comes back means the line did not reach the coding agent, or
+did not answer what it asked.
+
+Treat a declaration that names
 a parent symbol the build diverged from as a finding already written when the divergence is of
 kind 1 or 2 (§3.14). The `interior` rows of the directives in scope, from this build and earlier
 ones, are a given of the AR's Mode-2 pass. A Mode-2 finding that lies in a silence an `interior`
@@ -242,6 +253,8 @@ repository stays uncommitted there (Requests, under §Satellite Repositories). Y
 - after it, before the run: each amendment in its own commit; then the `plan:` hand-edits in the
   target, each naming its amendment; then the plan review's dispositions, with the warnings and
   anchors run again on the edited plan;
+- after a gate that stopped on a FAIL: the fix, in the build, as a commit of its own after the
+  report's;
 - before the build review: the preconditions record;
 - after it: the amendments, then the close packet.
 
@@ -546,7 +559,8 @@ these for its own repository, and the satellite's suite guards that it does:
   build's declarations. At each close packet, every declaration and Future Improvements line
   harvested from the build's retrospective gets a disposition labelled by its cause: amended;
   declined as `interior`, `stated` or `moot`; or deferred as a `leaf` or a `decision` (the labels
-  are under Directive Maintenance). None is left open when the next build is planned, and the close
+  are under Directive Maintenance). An ask declined in three builds is settled in the golden instead.
+  None is left open when the next build is planned, and the close
   packet reports the amended, interior and interior-reversal counts.
 - **The ledger.** Each agile-leaf commit gets a row, and a row is discharged only against git.
 - **The close packet.** Each operator-review pause and each plan-time detector warning is recorded

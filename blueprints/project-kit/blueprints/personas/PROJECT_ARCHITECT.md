@@ -193,7 +193,11 @@ cause:
 - `deferred: decision — <what>`: waits on an Operator decision, made before the next build is
   planned.
 
-A repeat takes the label of the row it repeats, and names that row. None is left open when the
+A repeat takes the label of the row it repeats, and names that row. An ask declined in three builds
+is settled instead: amend the golden entry the coding agent reads with a `*Settled:*` line that
+gives the answer and its reason (the rule that decides it, or why a review accepts any form), so the
+next coding agent has nothing to declare. The close packet counts the repeats, the asks it settled,
+and any settled ask that came back. None is left open when the
 next build is planned. A Mode 2 finding that lies in a silence an `interior` row names is an
 **interior reversal**: its amendment relabels that row `amended`. The close packet reports three
 counts: amended, interior and interior reversals.

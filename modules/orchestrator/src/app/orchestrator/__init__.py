@@ -1,8 +1,10 @@
 """Delta Orchestrator - Workflow Management"""
+
 import importlib
 from typing import Any
 
-_LAZY_IMPORTS = {
+# Exported name -> absolute module path. Additive: append, never replace.
+_LAZY_IMPORTS: dict[str, str] = {
     "init_project": "app.orchestrator.bootstrap",
     "start_target_runtime": "app.orchestrator.bootstrap",
     "BlueprintValidationError": "app.orchestrator.bootstrap",
@@ -14,15 +16,15 @@ _LAZY_IMPORTS = {
     "discover_milestones": "app.orchestrator.foreman",
 }
 
+__all__ = sorted(_LAZY_IMPORTS)
+
 
 def __getattr__(name: str) -> Any:
+    # Never cached, so a patch on the defining module is seen through here.
     if name in _LAZY_IMPORTS:
         module = importlib.import_module(_LAZY_IMPORTS[name])
         return getattr(module, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-__all__ = sorted(_LAZY_IMPORTS)
 
 
 def __dir__() -> list[str]:

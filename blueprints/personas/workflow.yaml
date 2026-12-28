@@ -10,7 +10,7 @@
 # `agents/engineering.py`); its provider is fixed in code and `gemini_model` chooses its model.
 
 defaults:
-  claude_model: "claude-sonnet-5-5"
+  claude_model: "claude-sonnet-5-6"
   claude_effort: "high"
   # claude_effort is optional: low | medium | high | xhigh | max. `foreman.py --effort` and
   # `--phase1-effort` override it. Unset passes no `--effort`, so the Claude CLI uses its own

@@ -1,23 +1,26 @@
-from unittest.mock import MagicMock, patch
+"""The one unit test of the Google validation script; no real client is built."""
 
-from app.core import validate_llm
+from unittest.mock import AsyncMock, MagicMock, call
+
+from app.core import llm_factory, validate_llm
 
 
-def test_model_resolved_from_workflow_yaml(tmp_path, monkeypatch):
+def test_main_probes_the_yaml_model_when_no_model_is_given(tmp_path, monkeypatch):
     (tmp_path / "personas").mkdir()
     (tmp_path / "personas" / "workflow.yaml").write_text(
         "defaults:\n  gemini_model: m-from-yaml\n", encoding="utf-8"
     )
     monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", str(tmp_path))
-
-    async def fake_generate(system, prompt):
-        return MagicMock(text="ok")
+    create = MagicMock()
+    create.return_value.generate = AsyncMock(
+        return_value=llm_factory.LLMResult("ok", "STOP", 1, 0)
+    )
+    monkeypatch.setattr(llm_factory, "create_llm_client", create)
 
     for argv in ([], ["--google-model", ""]):
-        client = MagicMock()
-        client.generate = fake_generate
-        with patch(
-            "app.core.llm_factory.create_llm_client", return_value=client
-        ) as create:
-            assert validate_llm.main(argv) == 0
-        create.assert_called_once_with(provider="google", model="m-from-yaml", timeout=30)
+        create.reset_mock()
+
+        assert validate_llm.main(argv) == 0
+        assert create.call_args_list == [
+            call(provider="google", model="m-from-yaml", timeout=30)
+        ]

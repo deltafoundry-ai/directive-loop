@@ -26,6 +26,8 @@ Thumbs.db
 # Target build data (managed by framework, not committed to parent)
 data/
 
+# Never ignore a path under .ai/reports/: the operator console counts a record only once it is committed.
+
 # Environment
 .env
 

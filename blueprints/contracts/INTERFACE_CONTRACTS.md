@@ -195,7 +195,8 @@ side of the contract from scratch cannot accidentally violate it.
   The `\d+`-immediately-after-`MILESTONE_` anchor is **load-bearing**: it excludes
   the LSE's own plan-index file `MILESTONE_PLAN_{stem}.md` from the milestone set.
   Any producer that writes these files and any consumer that discovers/counts them
-  MUST use this exact schema.
+  MUST use this exact schema, and match with `fullmatch`: `match` with `$` also
+  accepts a name that ends in a newline.
 - **Producer:** SD-03a — `LSEAgent._finalize_plan` / `_run_phase2_generation`
   (`engineering.py`) writes `MILESTONE_{N}.md` and globs the directory for
   `existing_nums` with a compiled `^MILESTONE_(\d+)\.md$`; the `max(existing_nums) + 1`
@@ -204,7 +205,7 @@ side of the contract from scratch cannot accidentally violate it.
   the set with the same compiled `^MILESTONE_(\d+)\.md$`. SD-03a — `_check_phase2_results`
   (`engineering.py`) reads each milestone number from group 1 of the same pattern.
 - **Tested on every side with near-miss decoys:** `MILESTONE_3_old.md`, `MILESTONE_3x.md`,
-  `MILESTONE_3.md.bak` and a `MILESTONE_PLAN_<stem>.md` file are not milestones. A pattern
+  `MILESTONE_3.md.bak`, `MILESTONE_4.md\n` (a trailing newline) and a `MILESTONE_PLAN_<stem>.md` file are not milestones. A pattern
   without the `$` anchor, or with `\S*` or `.*` before `\.md`, fails these tests.
 - **What is NOT a shared fact here — the constant's name.** Each module names its compiled
   pattern as it likes. The **pattern string** is the fact and must stay byte-identical on both sides.

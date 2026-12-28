@@ -82,6 +82,7 @@ RULE 7 — A gate script runs under any Python 3 with the standard library only.
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shutil
@@ -525,6 +526,36 @@ def pytest_all_passed(output: str) -> tuple[bool, str]:
 # ============================================================================
 
 
+def verify_built_from_arms(source: str, lineno: int) -> bool:
+    """Whether the `record_arms` call at `lineno` computes `verify` from its own `arms`.
+
+    `verify=list(arms)`, or a name assigned such a value in the same function, makes the
+    UNASSERTED check pass whatever the step forgot. Clause names, literals and a list the
+    arms are built from are all fine.
+    """
+    tree = ast.parse(source)
+    scopes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))] + [tree]
+    for scope in scopes:
+        for call in ast.walk(scope):
+            if not (isinstance(call, ast.Call) and getattr(call.func, "attr", None) == "record_arms"):
+                continue
+            if not call.lineno <= lineno <= (call.end_lineno or call.lineno):
+                continue
+            given = {k.arg: k.value for k in call.keywords}
+            arms = given.get("arms", call.args[1] if len(call.args) > 1 else None)
+            verify = given.get("verify")
+            if not isinstance(arms, ast.Name) or verify is None:
+                return False
+            values = [verify]
+            if isinstance(verify, ast.Name):
+                values = [
+                    n.value for n in ast.walk(scope)
+                    if isinstance(n, ast.Assign) and any(getattr(t, "id", None) == verify.id for t in n.targets)
+                ]
+            return any(isinstance(n, ast.Name) and n.id == arms.id for v in values for n in ast.walk(v))
+    return False
+
+
 @dataclass
 class GateResult:
     name: str
@@ -550,15 +581,23 @@ class GateRun:
         (exit code, log line, state key, commit, ...); `arms` maps each clause to its result.
         A clause with no arm is UNASSERTED and fails the step, as does an arm naming no clause,
         so an exit code alone can never pass a step whose Verify names more. Every clause is
-        printed with its result.
+        printed with its result. A `verify` computed from `arms` fails the step too: it could
+        never show a missing clause.
         """
+        caller = sys._getframe(1)
+        try:
+            derived = verify_built_from_arms(Path(caller.f_code.co_filename).read_text(encoding="utf-8"), caller.f_lineno)
+        except (OSError, SyntaxError):  # a caller with no source file
+            derived = False
         unasserted = [clause for clause in verify if clause not in arms]
         stray = [arm for arm in arms if arm not in verify]
         lines = [
             f"{'UNASSERTED' if c in unasserted else ('ok' if arms[c] else 'FAILED')}: {c}"
             for c in verify
         ] + [f"NOT A VERIFY CLAUSE: {arm}" for arm in stray]
-        passed = bool(verify) and not unasserted and not stray and all(arms[c] for c in verify)
+        if derived:
+            lines.append("VERIFY BUILT FROM ARMS: copy the clauses from the directive's Verify list")
+        passed = bool(verify) and not derived and not unasserted and not stray and all(arms[c] for c in verify)
         self.record(name, passed, "\n       ".join(lines))
 
     def record_na(self, name: str, reason: str) -> None:
@@ -592,7 +631,7 @@ class GateRun:
 # instance, performs its check, and calls run.record(name, passed, note).
 # A step whose Verify clause lists several assertions calls
 # run.record_arms(name, {"<clause>": ok, ...}, verify=[<every clause, copied from the step>]);
-# a clause without an arm fails the step as UNASSERTED.
+# a clause without an arm fails the step as UNASSERTED. Never compute `verify` from the arms.
 # A retired step calls run.record_na(name, reason); it is never recorded as a pass.
 #
 # Naming convention: one function per §7.2 step, or per group of related steps.
