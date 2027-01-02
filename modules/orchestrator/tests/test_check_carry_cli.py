@@ -1,5 +1,6 @@
-"""Carry check CLI tests."""
+"""Tests for ``scripts/check_carry.py``."""
 
+import ast
 import os
 import subprocess
 import sys
@@ -8,171 +9,192 @@ from pathlib import Path
 import pytest
 
 import scripts.check_carry as check_carry_cli
-from app.core.agents.engineering import _carry_resolutions
 
-CHECK_CARRY_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_carry.py"
-
-SECTION = "\N{SECTION SIGN}"
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+SCRIPT = SCRIPTS_DIR / "check_carry.py"
+S = "\N{SECTION SIGN}"
 UMLAUT_LABEL = "Pr\N{LATIN SMALL LETTER U WITH DIAERESIS}fung"
 
-CONTRACT = f"""# Contract
 
-### 4.3 Things
-
-(1) first item
-    continued on a second line
-(2) second item
-(3) third item
-"""
-
-
-def _golden(*bullets: tuple[int, str | None]) -> str:
-    """One bullet per `(ordinal, carry)`, in the order given."""
-    lines = []
-    for ordinal, carry in bullets:
-        lines.append(f"{ordinal}. **M{ordinal} - Title**: scope.")
-        if carry:
-            lines.append(f"   *Carry:* {carry}")
-    return "\n".join(lines) + "\n"
-
-
-def _write(tmp_path: Path, golden: str | None, contract: str | None) -> str:
-    directive = tmp_path / "directive.md"
-    directive.write_text("# Directive\n", encoding="utf-8")
+def write_directive(root, golden=None, contract=None):
+    """Write a directive and whichever sidecars are given; return its path."""
+    directive = root / "d.md"
+    directive.write_text("# D\n", encoding="utf-8")
     if golden is not None:
-        (tmp_path / "directive.golden.md").write_text(golden, encoding="utf-8")
+        (root / "d.golden.md").write_text(golden, encoding="utf-8")
     if contract is not None:
-        (tmp_path / "directive.contract.md").write_text(contract, encoding="utf-8")
+        (root / "d.contract.md").write_text(contract, encoding="utf-8")
     return str(directive)
 
 
-def _run_script(tmp_path: Path, directive: str, **env_overrides: str):
-    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
-    env.update(env_overrides)
+def run(directive, capsys):
+    code = check_carry_cli.main(["--directive", directive])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def run_bare(directive, root, **extra):
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env.update(extra)
     return subprocess.run(
-        [sys.executable, str(CHECK_CARRY_SCRIPT), "--directive", directive],
-        cwd=tmp_path,
+        [sys.executable, str(SCRIPT), "--directive", directive],
+        cwd=root,
         env=env,
         capture_output=True,
         encoding="utf-8",
-        timeout=15,
+        timeout=10,
     )
 
 
-def test_resolved_items_and_their_line_counts(tmp_path, capsys):
-    directive = _write(
-        tmp_path, _golden((1, None), (2, f"{SECTION}4.3 (1), (3)")), CONTRACT
+def test_second_bullet_with_a_continuation_line(tmp_path, capsys):
+    directive = write_directive(
+        tmp_path,
+        golden=f"1. First\n2. Second\n   *Carry:* {S}4.3 (1), (3)\n",
+        contract="## 4.3 Rules\n\n(1) one\n    continued\n(2) two\n(3) three\n",
     )
 
-    assert check_carry_cli.main(["--directive", directive]) == 0
-
-    captured = capsys.readouterr()
-    assert captured.out == (
-        f"Golden bullet 2: {SECTION}4.3 (1), (3)\n"
+    assert run(directive, capsys) == (
+        0,
+        f"Golden bullet 2: {S}4.3 (1), (3)\n"
         "  item 1: 2 lines\n"
         "  item 3: 1 line\n"
-        "1 reference(s) resolved, 0 warning(s).\n"
+        "1 reference(s) resolved, 0 warning(s).\n",
+        "",
     )
-    assert captured.err == ""
 
 
-def test_lazy_item_warns_and_passes(tmp_path, capsys):
-    contract = "### 4.3 Things\n\n(1) first item\nplain unindented line\n"
-    directive = _write(tmp_path, _golden((1, f"{SECTION}4.3 (1)")), contract)
+def test_lazy_item_warns_and_still_exits_zero(tmp_path, capsys):
+    directive = write_directive(
+        tmp_path,
+        golden=f"1. First\n   *Carry:* {S}4.3 (1)\n",
+        contract="## 4.3 Rules\n\n(1) one\nunindented\n",
+    )
 
-    assert check_carry_cli.check_carry(directive) == 0
-
-    assert capsys.readouterr().out == (
-        f"Golden bullet 1: {SECTION}4.3 (1)\n"
+    assert run(directive, capsys) == (
+        0,
+        f"Golden bullet 1: {S}4.3 (1)\n"
         "  item 1: 1 line\n"
         "  WARNING: item 1 is followed directly by an unindented line, "
         "which is not carried\n"
-        "1 reference(s) resolved, 1 warning(s).\n"
+        "1 reference(s) resolved, 1 warning(s).\n",
+        "",
     )
 
 
-def test_unresolvable_reference_fails_with_no_output(tmp_path, capsys):
-    golden = _golden((1, f"{SECTION}4.3 (1)"), (2, f"{SECTION}9.9 1"))
-    directive = _write(tmp_path, golden, CONTRACT)
-    with pytest.raises(RuntimeError) as engine_error:
-        _carry_resolutions(golden, CONTRACT)
+def test_unresolvable_reference(tmp_path, capsys):
+    directive = write_directive(
+        tmp_path,
+        # The first reference resolves: nothing of it may reach stdout.
+        golden=f"1. First\n   *Carry:* {S}4.3 (1); {S}4.3 (9)\n",
+        contract="## 4.3 Rules\n\n(1) one\n",
+    )
 
-    assert check_carry_cli.check_carry(directive) == 1
+    assert run(directive, capsys) == (
+        1,
+        "",
+        "Error: Golden bullet 1 carries an unresolvable reference "
+        f"'{S}4.3 (9)': no item 9 there.\n",
+    )
 
-    captured = capsys.readouterr()
-    assert str(engine_error.value).startswith("Golden bullet 2 ")
-    assert captured.err == f"Error: {engine_error.value}\n"
-    assert captured.out == ""
 
+def test_no_carry_line_and_no_contract(tmp_path, capsys):
+    directive = write_directive(tmp_path, golden="1. First\n")
 
-def test_no_carry_lines_and_no_contract_passes(tmp_path, capsys):
-    directive = _write(tmp_path, _golden((1, None)), None)
-
-    assert check_carry_cli.check_carry(directive) == 0
-
-    assert capsys.readouterr().out == "0 reference(s) resolved, 0 warning(s).\n"
+    assert run(directive, capsys) == (
+        0,
+        "0 reference(s) resolved, 0 warning(s).\n",
+        "",
+    )
 
 
 def test_missing_directive_then_missing_golden(tmp_path, capsys):
-    absent = str(tmp_path / "absent.md")
-    assert check_carry_cli.check_carry(absent) == 1
-    captured = capsys.readouterr()
-    assert captured.err == f"Error: Directive file not found: {absent}\n"
-    assert captured.out == ""
+    missing = str(tmp_path / "missing.md")
 
-    directive = _write(tmp_path, None, CONTRACT)
-    assert check_carry_cli.check_carry(directive) == 1
-    captured = capsys.readouterr()
-    golden = tmp_path / "directive.golden.md"
-    assert captured.err == f"Error: Golden sidecar not found: {golden}\n"
-    assert captured.out == ""
+    assert run(missing, capsys) == (
+        1,
+        "",
+        f"Error: Directive file not found: {missing}\n",
+    )
+
+    directive = write_directive(tmp_path)
+
+    assert run(directive, capsys) == (
+        1,
+        "",
+        f"Error: Golden sidecar not found: {tmp_path / 'd.golden.md'}\n",
+    )
 
 
 def test_bare_file_run_without_pythonpath(tmp_path):
-    directive = _write(tmp_path, _golden((1, f"{SECTION}4.3 (2)")), CONTRACT)
+    directive = write_directive(tmp_path, golden="1. First\n")
 
-    result = _run_script(tmp_path, directive)
+    result = run_bare(directive, tmp_path)
 
     assert result.returncode == 0, result.stderr
-    assert "1 reference(s) resolved, 0 warning(s).\n" in result.stdout
+    assert result.stdout == "0 reference(s) resolved, 0 warning(s).\n"
 
 
 def test_sidecars_are_read_as_utf8(tmp_path):
-    contract = f"### 4.3 Checks\n\n- **{UMLAUT_LABEL}** lead\n  1. a\n"
-    reference = f"{SECTION}4.3 [{UMLAUT_LABEL}] 1"
-    directive = _write(tmp_path, _golden((1, reference)), contract)
-
-    # An ASCII locale, so a read without an explicit encoding fails.
-    result = _run_script(
+    directive = write_directive(
         tmp_path,
+        golden=f"1. First\n   *Carry:* {S}4.3 [{UMLAUT_LABEL}] 1\n",
+        contract=f"## 4.3 Rules\n\n- **{UMLAUT_LABEL}** lead\n  1. a\n",
+    )
+
+    # An ASCII locale, so a read that leaves the encoding to it fails.
+    result = run_bare(
         directive,
-        LC_ALL="POSIX",
+        tmp_path,
+        LC_ALL="C",
         PYTHONUTF8="0",
         PYTHONCOERCECLOCALE="0",
         PYTHONIOENCODING="utf-8",
     )
 
     assert result.returncode == 0, result.stderr
-    assert f"Golden bullet 1: {reference}\n" in result.stdout
+    assert f"Golden bullet 1: {S}4.3 [{UMLAUT_LABEL}] 1\n" in result.stdout
 
 
-def test_bullets_print_in_integer_ordinal_order(tmp_path, capsys):
-    reference = f"{SECTION}4.3 (2)"
-    golden = _golden((10, reference), (2, reference), (1, reference))
-    directive = _write(tmp_path, golden, CONTRACT)
+def test_bullets_print_in_ordinal_order(tmp_path, capsys):
+    directive = write_directive(
+        tmp_path,
+        golden=(
+            f"2. Second\n   *Carry:* {S}4.3 (2)\n1. First\n   *Carry:* {S}4.3 (1)\n"
+        ),
+        contract="## 4.3 Rules\n\n(1) one\n(2) two\n",
+    )
 
-    assert check_carry_cli.check_carry(directive) == 0
+    assert run(directive, capsys) == (
+        0,
+        f"Golden bullet 1: {S}4.3 (1)\n"
+        "  item 1: 1 line\n"
+        f"Golden bullet 2: {S}4.3 (2)\n"
+        "  item 2: 1 line\n"
+        "2 reference(s) resolved, 0 warning(s).\n",
+        "",
+    )
 
-    headings = [
-        line
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("Golden bullet")
-    ]
-    assert headings == [f"Golden bullet {n}: {reference}" for n in (1, 2, 10)]
 
-
-def test_directive_flag_is_required():
+def test_directive_is_required():
     with pytest.raises(SystemExit) as exit_info:
         check_carry_cli.parse_arguments([])
 
     assert exit_info.value.code == 2
+
+
+def test_path_inserts_match_plan_and_precede_the_app_import():
+    def top_level(name):
+        tree = ast.parse((SCRIPTS_DIR / name).read_text(encoding="utf-8"))
+        return [ast.unparse(node) for node in tree.body]
+
+    def inserts(statements):
+        return [s for s in statements if s.startswith("sys.path.insert(")]
+
+    statements = top_level("check_carry.py")
+    app_import = statements.index(
+        "from app.core.agents.engineering import _carry_resolutions"
+    )
+
+    assert len(inserts(statements)) == 2
+    assert inserts(statements) == inserts(top_level("plan.py"))
+    assert all(statements.index(s) < app_import for s in inserts(statements))

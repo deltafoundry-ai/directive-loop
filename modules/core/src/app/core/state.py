@@ -1,24 +1,22 @@
-"""Graph state shared across the framework."""
+"""Graph state shared across the core module."""
 
 from typing import List, Optional, TypedDict, Union
 
 
 class _GraphStateRequired(TypedDict):
-    """Keys every graph state carries."""
+    """Keys every state carries; consumers read them without ``.get()``."""
 
     agent_name: str
     metadata: dict
 
 
 class GraphState(_GraphStateRequired, total=False):
-    """State carried through an agent graph.
-
-    The keys declared here are the planning-phase context and may be absent.
-    """
+    """State carried between steps of a workflow, with optional planning fields."""
 
     # Absolute path to data/{project_name}.
     project_context: Optional[str]
-    # Full text of the strategic directive.
+    # Strategic directive content (full text).
     directive: Optional[str]
-    # Paths of the written milestone files; producers populate the list form.
+    # Written milestone file paths. Producers give only List[str]; the str arm
+    # is legacy tolerance that consumers must not branch on.
     milestones_content: Optional[Union[List[str], str]]

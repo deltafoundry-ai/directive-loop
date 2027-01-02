@@ -1,47 +1,50 @@
-"""Operator entry point: run a build's milestones through the Foreman engine."""
-
-import sys
-from pathlib import Path
-
-# Both `src` trees, ahead of every `app.*` import: this file also runs bare.
-_HERE = Path(__file__).resolve().parent
-for _p in [str(_HERE.parent / "src"), str(_HERE.parent.parent / "core" / "src")]:
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-from dotenv import load_dotenv
-
-load_dotenv()
+"""Run, or preview, the Foreman for one build: the only command line of the engine."""
 
 import argparse
 import asyncio
 import json
 import logging
 import re
+import sys
 import uuid
+from pathlib import Path
+
+# A bare-file run finds neither source tree without these.
+_HERE = Path(__file__).resolve().parent
+for _source in (
+    str(_HERE.parent / "src"),
+    str(_HERE.parent.parent / "core" / "src"),
+):
+    if _source not in sys.path:
+        sys.path.insert(0, _source)
+
+from dotenv import load_dotenv
+
+load_dotenv()
 
 import app.core.config_loader as config_loader
 import app.orchestrator.foreman as foreman_engine
-from app.core.config_loader import get_default_claude_model, get_foreman_timeout
 
 logger = logging.getLogger(__name__)
 
 _LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 _LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
-
-# C-013: byte-identical in every CLI that takes a build name.
 _PROJECT_NAME_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9_-][A-Za-z0-9._-]*\Z")
 
 
 def setup_logging() -> logging.Logger:
-    """Send engine and script records to stderr in one format; return the script logger."""
-    # Root stays at ERROR, so third-party libraries stay quiet.
-    logging.basicConfig(level=logging.ERROR, format=_LOG_FORMAT, datefmt=_LOG_DATEFMT)
+    """Send this script's and the engine's records to stderr in one format.
 
+    Returns:
+        This script's logger.
+    """
+    # Root stays at ERROR so that third-party libraries stay quiet.
+    logging.basicConfig(level=logging.ERROR, format=_LOG_FORMAT, datefmt=_LOG_DATEFMT)
+    # The engine's logger would otherwise inherit ERROR and say nothing.
     engine_package = foreman_engine.__name__.rpartition(".")[0]
     logging.getLogger(engine_package).setLevel(logging.INFO)
 
-    module_logger = logging.getLogger(__name__)
+    module_logger = logger
     module_logger.setLevel(logging.INFO)
     module_logger.propagate = False
     if not module_logger.handlers:
@@ -52,134 +55,134 @@ def setup_logging() -> logging.Logger:
 
 
 def validate_thread_id(thread_id: str) -> None:
-    """Raise ValueError unless `thread_id` is a UUID."""
+    """Check that ``thread_id`` is a UUID.
+
+    Raises:
+        ValueError: It is not.
+    """
     uuid.UUID(thread_id)
 
 
 def load_phase1_model_map(path: str | None) -> dict | None:
-    """Read the per-milestone Phase 1 model map, or return None when there is none.
+    """Read the per-milestone Phase 1 model map from a JSON file.
 
-    Milestone keys become `int`, `default` is kept, and `_` keys are comments.
-    Anything else raises ValueError.
+    Keys become milestone numbers, ``"default"`` aside. Keys that start with
+    ``_`` are comments and are dropped.
+
+    Returns:
+        The map, or ``None`` when ``path`` is ``None``.
+
+    Raises:
+        ValueError: The file is missing or unreadable, is not a JSON object, or
+            holds a key that is not a number or a value that is not a string.
     """
     if path is None:
         return None
-
-    map_path = Path(path)
-    if not map_path.is_file():
-        raise ValueError(f"Phase 1 model map is not a file: {path}")
     try:
-        content = json.loads(map_path.read_text(encoding="utf-8"))
-    except UnicodeDecodeError as error:
-        raise ValueError(f"Phase 1 model map is not UTF-8: {path}") from error
-    except json.JSONDecodeError as error:
-        raise ValueError(f"Phase 1 model map is not valid JSON: {path}: {error}") from error
-    if not isinstance(content, dict):
+        map_path = Path(path)
+        if not map_path.is_file():
+            raise ValueError(f"Phase 1 model map is not a file: {path}")
+        raw = json.loads(map_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Cannot read Phase 1 model map {path}: {error}") from error
+    if not isinstance(raw, dict):
         raise ValueError(f"Phase 1 model map must be a JSON object: {path}")
 
     model_map: dict = {}
-    for key, value in content.items():
-        if key.startswith("_"):
+    for key, value in raw.items():
+        key_text = str(key)
+        if key_text.startswith("_"):
             continue
-        if key == "default":
-            normalized = key
+        if key_text == "default":
+            map_key = key_text
         else:
             try:
-                normalized = int(key)
-            except ValueError:
-                raise ValueError(f"Invalid milestone key {key!r} in map {path}") from None
+                map_key = int(key_text)
+            except ValueError as error:
+                raise ValueError(
+                    f"Invalid key {key_text!r} in Phase 1 model map {path}: expected "
+                    "a milestone number or 'default'"
+                ) from error
         if not isinstance(value, str):
             raise ValueError(
-                f"Model for milestone key {key!r} in map {path} must be a string, got {value!r}"
+                f"Value of key {key_text!r} in Phase 1 model map {path} must be a "
+                "string"
             )
-        model_map[normalized] = value
+        model_map[map_key] = value
     return model_map
 
 
-class _RefuseProjectFlag(argparse.Action):
-    """Exit 2 on `--project`, pointing at `--build`."""
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        parser.error(f"--project is not a flag; did you mean --build {values}?")
+def _refuse_project(value: str) -> str:
+    """Reject ``--project`` while parsing, before anything else is checked."""
+    raise argparse.ArgumentTypeError(f"did you mean --build {value}?")
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the command line; `None` reads `sys.argv[1:]`."""
+    """Parse ``argv``, or ``sys.argv[1:]`` when it is ``None``."""
     parser = argparse.ArgumentParser(
-        description="Run a build's unprocessed milestones, in order."
+        description="Execute the unprocessed milestones of a build."
     )
     parser.add_argument(
         "--thread",
         "--thread-id",
         dest="thread",
         required=True,
-        help="thread UUID printed by the planner",
+        help="Thread ID (UUID). --thread-id is an accepted alias.",
     )
-    parser.add_argument("--build", required=True, help="name of the build under data/")
-    # Registered only to be refused while parsing, in both spellings.
-    parser.add_argument(
-        "--project",
-        action=_RefuseProjectFlag,
-        nargs="?",
-        const="<name>",
-        default=argparse.SUPPRESS,
-        help=argparse.SUPPRESS,
-    )
+    parser.add_argument("--build", required=True, help="Name of the build under data/.")
     parser.add_argument(
         "--container",
-        required=False,
         default=None,
-        help="container name (default: chosen by the engine)",
+        help="Container of the build; the Foreman names it when omitted.",
     )
     parser.add_argument(
         "--model",
-        default=get_default_claude_model(),
-        help="Claude model (default: %(default)s)",
+        default=config_loader.get_default_claude_model(),
+        help="Claude model for the run (default: %(default)s).",
     )
     parser.add_argument(
         "--phase1-model",
         dest="phase1_model",
         default=None,
-        help="model for Phase 1 (default: --model)",
+        help="Claude model for Phase 1 only.",
     )
     parser.add_argument(
         "--phase1-model-map",
         dest="phase1_model_map",
         default=None,
-        help="JSON file of Phase 1 models keyed by milestone number",
+        help="JSON file that maps milestone numbers to Phase 1 models.",
     )
     parser.add_argument(
         "--effort",
         default=config_loader.get_default_claude_effort(),
         choices=config_loader.CLAUDE_EFFORT_LEVELS,
-        help="Claude effort level (default: %(default)s)",
+        help="Effort for the run (default: %(default)s).",
     )
     parser.add_argument(
         "--phase1-effort",
         dest="phase1_effort",
         default=None,
         choices=config_loader.CLAUDE_EFFORT_LEVELS,
-        help="effort level for Phase 1 (default: --effort)",
+        help="Effort for Phase 1 only.",
     )
     parser.add_argument(
         "--timeout",
         type=int,
-        default=get_foreman_timeout(),
-        help="seconds allowed for each Claude invocation (default: %(default)s)",
+        default=config_loader.get_foreman_timeout(),
+        help="Seconds allowed for each Claude call (default: %(default)s).",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        default=False,
-        help="print the milestones that would run, and run nothing",
+        help="Print the milestones that would run and stop.",
     )
+    parser.add_argument("--project", type=_refuse_project, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
 async def run_dry_run(thread_id: str, project_name: str, logger: logging.Logger) -> int:
-    """Print the milestones a run would process; return 0."""
-    project_root = foreman_engine._resolve_project_root()
-    project_path = project_root / "data" / project_name
+    """Print the milestones a run would execute, without executing any."""
+    project_path = foreman_engine._resolve_project_root() / "data" / project_name
     milestones_dir = project_path / ".ai" / "milestones"
     logger.info(f"Dry run for thread {thread_id} against {project_path}")
 
@@ -196,8 +199,8 @@ async def run_execution(
     thread_id: str,
     project_name: str,
     container_name: str | None,
-    model: str,
-    timeout: int,
+    model: str | None,
+    timeout: int | None,
     phase1_model: str | None,
     phase1_model_map: dict | None,
     logger: logging.Logger,
@@ -205,7 +208,7 @@ async def run_execution(
     effort: str | None = None,
     phase1_effort: str | None = None,
 ) -> int:
-    """Hand the run to the engine and return its exit code."""
+    """Run the Foreman and return its exit code."""
     logger.info(
         f"Starting foreman for project '{project_name}' (thread={thread_id}, "
         f"container={container_name}, model={model}, effort={effort or 'default'}, "
@@ -227,22 +230,32 @@ async def run_execution(
 
 
 async def main(argv: list[str] | None = None) -> int:
-    """Validate the command line, then dry-run or execute; return the exit code."""
-    logger = setup_logging()
+    """Check the arguments, then preview or run the build.
+
+    Returns:
+        The Foreman's exit code, ``0`` for a dry run, or ``1`` when the build
+        has no directory.
+
+    Raises:
+        SystemExit: The arguments are unusable (``argparse``, code ``2``).
+        ValueError: The thread ID, the build name or the model map is invalid.
+    """
+    setup_logging()
     args = parse_arguments(argv)
     validate_thread_id(args.thread)
 
-    project_root = foreman_engine._resolve_project_root()
-    project_path = project_root / "data" / args.build
-    # Existence first, then the name: the order is part of the CLI's behaviour.
+    project_path = foreman_engine._resolve_project_root() / "data" / args.build
+    # Before the name check: a name that is no directory is reported as missing.
     if not project_path.is_dir():
         logger.error(f"Project directory not found: {project_path}")
         return 1
     if not _PROJECT_NAME_RE.match(args.build):
-        raise ValueError(f"Invalid project name: {args.build}")
+        raise ValueError(
+            f"Invalid project name {args.build!r}: use letters, digits, '.', '_' "
+            "and '-', with no leading dot and no '..'."
+        )
 
     phase1_model_map = load_phase1_model_map(args.phase1_model_map)
-
     if args.dry_run:
         return await run_dry_run(args.thread, args.build, logger)
     return await run_execution(

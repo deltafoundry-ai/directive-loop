@@ -1,4 +1,8 @@
-"""Bootstrap engine: create a project from a scaffold template and start it."""
+"""Project bootstrap: create a target project and start its runtime.
+
+Only standard-library imports sit at module scope, so this module loads on a
+host that has none of the container's dependencies.
+"""
 
 import asyncio
 import contextlib
@@ -11,84 +15,101 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# The top-level asset trees every target receives whole.
 _REPLICATED_ASSET_TREES = ("blueprints", "scaffold")
+# Where a satellite build takes its event hook and build fence from.
 _HOOK_SOURCE = Path("scaffold") / "epoch-framework" / ".claude"
 _HOOK_FILES = ("log_event.py", "fence.py")
 _GUARD_HOOK = "guard_shell.py"
 _SOURCE_RECORD = Path(".ai") / "source_root"
-_TEMPLATED_SUFFIXES = (".yml", ".yaml", ".toml", ".md")
-_HEALTH_CHECK_ATTEMPTS = 30
+
+_PLACEHOLDER = "{{PROJECT_NAME}}"
+_TEMPLATED_SUFFIXES = frozenset({".yml", ".yaml", ".toml", ".md"})
+
 _COMPOSE_UP_TIMEOUT_SECONDS = 900
 _DOCKER_PS_TIMEOUT_SECONDS = 10
+_HEALTH_CHECK_ATTEMPTS = 30
 
 
 class BlueprintValidationError(Exception):
-    """The scaffold template failed validation."""
+    """Raised when a blueprint template's structure is invalid."""
 
 
 class BootstrapError(Exception):
-    """The project could not be bootstrapped."""
+    """Raised at the named failure sites of bootstrapping a project."""
 
 
 def _is_running_in_container() -> bool:
+    """Return whether this process runs inside a Docker container."""
     return Path("/.dockerenv").exists()
 
 
 def _framework_root() -> Path:
+    """Return ``DELTA_FRAMEWORK_ROOT`` if set, else ``/app``, else the cwd."""
     override = os.environ.get("DELTA_FRAMEWORK_ROOT")
     if override:
         return Path(override)
-    if Path("/app").exists():
-        return Path("/app")
+    app_root = Path("/app")
+    if app_root.exists():
+        return app_root
     return Path.cwd()
 
 
-def _validate_compose(compose_path: Path) -> None:
-    """Check the compose template line by line, without parsing YAML."""
-    if not compose_path.exists():
-        raise BlueprintValidationError(f"Template has no compose file: {compose_path}")
+def _validate_blueprint(template_dir: Path) -> None:
+    """Check the template's compose file by scanning its lines.
+
+    The placeholder may appear only on a ``name:`` line, and a ``delta:``
+    service must sit under the top-level ``services:`` key.
+    """
+    compose = template_dir / "docker-compose.yml"
+    if not compose.is_file():
+        raise BlueprintValidationError(f"Template has no docker-compose.yml: {compose}")
 
     in_services = False
     has_delta = False
-    for line in compose_path.read_text(encoding="utf-8").splitlines():
+    for number, line in enumerate(compose.read_text(encoding="utf-8").splitlines(), 1):
         stripped = line.strip()
-        if "{{PROJECT_NAME}}" in line and not stripped.startswith("name:"):
+        if _PLACEHOLDER in line and not stripped.startswith("name:"):
             raise BlueprintValidationError(
-                f"{{{{PROJECT_NAME}}}} is allowed only on a name: line, found: {stripped}"
+                f"{compose}:{number}: {_PLACEHOLDER} is allowed only on a name: line"
             )
-        is_top_level = (
-            bool(stripped) and not line[0].isspace() and not stripped.startswith("#")
-        )
-        if is_top_level:
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not line[0].isspace():
             in_services = stripped.startswith("services:")
         elif in_services and stripped == "delta:":
             has_delta = True
 
     if not has_delta:
-        raise BlueprintValidationError(
-            f"No delta service under services: in {compose_path}"
-        )
+        raise BlueprintValidationError(f"{compose}: no delta service under services:")
 
 
-def _install_hooks(framework_root: Path, target_dir: Path) -> None:
-    """Install the factory's event hook and build fence, without the shell guard."""
-    hook_source_dir = framework_root / _HOOK_SOURCE
-    required = ("settings.json", *_HOOK_FILES)
-    if not all((hook_source_dir / filename).is_file() for filename in required):
-        logger.info("Event hook source absent, skipping: %s", hook_source_dir)
-        return
+def _template_project_name(project_dir: Path, name: str) -> None:
+    """Replace the project-name placeholder in every templated file."""
+    for path in project_dir.rglob("*"):
+        if path.suffix in _TEMPLATED_SUFFIXES and path.is_file():
+            content = path.read_bytes()
+            path.write_bytes(content.replace(_PLACEHOLDER.encode(), name.encode()))
 
-    claude_dir = target_dir / ".claude"
-    claude_dir.mkdir(parents=True, exist_ok=True)
-    for filename in _HOOK_FILES:
-        shutil.copyfile(hook_source_dir / filename, claude_dir / filename)
 
-    config = json.loads(
-        (hook_source_dir / "settings.json").read_text(encoding="utf-8")
-    )
-    events = {}
-    for event, entries in config.get("hooks", {}).items():
-        kept_entries = []
+def _replicate_asset_trees(source_root: Path, target_dir: Path) -> None:
+    """Copy each asset tree whole, replacing any copy the template brought."""
+    for tree in _REPLICATED_ASSET_TREES:
+        source_tree = source_root / tree
+        if not source_tree.exists():
+            logger.info("Replication source absent, skipping: %s", source_tree)
+            continue
+        target_tree = target_dir / tree
+        if target_tree.exists():
+            shutil.rmtree(target_tree)
+        shutil.copytree(source_tree, target_tree)
+
+
+def _without_guard_hook(config: dict) -> dict:
+    """Remove the shell guard's hooks, then any entry or event left empty."""
+    events = config.get("hooks", {})
+    for event, entries in list(events.items()):
+        kept = []
         for entry in entries:
             hooks = [
                 hook
@@ -96,88 +117,42 @@ def _install_hooks(framework_root: Path, target_dir: Path) -> None:
                 if _GUARD_HOOK not in hook.get("command", "")
             ]
             if hooks:
-                kept_entries.append({**entry, "hooks": hooks})
-        if kept_entries:
-            events[event] = kept_entries
-    if "hooks" in config:
-        config["hooks"] = events
+                kept.append({**entry, "hooks": hooks})
+        if kept:
+            events[event] = kept
+        else:
+            del events[event]
+    return config
 
+
+def _install_hooks(framework_root: Path, target_dir: Path) -> None:
+    """Install the factory's event hook and build fence, all files or none."""
+    hook_dir = framework_root / _HOOK_SOURCE
+    sources = ("settings.json", *_HOOK_FILES)
+    if not all((hook_dir / source).is_file() for source in sources):
+        logger.info("Event hook source absent, skipping: %s", hook_dir)
+        return
+
+    claude_dir = target_dir / ".claude"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    for hook_file in _HOOK_FILES:
+        shutil.copyfile(hook_dir / hook_file, claude_dir / hook_file)
+    config = json.loads((hook_dir / "settings.json").read_text(encoding="utf-8"))
     (claude_dir / "settings.json").write_text(
-        json.dumps(config, indent=2) + "\n", encoding="utf-8"
+        json.dumps(_without_guard_hook(config), indent=2) + "\n", encoding="utf-8"
     )
 
 
-async def init_project(
-    name: str, template: str = "epoch-framework", source: str | None = None
-) -> Path:
-    """Create `<framework_root>/data/<name>` from a template and `git init` it.
+def _write_source_record(source_root: Path, target_dir: Path) -> None:
+    """Record the resolved source checkout of a satellite build."""
+    record = target_dir / _SOURCE_RECORD
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(f"{source_root.resolve()}\n", encoding="utf-8")
 
-    With `source`, the template and asset trees come from that directory (a
-    satellite build). Nothing is committed.
-    """
-    framework_root = _framework_root()
-    source_root = framework_root if source is None else Path(source)
-    target_dir = framework_root / "data" / name
 
-    if source is not None:
-        if not source_root.is_dir():
-            raise BootstrapError(f"Source root is not a directory: {source_root}")
-        if source_root.resolve() == framework_root.resolve():
-            raise BootstrapError(
-                f"{source_root} is the framework root: a framework build takes "
-                "no --source; omit it"
-            )
-
-    # Phase 1: validate the template before anything is created.
-    template_dir = source_root / "scaffold" / template
-    if template_dir.is_dir():
-        compose_path = template_dir / "docker-compose.yml"
-        # A satellite template need not be a compose project.
-        if source is None or compose_path.exists():
-            _validate_compose(compose_path)
-
-    # Phase 2: replicate the template.
-    if target_dir.exists():
-        raise BootstrapError(f"Project directory already exists: {target_dir}")
-    if not template_dir.is_dir():
-        target_dir.mkdir(parents=True)
-        logger.info(
-            "Template subdirectory absent, creating bare project: %s", template_dir
-        )
-    else:
-        shutil.copytree(template_dir, target_dir)
-
-    # Phase 3: identity templating, on bytes so content and newlines survive.
-    encoded_name = name.encode("utf-8")
-    for path in target_dir.rglob("*"):
-        if path.is_file() and path.suffix in _TEMPLATED_SUFFIXES:
-            content = path.read_bytes()
-            path.write_bytes(content.replace(b"{{PROJECT_NAME}}", encoded_name))
-
-    # Phase 4: replicate each asset tree whole, after templating, so that the
-    # trees keep their placeholders for the next generation.
-    for tree in _REPLICATED_ASSET_TREES:
-        source_path = source_root / tree
-        dest_path = target_dir / tree
-        if source_path.exists():
-            if dest_path.exists():
-                shutil.rmtree(dest_path)
-            shutil.copytree(source_path, dest_path)
-        else:
-            logger.info("Replication source absent, skipping: %s", source_path)
-
-    # Phase 4.6: satellite build run files.
-    if source is not None:
-        _install_hooks(framework_root, target_dir)
-        record = target_dir / _SOURCE_RECORD
-        record.parent.mkdir(parents=True, exist_ok=True)
-        record.write_text(f"{source_root.resolve()}\n", encoding="utf-8")
-
-    # Phase 5: an empty environment file, replacing any the template carried.
-    (target_dir / ".env").write_bytes(b"")
-
-    # Phase 6: git initialization.
-    proc = await asyncio.create_subprocess_exec(
+async def _git_init(target_dir: Path) -> None:
+    """Initialise an empty repository in the target; nothing is committed."""
+    process = await asyncio.create_subprocess_exec(
         "git",
         "init",
         cwd=str(target_dir),
@@ -185,19 +160,87 @@ async def init_project(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        stderr_text = stderr.decode("utf-8", errors="replace").strip()
+    _, stderr = await process.communicate()
+    if process.returncode != 0:
+        detail = stderr.decode("utf-8", errors="replace").strip()
         raise BootstrapError(
-            f"git init failed in {target_dir} (exit {proc.returncode}): {stderr_text}"
+            f"git init failed in {target_dir} (exit {process.returncode}): {detail}"
         )
 
+
+async def init_project(
+    name: str, template: str = "epoch-framework", source: str | None = None
+) -> Path:
+    """Create the project ``<framework_root>/data/<name>`` and return its path.
+
+    Args:
+        name: Project name; it replaces ``{{PROJECT_NAME}}`` in the template.
+        template: Directory under ``scaffold/`` to instantiate.
+        source: Another checkout to take the template and asset trees from.
+            Giving one makes this a satellite build.
+
+    Raises:
+        BlueprintValidationError: The template's compose file is invalid.
+        BootstrapError: The project exists, ``source`` is unusable, or
+            ``git init`` fails.
+    """
+    framework_root = _framework_root()
+    if source is None:
+        source_root = framework_root
+    else:
+        source_root = Path(source)
+        if not source_root.is_dir():
+            raise BootstrapError(f"Source root is not a directory: {source_root}")
+        if source_root.resolve() == framework_root.resolve():
+            raise BootstrapError(
+                f"{source_root} is the framework root: "
+                "a framework build takes no --source; omit it"
+            )
+
+    template_dir = source_root / "scaffold" / template
+    target_dir = framework_root / "data" / name
+
+    # Phase 1: a satellite's template need not have a compose file.
+    if template_dir.is_dir() and (
+        source is None or (template_dir / "docker-compose.yml").exists()
+    ):
+        _validate_blueprint(template_dir)
+
+    # Phase 2
+    if target_dir.exists():
+        raise BootstrapError(f"Project directory already exists: {target_dir}")
+    if template_dir.is_dir():
+        shutil.copytree(template_dir, target_dir)
+    else:
+        target_dir.mkdir(parents=True)
+        logger.info(
+            "Template subdirectory absent, creating bare project: %s", template_dir
+        )
+
+    # Phases 3 and 4: this order keeps the replicated trees' placeholders.
+    _template_project_name(target_dir, name)
+    _replicate_asset_trees(source_root, target_dir)
+
+    # Phase 4.6
+    if source is not None:
+        _install_hooks(framework_root, target_dir)
+        _write_source_record(source_root, target_dir)
+
+    # Phase 5: written, not touched, so a copied .env is emptied.
+    (target_dir / ".env").write_bytes(b"")
+
+    # Phase 6
+    await _git_init(target_dir)
     return target_dir
 
 
 def _translate_to_host_path(project_path: Path) -> Path:
-    """Map a `/app/` container path to the path the Docker daemon sees."""
-    if not str(project_path).startswith("/app/"):
+    """Map an ``/app/`` container path to the host path the Docker daemon sees.
+
+    Any other path is returned unchanged, without reading the environment.
+    """
+    text = str(project_path)
+    if not text.startswith("/app/"):
         return project_path
     host_root = os.environ.get("HOST_PROJECT_ROOT")
     if not host_root:
@@ -205,26 +248,12 @@ def _translate_to_host_path(project_path: Path) -> Path:
             "HOST_PROJECT_ROOT environment variable is required to translate "
             "container paths for the Docker daemon."
         )
-    return Path(host_root) / str(project_path).removeprefix("/app/")
-
-
-def _parse_env_file(env_path: Path) -> dict[str, str]:
-    """Read `KEY=value` declarations; a later one wins, even when empty."""
-    entries = {}
-    for line in env_path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = (part.strip() for part in stripped.split("=", 1))
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        entries[key] = value
-    return entries
+    return Path(host_root) / text.removeprefix("/app/")
 
 
 def _read_project_name(compose_path: Path) -> str:
-    """Return the compose file's top-level `name:`."""
-    import yaml  # deferred: the host imports this module without PyYAML
+    """Return the compose file's top-level ``name:``, stripped."""
+    import yaml
 
     document = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
     actual = document.get("name") if isinstance(document, dict) else None
@@ -236,10 +265,28 @@ def _read_project_name(compose_path: Path) -> str:
     return actual.strip()
 
 
-def _check_env_mount(project_path: Path, host_project_root: Path) -> None:
-    """Fail unless the target's `.env` names the target's own root. Read-only."""
+def _parse_env_file(env_path: Path) -> dict[str, str]:
+    """Return a ``.env`` file's declarations; a later one of a key wins."""
+    env_vars: dict[str, str] = {}
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        env_vars[key.strip()] = value
+    return env_vars
+
+
+def _verify_env_file(project_path: Path, host_project_root: Path) -> None:
+    """Fail unless the target's ``.env`` names its own host root; read only.
+
+    This is operator hygiene: the mounts take their root from the environment
+    given to the compose child.
+    """
     env_path = project_path / ".env"
-    problem = None
     if not env_path.is_file():
         problem = "Target .env file is missing"
     else:
@@ -248,84 +295,99 @@ def _check_env_mount(project_path: Path, host_project_root: Path) -> None:
             problem = "Target .env file does not set HOST_PROJECT_ROOT"
         elif Path(host_root) != host_project_root:
             problem = (
-                f"Target .env sets HOST_PROJECT_ROOT to {host_root}, which is not "
-                "this target's own root"
+                f"Target .env sets HOST_PROJECT_ROOT to {host_root}, "
+                "which is not this target's own root"
             )
-
-    if problem:
-        raise BootstrapError(
-            f"{problem}: {env_path}. Target '{project_path.name}' must set "
-            "HOST_PROJECT_ROOT to its own host-absolute root, exactly: "
-            f"{host_project_root}. Copy .env.example to .env and set that value. "
-            "It is the HOST_PROJECT_ROOT the target container receives in its own "
-            "environment via `env_file`, and the one a manual `docker compose` run "
-            "from the target directory interpolates into the volume paths."
-        )
+        else:
+            return
+    raise BootstrapError(
+        f"{problem}: {env_path}. Target '{project_path.name}' must set "
+        "HOST_PROJECT_ROOT to its own host-absolute root, exactly: "
+        f"{host_project_root}. Copy .env.example to .env and set that value. It "
+        "is the HOST_PROJECT_ROOT the target container receives in its own "
+        "environment via `env_file`, and the one a manual `docker compose` run "
+        "from the target directory interpolates into the volume paths."
+    )
 
 
 async def _communicate_bounded(
-    proc: asyncio.subprocess.Process, timeout: float
+    process: asyncio.subprocess.Process, timeout: float
 ) -> tuple[bytes, bytes]:
-    """`communicate()` with a bound; a child left unfinished loses its group.
+    """Return ``communicate()``'s output, waiting at most ``timeout`` seconds.
 
-    The child must lead its own session, so that `proc.pid` is the group id:
-    the Docker CLI's plugins are its children and hold the pipes open.
+    On timeout or cancellation, kill the child's process group, reap the child
+    and re-raise. The child must have been started with its own session.
     """
     try:
-        return await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return await asyncio.wait_for(process.communicate(), timeout=timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError):
+        # The pid is the group id. The group may outlive the child, whose
+        # plugins hold the pipes open.
         with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(process.pid, signal.SIGKILL)
         with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            await asyncio.wait_for(process.wait(), timeout=2)
         raise
 
 
 async def start_target_runtime(project_path: Path) -> None:
-    """Start the target's containers and wait for its `delta` service to be up."""
+    """Start a bootstrapped target's containers and wait until ``delta`` is up.
+
+    Neither the compose file nor the ``.env`` is modified.
+
+    Args:
+        project_path: The target project's directory.
+
+    Raises:
+        FileNotFoundError: The target has no ``docker-compose.yml``.
+        BootstrapError: The compose ``name:``, the ``.env`` or the host root is
+            unusable, or ``docker compose up`` fails or does not finish.
+        TimeoutError: The container never reported an ``Up`` status.
+    """
     project_path = project_path.resolve()
     project_name = _read_project_name(project_path / "docker-compose.yml")
 
-    # Computed once, so that the guard and the compose child cannot disagree.
     host_project_root = _translate_to_host_path(project_path)
-    _check_env_mount(project_path, host_project_root)
+    _verify_env_file(project_path, host_project_root)
 
+    # Inside a container the host path does not exist to change into.
     if _is_running_in_container():
-        compose_cwd = str(project_path.resolve())
+        compose_cwd = project_path.resolve()
     else:
-        compose_cwd = str(host_project_root)
-    # Compose reads the process environment before `.env`, so an inherited
-    # HOST_PROJECT_ROOT would mount some other tree into the target.
-    child_env = {**os.environ, "HOST_PROJECT_ROOT": str(host_project_root)}
+        compose_cwd = host_project_root
 
-    proc = await asyncio.create_subprocess_exec(
+    process = await asyncio.create_subprocess_exec(
         "docker",
         "compose",
         "up",
         "-d",
         "--build",
+        cwd=str(compose_cwd),
+        # The process environment outranks .env, so the inherited root of the
+        # caller must be replaced by the target's.
+        env={**os.environ, "HOST_PROJECT_ROOT": str(host_project_root)},
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        cwd=compose_cwd,
-        env=child_env,
         start_new_session=True,
     )
     try:
-        _, stderr_bytes = await _communicate_bounded(proc, _COMPOSE_UP_TIMEOUT_SECONDS)
+        _, stderr_bytes = await _communicate_bounded(
+            process, _COMPOSE_UP_TIMEOUT_SECONDS
+        )
     except asyncio.TimeoutError as error:
         raise BootstrapError(
             "`docker compose up` did not finish within "
             f"{_COMPOSE_UP_TIMEOUT_SECONDS} seconds."
         ) from error
-    if proc.returncode != 0:
+    if process.returncode != 0:
         stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
         raise BootstrapError(
-            f"`docker compose up` failed (exit {proc.returncode}): {stderr}"
+            f"`docker compose up` failed (exit {process.returncode}): {stderr}"
         )
 
     for _ in range(_HEALTH_CHECK_ATTEMPTS):
-        proc = await asyncio.create_subprocess_exec(
+        process = await asyncio.create_subprocess_exec(
             "docker",
             "ps",
             "--filter",
@@ -338,10 +400,12 @@ async def start_target_runtime(project_path: Path) -> None:
             start_new_session=True,
         )
         try:
-            stdout, _ = await _communicate_bounded(proc, _DOCKER_PS_TIMEOUT_SECONDS)
+            stdout_bytes, _ = await _communicate_bounded(
+                process, _DOCKER_PS_TIMEOUT_SECONDS
+            )
         except asyncio.TimeoutError:
-            stdout = b""  # a poll that does not finish is a failed attempt
-        if "Up" in stdout.decode("utf-8", errors="replace"):
+            stdout_bytes = b""
+        if "Up" in stdout_bytes.decode("utf-8", errors="replace"):
             logger.info("Target container %s-delta is up.", project_name)
             return
         await asyncio.sleep(2)

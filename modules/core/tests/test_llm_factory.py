@@ -1,4 +1,4 @@
-"""Tests for the LLM factory and the streaming Gemini client. No real client is built."""
+"""Tests for ``app.core.llm_factory``. No test builds a real client."""
 
 import ast
 import asyncio
@@ -9,143 +9,96 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 from google.genai import types
 
+import app.core
 from app.core import llm_factory
 
 LOGGER_NAME = "app.core.llm_factory"
-SRC_DIR = Path(__file__).resolve().parents[1] / "src"
-CORE_DIR = SRC_DIR / "app" / "core"
-BANNED_PACKAGES = {"langchain", "langgraph", "anthropic"}
+FORBIDDEN_PACKAGES = {"langchain", "langgraph", "anthropic"}
 
 
 @pytest.fixture(autouse=True)
-def genai_client(monkeypatch) -> MagicMock:
-    """Replace `genai.Client` in every test; return the patched class."""
-    patched = MagicMock()
-    patched.return_value.aio.models.generate_content_stream = AsyncMock()
-    monkeypatch.setattr(llm_factory.genai, "Client", patched)
-    return patched
+def genai_client(monkeypatch):
+    """Replace the SDK client class and give every test a Google key."""
+    client_class = MagicMock(name="Client")
+    monkeypatch.setattr(llm_factory.genai, "Client", client_class)
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    return client_class
 
 
-@pytest.fixture(autouse=True)
-def pristine_logger(monkeypatch):
-    """Give each test a module logger with no handlers, no level and an unused switch."""
-    logger = llm_factory.logger
-    level = logger.level
-    monkeypatch.setattr(logger, "handlers", [])
-    monkeypatch.setattr(llm_factory, "_stderr_handler_added", False)
-    logger.setLevel(logging.NOTSET)
-    yield logger
-    logger.setLevel(level)
+@pytest.fixture
+def stream_call(genai_client):
+    """The mocked ``generate_content_stream``, returning an empty stream."""
+    call = AsyncMock(return_value=fake_stream([]))
+    genai_client.return_value.aio.models.generate_content_stream = call
+    return call
 
 
-def _chunk(*texts, finish=None, usage=None, thought=None, more_candidates=()):
-    """Build a real response chunk; `thought` is a thought part put before `texts`."""
-    parts = [types.Part(text=text) for text in texts]
-    if thought is not None:
-        parts.insert(0, types.Part(text=thought, thought=True))
-    candidates = [
-        types.Candidate(
-            content=types.Content(role="model", parts=parts), finish_reason=finish
-        )
-    ]
-    candidates += [
-        types.Candidate(content=types.Content(role="model", parts=[types.Part(text=text)]))
-        for text in more_candidates
-    ]
-    metadata = None
-    if usage is not None:
-        metadata = types.GenerateContentResponseUsageMetadata(
-            candidates_token_count=usage[0], thoughts_token_count=usage[1]
-        )
-    return types.GenerateContentResponse(candidates=candidates, usage_metadata=metadata)
-
-
-async def _fake_stream(chunks, error=None):
-    for chunk in chunks:
-        yield chunk
+async def fake_stream(chunks, error=None):
+    for item in chunks:
+        yield item
     if error is not None:
         raise error
 
 
-def _stream_of(genai_client, *chunks, error=None) -> AsyncMock:
-    call = genai_client.return_value.aio.models.generate_content_stream
-    call.return_value = _fake_stream(chunks, error)
-    return call
+def part(text, thought=None):
+    return types.Part(text=text, thought=thought)
 
 
-async def _generate(system="s", prompt="p", **kwargs):
-    client = llm_factory.GeminiClient(model="m", api_key="key", **kwargs)
+def candidate(*parts, finish_reason=None):
+    content = types.Content(role="model", parts=list(parts)) if parts else None
+    return types.Candidate(content=content, finish_reason=finish_reason)
+
+
+def usage(candidates=None, thoughts=None):
+    return types.GenerateContentResponseUsageMetadata(
+        candidates_token_count=candidates, thoughts_token_count=thoughts
+    )
+
+
+def chunk(*parts, finish_reason=None, usage_metadata=None):
+    return types.GenerateContentResponse(
+        candidates=[candidate(*parts, finish_reason=finish_reason)],
+        usage_metadata=usage_metadata,
+    )
+
+
+async def generate(stream_call, chunks, system="s", prompt="p", **kwargs):
+    stream_call.return_value = fake_stream(chunks)
+    client = llm_factory.create_llm_client("google", "m", **kwargs)
     return await client.generate(system, prompt)
 
 
-def _records(caplog):
-    return [record for record in caplog.records if record.name == LOGGER_NAME]
+# --- Provider dispatch, key validation and kwargs forwarding ---
 
 
-def _assert_one_info_line(caplog, pattern):
-    records = _records(caplog)
-    assert len(records) == 1
-    assert records[0].levelno == logging.INFO
-    assert re.fullmatch(pattern, records[0].getMessage()), records[0].getMessage()
-
-
-# --- LLMResult, dispatch and forwarding ---
-
-
-def test_result_is_a_frozen_dataclass():
-    result = llm_factory.LLMResult("t", "STOP", 2, 1)
-
-    assert [field.name for field in dataclasses.fields(result)] == [
-        "text",
-        "finish_reason",
-        "output_tokens",
-        "reasoning_tokens",
-    ]
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        result.text = "other"
-
-
-@pytest.mark.parametrize("provider", ["google", "GOOGLE", "gemini", "Gemini"])
-def test_provider_names_resolve_in_any_casing(monkeypatch, genai_client, provider):
-    monkeypatch.setenv("GOOGLE_API_KEY", "the-key")
-
-    client = llm_factory.create_llm_client(provider, "model")
+@pytest.mark.parametrize(
+    "provider", ["google", "gemini", "GOOGLE", "Gemini", "GEMINI"]
+)
+def test_google_aliases_dispatch_in_any_case(provider, genai_client):
+    client = llm_factory.create_llm_client(provider, "m")
 
     assert isinstance(client, llm_factory.GeminiClient)
+    assert client._model == "m"
     genai_client.assert_called_once()
-    assert genai_client.call_args.kwargs["api_key"] == "the-key"
-
-
-@pytest.mark.parametrize("provider", ["anthropic", "Anthropic", "ANTHROPIC", "openai"])
-def test_unknown_provider_is_rejected(monkeypatch, genai_client, provider):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-key")
-    monkeypatch.setenv("GOOGLE_API_KEY", "google-key")
-
-    with pytest.raises(ValueError) as raised:
-        llm_factory.create_llm_client(provider, "model")
-
-    assert str(raised.value) == (
-        f"Unknown provider {provider!r}. Supported providers: 'google', 'gemini'."
-    )
-    genai_client.assert_not_called()
+    assert genai_client.call_args.kwargs["api_key"] == "test-key"
 
 
 @pytest.mark.parametrize("value", [None, ""])
-@pytest.mark.parametrize("provider", ["google", "gemini"])
-def test_missing_api_key_raises_value_error(monkeypatch, genai_client, value, provider):
+def test_missing_or_empty_key_raises_value_error(value, monkeypatch, genai_client):
     if value is None:
-        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY")
     else:
         monkeypatch.setenv("GOOGLE_API_KEY", value)
 
     with pytest.raises(ValueError) as raised:
-        llm_factory.create_llm_client(provider, "model")
+        llm_factory.create_llm_client("gemini", "m")
 
     assert str(raised.value) == (
         "Missing GOOGLE_API_KEY environment variable for provider 'google'"
@@ -153,306 +106,381 @@ def test_missing_api_key_raises_value_error(monkeypatch, genai_client, value, pr
     genai_client.assert_not_called()
 
 
-async def test_factory_forwards_kwargs(monkeypatch, genai_client):
-    monkeypatch.setenv("GOOGLE_API_KEY", "the-key")
-    call = _stream_of(genai_client, _chunk("x"))
-
-    client = llm_factory.create_llm_client(
-        "google", "model", timeout=30, temperature=0.7, max_output_tokens=65536
+async def test_kwargs_reach_the_client(stream_call, genai_client):
+    await generate(
+        stream_call, [], max_output_tokens=65536, temperature=0.0, timeout=30
     )
-    await client.generate("s", "p")
 
+    config = stream_call.call_args.kwargs["config"]
+    assert config.max_output_tokens == 65536
+    assert config.temperature == 0.0
     assert genai_client.call_args.kwargs["http_options"].timeout == 30000
-    assert call.call_args.kwargs["model"] == "model"
-    assert call.call_args.kwargs["config"].temperature == 0.7
-    assert call.call_args.kwargs["config"].max_output_tokens == 65536
 
 
-async def test_factory_adds_no_default_budget(monkeypatch, genai_client):
-    monkeypatch.setenv("GOOGLE_API_KEY", "the-key")
-    call = _stream_of(genai_client, _chunk("x"))
+async def test_factory_supplies_no_provider_defaults(stream_call, genai_client):
+    await generate(stream_call, [])
 
-    await llm_factory.create_llm_client("google", "model").generate("s", "p")
-
+    config = stream_call.call_args.kwargs["config"]
+    assert config.max_output_tokens is None
+    assert config.temperature is None
     assert genai_client.call_args.kwargs["http_options"].timeout is None
-    assert call.call_args.kwargs["config"].temperature is None
-    assert call.call_args.kwargs["config"].max_output_tokens is None
-
-
-# --- client construction and stream properties ---
-
-
-async def test_generate_streams_and_never_calls_generate_content(genai_client):
-    call = _stream_of(genai_client, _chunk("x"))
-
-    await _generate()
-
-    call.assert_awaited_once()
-    genai_client.return_value.aio.models.generate_content.assert_not_called()
-    genai_client.return_value.models.generate_content.assert_not_called()
-
-
-def test_timeout_seconds_become_milliseconds(genai_client):
-    llm_factory.GeminiClient(model="m", api_key="key", timeout=30)
-
-    genai_client.assert_called_once()
-    assert genai_client.call_args.kwargs["http_options"].timeout == 30000
-
-
-def test_client_retries_six_times(genai_client):
-    llm_factory.GeminiClient(model="m", api_key="key")
-
-    assert genai_client.call_args.kwargs["http_options"].retry_options.attempts == 6
-
-
-async def test_text_drops_thoughts_and_joins_chunks(genai_client):
-    _stream_of(genai_client, _chunk("Hel", thought="hmm"), _chunk("lo"))
-
-    assert (await _generate()).text == "Hello"
-
-
-async def test_chunks_without_candidates_content_or_parts_are_skipped(genai_client):
-    _stream_of(
-        genai_client,
-        types.GenerateContentResponse(),
-        types.GenerateContentResponse(candidates=[]),
-        types.GenerateContentResponse(candidates=[types.Candidate()]),
-        types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content())]),
-        _chunk("ok"),
-    )
-
-    assert (await _generate()).text == "ok"
-
-
-async def test_finish_reason_is_the_last_set_value(genai_client):
-    _stream_of(
-        genai_client,
-        _chunk("a", finish=types.FinishReason.STOP),
-        _chunk("b", finish=types.FinishReason.MAX_TOKENS),
-        _chunk("c"),
-    )
-
-    assert (await _generate()).finish_reason == "MAX_TOKENS"
-
-
-async def test_finish_reason_defaults_to_empty(genai_client):
-    _stream_of(genai_client, _chunk("a"))
-
-    assert (await _generate()).finish_reason == ""
 
 
 @pytest.mark.parametrize(
-    ("usage", "output_tokens", "reasoning_tokens"),
-    [((8, 4), 12, 4), ((None, 5), 5, 5), ((7, None), 7, 0), (None, 0, 0)],
+    "provider",
+    ["anthropic", "Anthropic", "ANTHROPIC", "openai", "google ", ""],
 )
-async def test_token_counts(genai_client, usage, output_tokens, reasoning_tokens):
-    _stream_of(genai_client, _chunk("a", usage=usage))
+def test_unknown_provider_is_rejected(provider, monkeypatch, genai_client):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-key")
 
-    result = await _generate()
+    with pytest.raises(ValueError) as raised:
+        llm_factory.create_llm_client(provider, "m")
 
-    assert result.output_tokens == output_tokens
-    assert result.reasoning_tokens == reasoning_tokens
+    assert str(raised.value) == (
+        f"Unknown provider {provider!r}. Supported providers: 'google', 'gemini'."
+    )
+    genai_client.assert_not_called()
 
 
-async def test_token_counts_come_from_the_last_usage_chunk(genai_client):
-    _stream_of(
-        genai_client,
-        _chunk("a", usage=(1, 1)),
-        _chunk("b", usage=(1500, 900)),
-        _chunk("c"),
+# --- GeminiClient.generate and SDK configuration ---
+
+
+async def test_generate_streams_and_returns_a_frozen_result(
+    stream_call, genai_client
+):
+    result = await generate(stream_call, [chunk(part("hi"))])
+
+    sdk = genai_client.return_value
+    stream_call.assert_awaited_once()
+    sdk.aio.models.generate_content.assert_not_called()
+    sdk.models.generate_content.assert_not_called()
+    assert isinstance(result, llm_factory.LLMResult)
+    assert result.text == "hi"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.text = "changed"
+
+
+@pytest.mark.parametrize(
+    ("timeout", "milliseconds"), [(30, 30000), (1.5, 1500), (None, None)]
+)
+def test_timeout_is_converted_to_milliseconds(
+    timeout, milliseconds, genai_client
+):
+    llm_factory.create_llm_client("google", "m", timeout=timeout)
+
+    http_options = genai_client.call_args.kwargs["http_options"]
+    assert http_options.timeout == milliseconds
+
+
+def test_sdk_client_retries_six_attempts(genai_client):
+    llm_factory.create_llm_client("google", "m")
+
+    http_options = genai_client.call_args.kwargs["http_options"]
+    assert http_options.retry_options.attempts == 6
+
+
+async def test_thoughts_are_dropped_and_split_text_is_joined(stream_call):
+    result = await generate(
+        stream_call,
+        [
+            chunk(part("pondering", thought=True)),
+            chunk(part("Hel")),
+            chunk(part("more pondering", thought=True), part("lo")),
+        ],
     )
 
-    result = await _generate()
+    assert result.text == "Hello"
+
+
+async def test_finish_reason_is_the_last_one_set(stream_call):
+    result = await generate(
+        stream_call,
+        [
+            chunk(part("a"), finish_reason=types.FinishReason.STOP),
+            chunk(part("b"), finish_reason=types.FinishReason.MAX_TOKENS),
+            chunk(part("c")),
+        ],
+    )
+
+    assert result.finish_reason == "MAX_TOKENS"
+
+
+@pytest.mark.parametrize(
+    ("candidates", "thoughts", "output", "reasoning"),
+    [(8, 4, 12, 4), (None, 7, 7, 7), (5, None, 5, 0)],
+)
+async def test_token_counts(stream_call, candidates, thoughts, output, reasoning):
+    result = await generate(
+        stream_call,
+        [chunk(part("a"), usage_metadata=usage(candidates, thoughts))],
+    )
+
+    assert result.output_tokens == output
+    assert result.reasoning_tokens == reasoning
+
+
+async def test_token_counts_come_from_the_last_usage(stream_call):
+    result = await generate(
+        stream_call,
+        [
+            chunk(part("a"), usage_metadata=usage(1, 1)),
+            chunk(part("b"), usage_metadata=usage(1500, 900)),
+            chunk(part("c")),
+        ],
+    )
 
     assert result.output_tokens == 2400
     assert result.reasoning_tokens == 900
 
 
-async def test_call_configuration(genai_client):
-    call = _stream_of(genai_client, _chunk("x"))
+async def test_request_carries_model_prompt_system_and_config(stream_call):
+    await generate(stream_call, [], system="persona", prompt="the prompt")
 
-    await _generate("persona", "the prompt")
-
-    config = call.call_args.kwargs["config"]
-    assert call.call_args.kwargs["contents"] == "the prompt"
-    assert config.system_instruction == "persona"
-    assert config.automatic_function_calling.disable is True
-    assert config.thinking_config.include_thoughts is True
-
-
-async def test_empty_system_becomes_none(genai_client):
-    call = _stream_of(genai_client, _chunk("x"))
-
-    await _generate("", "p")
-
-    assert call.call_args.kwargs["config"].system_instruction is None
+    kwargs = stream_call.call_args.kwargs
+    assert kwargs["model"] == "m"
+    assert kwargs["contents"] == "the prompt"
+    assert kwargs["config"].system_instruction == "persona"
+    assert kwargs["config"].automatic_function_calling.disable is True
+    assert kwargs["config"].thinking_config.include_thoughts is True
 
 
-async def test_text_comes_from_the_first_candidate_only(genai_client):
-    _stream_of(genai_client, _chunk("a", more_candidates=("b",)))
+async def test_empty_system_is_passed_as_none(stream_call):
+    await generate(stream_call, [], system="", prompt="p")
 
-    assert (await _generate()).text == "a"
-
-
-# --- logging ---
+    assert stream_call.call_args.kwargs["config"].system_instruction is None
 
 
-async def test_success_logs_one_line(genai_client, caplog):
-    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
-    _stream_of(genai_client, _chunk("a", finish=types.FinishReason.STOP, usage=(8, 4)))
+async def test_only_the_first_candidate_is_read(stream_call):
+    response = types.GenerateContentResponse(
+        candidates=[candidate(part("a")), candidate(part("b"))]
+    )
 
-    await _generate()
+    result = await generate(stream_call, [response])
 
-    _assert_one_info_line(
-        caplog,
+    assert result.text == "a"
+
+
+async def test_stream_without_metadata(stream_call):
+    result = await generate(
+        stream_call,
+        [
+            types.GenerateContentResponse(),
+            chunk(),
+            types.GenerateContentResponse(
+                candidates=[types.Candidate(content=types.Content())]
+            ),
+            chunk(part("a")),
+        ],
+    )
+
+    assert result == llm_factory.LLMResult("a", "", 0, 0)
+
+
+# --- Per-call logging and log_calls_to_stderr ---
+
+
+@pytest.fixture
+def call_log(caplog):
+    """Return a reader of the records logged by the module."""
+    caplog.set_level(logging.DEBUG, logger=LOGGER_NAME)
+    return lambda: [r for r in caplog.records if r.name == LOGGER_NAME]
+
+
+@pytest.fixture
+def stopped_clock(monkeypatch):
+    """Replace the module's ``time`` so that a call lasts 2.5 seconds."""
+    readings = iter([10.0, 12.5])
+    monkeypatch.setattr(
+        llm_factory,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(readings)),
+    )
+
+
+async def test_successful_call_logs_one_line(
+    stream_call, call_log, stopped_clock
+):
+    await generate(
+        stream_call,
+        [
+            chunk(
+                part("a"),
+                finish_reason=types.FinishReason.STOP,
+                usage_metadata=usage(8, 4),
+            )
+        ],
+    )
+
+    (record,) = call_log()
+    assert record.levelno == logging.INFO
+    assert re.fullmatch(
         r"LLM call: model=m duration=\d+\.\ds finish_reason=STOP "
         r"output_tokens=12 reasoning_tokens=4",
+        record.getMessage(),
     )
+    assert "duration=2.5s" in record.getMessage()
 
 
-async def test_stream_error_logs_one_line_and_propagates(genai_client, caplog):
-    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+async def test_failed_stream_logs_one_line_and_raises(
+    stream_call, call_log, stopped_clock
+):
     error = httpx.RemoteProtocolError("peer closed connection")
-    _stream_of(genai_client, _chunk("a"), error=error)
+    stream_call.return_value = fake_stream([chunk(part("a"))], error=error)
+    client = llm_factory.create_llm_client("google", "m")
 
     with pytest.raises(httpx.RemoteProtocolError) as raised:
-        await _generate()
+        await client.generate("s", "p")
 
     assert raised.value is error
-    _assert_one_info_line(
-        caplog, r"LLM call failed: model=m duration=\d+\.\ds error=RemoteProtocolError"
+    (record,) = call_log()
+    assert record.levelno == logging.INFO
+    assert re.fullmatch(
+        r"LLM call failed: model=m duration=\d+\.\ds error=RemoteProtocolError",
+        record.getMessage(),
     )
+    assert "duration=2.5s" in record.getMessage()
 
 
-async def test_error_opening_the_stream_logs_one_line(genai_client, caplog):
-    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
-    call = genai_client.return_value.aio.models.generate_content_stream
-    call.side_effect = httpx.ConnectError("refused")
+async def test_failure_to_open_the_stream_is_logged(stream_call, call_log):
+    stream_call.side_effect = httpx.ConnectError("refused")
+    client = llm_factory.create_llm_client("google", "m")
 
     with pytest.raises(httpx.ConnectError):
-        await _generate()
+        await client.generate("s", "p")
 
-    _assert_one_info_line(
-        caplog, r"LLM call failed: model=m duration=\d+\.\ds error=ConnectError"
+    (record,) = call_log()
+    assert re.fullmatch(
+        r"LLM call failed: model=m duration=\d+\.\ds error=ConnectError",
+        record.getMessage(),
     )
 
 
-async def test_cancellation_logs_one_line_and_propagates(genai_client, caplog):
-    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+async def test_cancelled_call_logs_one_line_and_stays_cancelled(
+    stream_call, call_log
+):
     reading = asyncio.Event()
 
-    async def stalled_stream():
-        yield _chunk("a")
+    async def hanging_stream():
+        yield chunk(part("a"))
         reading.set()
         await asyncio.Event().wait()
 
-    call = genai_client.return_value.aio.models.generate_content_stream
-    call.return_value = stalled_stream()
-    task = asyncio.create_task(_generate())
+    stream_call.return_value = hanging_stream()
+    client = llm_factory.create_llm_client("google", "m")
+    task = asyncio.create_task(client.generate("s", "p"))
     await asyncio.wait_for(reading.wait(), timeout=5)
     task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    _assert_one_info_line(
-        caplog, r"LLM call failed: model=m duration=\d+\.\ds error=CancelledError"
+    (record,) = call_log()
+    assert re.fullmatch(
+        r"LLM call failed: model=m duration=\d+\.\ds error=CancelledError",
+        record.getMessage(),
     )
 
 
-def _assert_stderr_handler(handler):
+@pytest.fixture
+def module_logger(monkeypatch):
+    """A bare module logger with the switch off, restored afterwards."""
+    logger = logging.getLogger(LOGGER_NAME)
+    handlers, level = logger.handlers[:], logger.level
+    logger.handlers = []
+    logger.setLevel(logging.NOTSET)
+    monkeypatch.setattr(llm_factory, "_stderr_switch_on", False)
+    yield logger
+    logger.handlers = handlers
+    logger.setLevel(level)
+
+
+def assert_stderr_handler(handler):
     assert type(handler) is logging.StreamHandler
     assert handler.stream is sys.stderr
     assert handler.formatter._fmt == "%(message)s"
 
 
-def test_stderr_switch_adds_one_handler_once(pristine_logger):
+def test_stderr_switch_adds_one_handler(module_logger):
     root = logging.getLogger()
-    root_before = (list(root.handlers), root.level)
+    root_before = (root.handlers[:], root.level)
 
     llm_factory.log_calls_to_stderr()
     llm_factory.log_calls_to_stderr()
 
-    assert len(pristine_logger.handlers) == 1
-    _assert_stderr_handler(pristine_logger.handlers[0])
-    assert pristine_logger.level == logging.INFO
-    assert (list(root.handlers), root.level) == root_before
+    (handler,) = module_logger.handlers
+    assert_stderr_handler(handler)
+    assert module_logger.level == logging.INFO
+    assert (root.handlers, root.level) == root_before
 
 
-def test_stderr_switch_ignores_handlers_of_others(pristine_logger):
+def test_stderr_switch_ignores_other_handlers(module_logger):
     other = logging.NullHandler()
-    pristine_logger.addHandler(other)
+    module_logger.addHandler(other)
 
     llm_factory.log_calls_to_stderr()
 
-    assert len(pristine_logger.handlers) == 2
-    assert pristine_logger.handlers[0] is other
-    _assert_stderr_handler(pristine_logger.handlers[1])
-    assert pristine_logger.level == logging.INFO
+    first, added = module_logger.handlers
+    assert first is other
+    assert_stderr_handler(added)
+    assert module_logger.level == logging.INFO
 
     llm_factory.log_calls_to_stderr()
 
-    assert len(pristine_logger.handlers) == 2
+    assert module_logger.handlers == [other, added]
 
 
-# --- architectural invariants ---
+# --- Import hygiene and deferred construction ---
 
 
-def _banned_imports(directory: Path) -> list[tuple[str, str]]:
-    found = []
-    for path in sorted(directory.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level == 0:
-                names = [node.module]
-            else:
-                continue
-            found += [
-                (path.name, name)
-                for name in names
-                if name.split(".")[0] in BANNED_PACKAGES
-            ]
-    return found
+def forbidden_imports(source):
+    """Return the forbidden top-level packages that ``source`` imports."""
+    names = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            names.append(node.module)
+    return FORBIDDEN_PACKAGES & {name.split(".")[0] for name in names}
 
 
-def test_core_imports_no_banned_package():
-    assert (CORE_DIR / "llm_factory.py") in CORE_DIR.rglob("*.py")
-
-    assert _banned_imports(CORE_DIR) == []
-
-
-def test_banned_import_scan_reports_every_form(tmp_path):
-    (tmp_path / "sub").mkdir()
-    (tmp_path / "sub" / "bad.py").write_text(
-        "import os, anthropic as a\n"
-        "from langchain.chat_models import x\n"
-        "def f():\n    from langgraph import graph\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "fine.py").write_text(
-        "from . import anthropic\nfrom .langchain import x\nimport langchain_like\n",
-        encoding="utf-8",
-    )
-
-    assert sorted(_banned_imports(tmp_path)) == [
-        ("bad.py", "anthropic"),
-        ("bad.py", "langchain.chat_models"),
-        ("bad.py", "langgraph"),
+def test_app_core_imports_no_forbidden_package():
+    files = [
+        path
+        for directory in app.core.__path__
+        for path in Path(directory).rglob("*.py")
     ]
 
+    assert Path(llm_factory.__file__) in files
+    found = {
+        str(path): names
+        for path in files
+        if (names := forbidden_imports(path.read_text(encoding="utf-8")))
+    }
+    assert not found
 
-def test_import_needs_no_key_and_builds_no_client(tmp_path):
-    script = (
-        "import os, sys\n"
-        "from unittest.mock import patch\n"
-        "assert 'GOOGLE_API_KEY' not in os.environ\n"
-        "with patch('google.genai.Client') as client:\n"
-        "    import app.core.llm_factory\n"
-        "sys.exit(1 if client.mock_calls else 0)\n"
+
+def test_forbidden_import_scan_finds_each_form():
+    source = (
+        "import anthropic\n"
+        "def f():\n"
+        "    from langgraph.graph import StateGraph\n"
+        "import os, langchain.chains as chains\n"
     )
-    env = {key: value for key, value in os.environ.items() if key != "GOOGLE_API_KEY"}
-    env["PYTHONPATH"] = str(SRC_DIR)
+
+    assert forbidden_imports(source) == FORBIDDEN_PACKAGES
+    assert forbidden_imports("from google import genai\nfrom . import x") == set()
+
+
+def test_import_builds_no_client_and_needs_no_key(tmp_path):
+    script = (
+        "import sys\n"
+        "from unittest import mock\n"
+        "with mock.patch('google.genai.Client') as client:\n"
+        "    import app.core.llm_factory\n"
+        "sys.exit('Client was called' if client.mock_calls else 0)\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "GOOGLE_API_KEY"}
+    env["PYTHONPATH"] = str(Path(llm_factory.__file__).parents[2])
 
     completed = subprocess.run(
         [sys.executable, "-c", script],

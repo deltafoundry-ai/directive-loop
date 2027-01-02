@@ -1,155 +1,194 @@
-"""Observability event logger and its package exports."""
+"""Tests for the Foreman event log and its lazy exports."""
 
+import inspect
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 import pytest
 
-import app.orchestrator
+import app.orchestrator as orchestrator
 import app.orchestrator.observability as observability
+from app.orchestrator.observability import log_event
 
-THREAD_ID = "thread-1"
-WARNING = "observability: could not append %s to %s (%s) — event dropped"
-
-# The registry's keys as they stood before the observability exports.
-PRIOR_LAZY_IMPORT_KEYS = frozenset(
-    {
-        "init_project",
-        "start_target_runtime",
-        "BlueprintValidationError",
-        "BootstrapError",
-    }
+LOGGER_NAME = "app.orchestrator.observability"
+WARNING_FORMAT = (
+    "observability: could not append %s to %s (%s) \N{EM DASH} event dropped"
 )
-EXPORTS = ("log_event", "MILESTONE_START", "MILESTONE_END")
+TIMESTAMP_PATTERN = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z"
+PRIOR_LAZY_IMPORT_KEYS = (
+    "init_project",
+    "start_target_runtime",
+    "BlueprintValidationError",
+    "BootstrapError",
+)
+NEW_EXPORTS = ("log_event", "MILESTONE_START", "MILESTONE_END")
 
 
-def _log_file(project_path: Path) -> Path:
-    return project_path / ".claude" / f"{THREAD_ID}.jsonl"
-
-
-def _entries(project_path: Path) -> list[dict]:
-    text = _log_file(project_path).read_text(encoding="utf-8")
+def read_entries(path: Path) -> list[dict]:
+    """Parse every line of a JSONL file that ends in a newline."""
+    text = path.read_text(encoding="utf-8")
     assert text.endswith("\n")
     return [json.loads(line) for line in text.splitlines()]
 
 
-class TestEntrySchema:
-    async def test_payload_is_spread_to_top_level(self, tmp_path):
-        await observability.log_event(
-            tmp_path, THREAD_ID, "TEST_EVENT", {"k1": "v1", "count": 42}
-        )
+def warnings_from(caplog) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if r.name == LOGGER_NAME and r.levelno == logging.WARNING
+    ]
 
-        [entry] = _entries(tmp_path)
-        assert entry["k1"] == "v1"
-        assert entry["count"] == 42
+
+class TestContract:
+    def test_event_type_constants(self):
+        assert observability.MILESTONE_START == "MILESTONE_START"
+        assert observability.MILESTONE_END == "MILESTONE_END"
+        assert not hasattr(observability, "PHASE_START")
+        assert not hasattr(observability, "PHASE_END")
+
+    def test_signature_is_four_parameter_coroutine(self):
+        assert list(inspect.signature(log_event).parameters) == [
+            "project_path",
+            "thread_id",
+            "event_type",
+            "payload",
+        ]
+        assert inspect.iscoroutinefunction(log_event)
+
+
+class TestEntry:
+    async def test_payload_is_spread_at_the_top_level(self, tmp_path):
+        payload = {
+            "milestone_index": 3,
+            "milestone_name": "Events",
+            "unlisted_key": [1, {"a": None}],
+        }
+
+        assert await log_event(tmp_path, "t-1", "MILESTONE_START", payload) is None
+
+        [entry] = read_entries(tmp_path / ".claude" / "t-1.jsonl")
         assert "payload" not in entry
+        timestamp = entry.pop("timestamp")
+        assert isinstance(timestamp, str)
+        assert entry == {
+            "thread_id": "t-1",
+            "event_type": "MILESTONE_START",
+            **payload,
+        }
 
-    async def test_timestamp_thread_and_event_type(self, tmp_path):
+    async def test_timestamp_is_utc_with_t_and_z(self, tmp_path):
         before = datetime.now(timezone.utc)
-        await observability.log_event(tmp_path, THREAD_ID, "TEST_EVENT", {})
+        await log_event(tmp_path, "t-1", "E", {})
         after = datetime.now(timezone.utc)
 
-        [entry] = _entries(tmp_path)
-        assert entry["timestamp"].endswith("Z")
-        assert "+00:00" not in entry["timestamp"]
-        stamp = datetime.fromisoformat(entry["timestamp"])
-        assert stamp.utcoffset() == timedelta(0)
-        assert before <= stamp <= after
-        assert entry["thread_id"] == THREAD_ID
-        assert entry["event_type"] == "TEST_EVENT"
+        [entry] = read_entries(tmp_path / ".claude" / "t-1.jsonl")
+        assert re.fullmatch(TIMESTAMP_PATTERN, entry["timestamp"])
+        assert before <= datetime.fromisoformat(entry["timestamp"]) <= after
 
 
-class TestLogFile:
-    async def test_missing_parents_are_created(self, tmp_path):
+class TestPartition:
+    @pytest.mark.parametrize("convert", [str, Path])
+    async def test_writes_under_dot_claude_only(self, tmp_path, convert):
+        await log_event(convert(tmp_path), "t-1", "E", {})
+
+        assert sorted(
+            p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")
+        ) == [".claude", ".claude/t-1.jsonl"]
+
+    async def test_missing_parent_directories_are_created(self, tmp_path):
         project_path = tmp_path / "a" / "b"
-        assert not (tmp_path / "a").exists()
 
-        await observability.log_event(project_path, THREAD_ID, "E", {})
+        await log_event(project_path, "t-1", "E", {})
 
-        [entry] = _entries(project_path)
-        assert entry["event_type"] == "E"
+        assert (project_path / ".claude" / "t-1.jsonl").is_file()
 
-    async def test_string_project_path(self, tmp_path):
-        await observability.log_event(str(tmp_path), THREAD_ID, "E", {})
+    async def test_appends_per_thread(self, tmp_path):
+        await log_event(tmp_path, "t-1", "first", {})
+        await log_event(tmp_path, "t-1", "second", {})
+        await log_event(tmp_path, "t-2", "other", {})
 
-        assert len(_entries(tmp_path)) == 1
+        first = read_entries(tmp_path / ".claude" / "t-1.jsonl")
+        other = read_entries(tmp_path / ".claude" / "t-2.jsonl")
+        assert [e["event_type"] for e in first] == ["first", "second"]
+        assert [e["event_type"] for e in other] == ["other"]
 
-    async def test_events_append_in_order(self, tmp_path):
-        for index in range(3):
-            await observability.log_event(
-                tmp_path, THREAD_ID, "E", {"milestone_index": index}
-            )
-            assert len(_entries(tmp_path)) == index + 1
+    async def test_one_write_call_per_event(self, tmp_path):
+        opener = mock_open()
+        with patch("builtins.open", opener):
+            await log_event(tmp_path, "t-1", "E", {"k": 1})
 
-        assert [e["milestone_index"] for e in _entries(tmp_path)] == [0, 1, 2]
+        opener.return_value.write.assert_called_once()
+        [line] = opener.return_value.write.call_args.args
+        assert line.endswith("\n")
+        assert json.loads(line)["k"] == 1
 
 
 class TestFailures:
-    async def test_unwritable_partition_directory_is_suppressed(self, tmp_path):
+    @staticmethod
+    def assert_dropped_warning(caplog, event_type: str, log_dir: Path):
+        [record] = warnings_from(caplog)
+        assert record.msg == WARNING_FORMAT
+        logged_type, logged_dir, exc = record.args
+        assert logged_type == event_type
+        assert logged_dir == log_dir
+        assert isinstance(exc, OSError)
+        assert record.getMessage() == WARNING_FORMAT % (event_type, log_dir, exc)
+
+    @pytest.mark.parametrize("convert", [str, Path])
+    async def test_mkdir_failure_is_suppressed(self, tmp_path, caplog, convert):
         (tmp_path / ".claude").write_text("not a directory", encoding="utf-8")
 
-        with patch.object(observability.logger, "warning") as warning:
-            await observability.log_event(
-                str(tmp_path), THREAD_ID, "TEST_EVENT", {"foo": "bar"}
-            )
+        assert await log_event(convert(tmp_path), "t-1", "E", {}) is None
 
-        warning.assert_called_once()
-        message, event_type, log_dir, exc = warning.call_args.args
-        assert message == WARNING
-        assert event_type == "TEST_EVENT"
-        assert log_dir == tmp_path / ".claude"
-        assert isinstance(exc, OSError)
+        self.assert_dropped_warning(caplog, "E", tmp_path / ".claude")
 
-    async def test_unopenable_log_file_is_suppressed(self, tmp_path, caplog):
-        _log_file(tmp_path).mkdir(parents=True)
+    async def test_open_failure_is_suppressed(self, tmp_path, caplog):
+        (tmp_path / ".claude" / "t-1.jsonl").mkdir(parents=True)
 
-        with caplog.at_level(logging.WARNING):
-            await observability.log_event(tmp_path, THREAD_ID, "TEST_EVENT", {})
+        assert await log_event(tmp_path, "t-1", "E", {}) is None
 
-        [record] = caplog.records
-        assert record.name == "app.orchestrator.observability"
-        assert record.levelno == logging.WARNING
-        assert record.msg == WARNING
-        assert record.args[:2] == ("TEST_EVENT", tmp_path / ".claude")
-        assert isinstance(record.args[2], IsADirectoryError)
+        self.assert_dropped_warning(caplog, "E", tmp_path / ".claude")
 
-    async def test_unserializable_payload_raises_before_any_write(self, tmp_path):
+    async def test_other_errors_are_not_suppressed(self, tmp_path, caplog):
+        with patch("builtins.open", side_effect=RuntimeError("boom")):
+            with pytest.raises(RuntimeError, match="boom"):
+                await log_event(tmp_path, "t-1", "E", {})
+
+        assert warnings_from(caplog) == []
+
+    async def test_unserializable_payload_touches_nothing(self, tmp_path):
         with pytest.raises(TypeError):
-            await observability.log_event(
-                tmp_path, THREAD_ID, "TEST_EVENT", {"unserializable": Path("/tmp")}
-            )
+            await log_event(tmp_path, "t-1", "E", {"bad": Path("/x")})
 
-        assert not _log_file(tmp_path).exists()
-        assert not (tmp_path / ".claude").exists()
+        assert list(tmp_path.iterdir()) == []
 
-    async def test_unserializable_payload_keeps_earlier_lines(self, tmp_path):
-        await observability.log_event(tmp_path, THREAD_ID, "E", {})
-        written = _log_file(tmp_path).read_bytes()
+    async def test_unserializable_payload_appends_no_partial_line(self, tmp_path):
+        await log_event(tmp_path, "t-1", "E", {})
+        log_file = tmp_path / ".claude" / "t-1.jsonl"
+        before = log_file.read_bytes()
 
         with pytest.raises(TypeError):
-            await observability.log_event(
-                tmp_path, THREAD_ID, "E", {"ok": 1, "unserializable": object()}
-            )
+            await log_event(tmp_path, "t-1", "E", {"ok": 1, "bad": Path("/x")})
 
-        assert _log_file(tmp_path).read_bytes() == written
+        assert log_file.read_bytes() == before
 
 
-class TestExports:
-    def test_facade_resolves_to_the_module_symbols(self):
-        from app.orchestrator import MILESTONE_END, MILESTONE_START, log_event
+class TestLazyExports:
+    def test_exports_resolve_to_the_module_objects(self):
+        from app.orchestrator import MILESTONE_END, MILESTONE_START
+        from app.orchestrator import log_event as exported_log_event
 
-        assert log_event is observability.log_event
-        assert MILESTONE_START == "MILESTONE_START"
-        assert MILESTONE_END == "MILESTONE_END"
+        assert exported_log_event is observability.log_event
+        assert MILESTONE_START is observability.MILESTONE_START
+        assert MILESTONE_END is observability.MILESTONE_END
 
-    def test_exports_map_to_absolute_path(self):
-        for name in EXPORTS:
-            assert app.orchestrator._LAZY_IMPORTS[name] == (
-                "app.orchestrator.observability"
-            )
+    def test_exports_use_absolute_paths(self):
+        for name in NEW_EXPORTS:
+            assert orchestrator._LAZY_IMPORTS[name] == LOGGER_NAME
 
     def test_no_prior_key_removed(self):
-        assert PRIOR_LAZY_IMPORT_KEYS <= set(app.orchestrator._LAZY_IMPORTS)
+        assert set(PRIOR_LAZY_IMPORT_KEYS) <= set(orchestrator._LAZY_IMPORTS)

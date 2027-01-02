@@ -238,6 +238,39 @@ retrospective under `.ai/reports/builds/<build>/`. Before releasing, check every
 the release branch, tagged, and never pushes. Publishing is the Operator's. A pushed version is
 never remade: a fix is a new version.
 
+**After the release, finish the review's sample.** The build review draws ten old tests per pool
+and stops. The entries its pool record marks `not sampled` are yours, in pool (a) and in pool (b),
+after the release and before the next plan of those directives. Once the next build is promoted,
+the old suite is no one's oracle.
+- **Project the cost first.** Give the Operator the projected elapsed time and model cost, and start
+  once they agree.
+- **The reading is property by property.** For each undrawn old test, list every property it
+  asserts, and name today's assertion that would fail if the code broke it. A test that runs the
+  same path but asserts less does not pin the property. A property with no such assertion gets one
+  edit of today's code. Settle an old test only when every property has a named pin: a single quick
+  reading settles too readily. A pool (b) entry has its edit on record: port it to today's code. The
+  readers only read and write edits, and run no test. Run no sweep of generated edits.
+- **A random half first,** drawn within each directive. Read the second half unless the first found
+  almost no lost guard with a reader, and record what the first half showed.
+- **The verdict.** A script runs each edit against both suites. A *lost guard* is an edit that the
+  old test catches and today's whole suite lets live. This is a measurement, so no grade of the
+  build comes from it.
+- **What you restore.** Restore a lost guard when its property has a reader: a user who would meet a
+  wrong result, or a tool that reads the output. Decline every other one in one line; wording that
+  no tool reads is declined. Each restored guard is an agile leaf (§7) with a golden REQUIRED
+  property.
+- **The record.** `.ai/reports/SAMPLING_<build>.md` gives:
+  - the counts by grade;
+  - the projection beside the actual cost: elapsed time, test-process time, processor time, model
+    cost with its token counts, and what limited the machine;
+  - beside each pool, what the review's ten showed.
+- **Model cost is a consumption figure, not a bill.** The Operator may pay a flat subscription, so
+  the dollar figure is not money spent. It is quoted because one number weighs what a token count
+  hides: which model ran, and what kind each token was. Take each request's usage from the session
+  transcripts and price its uncached input, output, cache reads and cache writes, each at its
+  model's API list price per million tokens, at standard rates (no batch discount, fast mode or
+  regional multiplier). Directive Loop's `scripts/session_time.sh` does this.
+
 ## 9. Other repositories
 
 **The interface.** The contract's §9 declares everything the application reads from another

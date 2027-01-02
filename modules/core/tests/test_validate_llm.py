@@ -1,26 +1,29 @@
-"""The one unit test of the Google validation script; no real client is built."""
+"""The one unit test of ``app.core.validate_llm``; live calls are the gate's."""
 
-from unittest.mock import AsyncMock, MagicMock, call
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from app.core import llm_factory, validate_llm
+from app.core import validate_llm
 
 
-def test_main_probes_the_yaml_model_when_no_model_is_given(tmp_path, monkeypatch):
+def test_yaml_model_and_constructor_arguments_reach_the_factory(tmp_path, monkeypatch):
     (tmp_path / "personas").mkdir()
     (tmp_path / "personas" / "workflow.yaml").write_text(
         "defaults:\n  gemini_model: m-from-yaml\n", encoding="utf-8"
     )
     monkeypatch.setenv("DELTA_BLUEPRINTS_DIR", str(tmp_path))
-    create = MagicMock()
-    create.return_value.generate = AsyncMock(
-        return_value=llm_factory.LLMResult("ok", "STOP", 1, 0)
-    )
-    monkeypatch.setattr(llm_factory, "create_llm_client", create)
 
+    class FakeClient:
+        async def generate(self, system, prompt):
+            return SimpleNamespace(text="ok")
+
+    # An empty override must behave like no override at all.
     for argv in ([], ["--google-model", ""]):
-        create.reset_mock()
+        with patch(
+            "app.core.llm_factory.create_llm_client", return_value=FakeClient()
+        ) as create:
+            assert validate_llm.main(argv) == 0
 
-        assert validate_llm.main(argv) == 0
-        assert create.call_args_list == [
-            call(provider="google", model="m-from-yaml", timeout=30)
-        ]
+        create.assert_called_once_with(
+            provider="google", model="m-from-yaml", timeout=30
+        )

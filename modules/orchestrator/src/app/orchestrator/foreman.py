@@ -1,10 +1,11 @@
-"""Foreman execution engine: milestone discovery, cursor state, the run loop,
-build recovery for CLI calls and the engine's own git calls.
+"""Foreman engine core: milestone discovery, run state and the orchestration loop.
 
-Library only: there is no command line entry point here.
+Library-only; the command line lives in the orchestrator's ``scripts`` directory.
+The Foreman runs on the host, and one Foreman at a time works on a build.
 """
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
@@ -23,30 +24,19 @@ import app.orchestrator.observability as observability
 
 logger = logging.getLogger(__name__)
 
-# C-012: always applied with `fullmatch`, because `$` also matches before a final newline.
 _MILESTONE_FILE_RE = re.compile(r"^MILESTONE_(\d+)\.md$")
+_STATE_FILENAME = "foreman_state.json"
+_CURSOR_KEY = "last_processed_milestone"
+_REVIEW_KEY = "operator_review"
+# The line with which Phase 2 asks for the operator, and how much of it is kept.
+_REVIEW_SENTINEL = "OPERATOR REVIEW REQUESTED:"
+_REVIEW_SUMMARY_MAX_CHARS = 300
 
-
-class MilestoneStatus(str, Enum):
-    COMPLETE = "complete"
-    PHASE1_FAILED = "phase1_failed"
-    PHASE2_FAILED = "phase2_failed"
-    TIMEOUT = "timeout"
-    PAUSED_USAGE_LIMIT = "paused_usage_limit"
-
-
-class _CliFailureClass(str, Enum):
-    TRANSIENT_API = "transient_api"
-    USAGE_LIMIT = "usage_limit"
-    FATAL = "fatal"
-
-
-# Only the end of stdout is read: it holds the agent's own prose, which may quote
-# any of the signatures below.
+# Build recovery: how a failed phase call is classified, retried or waited out.
 _CLI_CLASSIFY_STDOUT_TAIL_CHARS = 500
-
-# Matched before the transient signatures, so no bare "reset": it would claim
-# "connection reset by peer".
+_USAGE_WAIT_BUFFER_SECONDS = 15
+_USAGE_WAIT_MAX_CYCLES = 2
+_CODING_PERSONA_RELPATH = Path("blueprints") / "personas" / "CLAUDE_CODING_AGENT.md"
 _CLI_USAGE_LIMIT_SIGNATURES = (
     "usage limit",
     "usage_limit",
@@ -61,7 +51,6 @@ _CLI_USAGE_LIMIT_SIGNATURES = (
     "reset at",
     "try again later",
 )
-
 _CLI_TRANSIENT_API_SIGNATURES = (
     "overloaded",
     "internal server error",
@@ -78,12 +67,29 @@ _CLI_TRANSIENT_API_SIGNATURES = (
     "temporarily unavailable",
     "api error",
 )
-
-# A file and line reference or the word "line", ending where a number begins. One
-# name character before the dot is enough to prove there is a name.
-_SOURCE_LINE_PREFIX_RE = re.compile(
-    r"(?:lines? |[\w\-/]\.[A-Za-z0-9]+:(?:\d+:)?)\Z"
+# Both are matched on the line that holds a numeric signature. The first ends the
+# text before the number (``\Z``, never ``$``); the second starts the text after it.
+_NOT_A_STATUS_BEFORE_RE = re.compile(
+    r"(?:[\w.]"  # part of a longer word or number
+    r"|(?<!\w)lines? "  # a source line, spelled out
+    r"|[\w/-]\.[A-Za-z0-9]+:(?:\d+:)?"  # a source line after a file name
+    r")\Z"
 )
+_NOT_A_STATUS_AFTER_RE = re.compile(
+    r"\w|\.\d|[ \t]+(?:passed|failed|skipped|deselected)"
+)
+# Engine git calls: their bounds, the commit subject and the logged output tails.
+_GIT_SUBPROCESS_TIMEOUT_SECONDS = 10
+_GIT_REAP_TIMEOUT_SECONDS = 2
+_GIT_TIMEOUT_RETURNCODE = 124  # as timeout(1) reports it; git never exits with it
+_COMMIT_TITLE_MAX_CHARS = 60
+_COMMIT_TITLE_HEADING_RE = re.compile(
+    r"^#{2,4}[ \t]+Milestone[ \t]+\d+[ \t]*[:\-—][ \t]*([^\n]+)$", re.MULTILINE
+)
+_PHASE_LOG_TAIL_CHARS = 500
+# Phase prompts: how much Phase 1 output Phase 2 sees, and when Phase 1 counts as long.
+_PHASE1_CONTEXT_TAIL_CHARS = 4000
+_PHASE1_PERF_FLAG_THRESHOLD = 300.0
 
 _UNIT_SECONDS = {
     "s": 1,
@@ -100,90 +106,191 @@ _UNIT_SECONDS = {
     "hours": 3600,
 }
 _UNIT_ALTERNATION = "|".join(sorted(_UNIT_SECONDS, key=len, reverse=True))
-
-# Each captures (amount, unit) and needs a trigger phrase, so a test duration is
-# never read as a wait. Tuple order is precedence.
+# Tuple order is precedence. Retry-After is an HTTP header defined in seconds.
 _USAGE_RESET_PATTERNS = (
-    re.compile(r"retry[- ]after[:\s]+(\d+)\s*(s|sec|secs|seconds)?\b", re.IGNORECASE),
     re.compile(
-        rf"(?:try again|resets?|available|reset)\s+in\s+(\d+)\s*({_UNIT_ALTERNATION})\b",
+        r"retry[- ]after[:\s]+(\d+)\s*(s|sec|secs|seconds)?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:try again|resets?|available|reset)\s+in\s+(\d+)\s*"
+        rf"({_UNIT_ALTERNATION})\b",
         re.IGNORECASE,
     ),
 )
 
-_USAGE_WAIT_BUFFER_SECONDS = 15
-_USAGE_WAIT_MAX_CYCLES = 2
-_CODING_PERSONA_RELPATH = Path("blueprints") / "personas" / "CLAUDE_CODING_AGENT.md"
 
-_GIT_SUBPROCESS_TIMEOUT_SECONDS = 10
-_GIT_REAP_TIMEOUT_SECONDS = 2
-_GIT_TIMEOUT_RETURNCODE = 124
-_COMMIT_TITLE_MAX_CHARS = 60
-_PHASE_LOG_TAIL_CHARS = 500
-_PHASE1_CONTEXT_TAIL_CHARS: int = 4000
-_PHASE1_PERF_FLAG_THRESHOLD: float = 300.0
-_OPERATOR_REVIEW_SENTINEL = "OPERATOR REVIEW REQUESTED:"
-_OPERATOR_REVIEW_MAX_CHARS = 300
-# `[ \t]`, never `\s`: a titleless heading must not take the next line as its title.
-_COMMIT_TITLE_HEADING_RE = re.compile(
-    r"^#{2,4}[ \t]+Milestone[ \t]+\d+[ \t]*[:\-—][ \t]*([^\n]+)$", re.MULTILINE
-)
+class MilestoneStatus(str, Enum):
+    """Outcome of one milestone; ``PAUSED_USAGE_LIMIT`` is resumable, not a failure."""
+
+    COMPLETE = "complete"
+    PHASE1_FAILED = "phase1_failed"
+    PHASE2_FAILED = "phase2_failed"
+    TIMEOUT = "timeout"
+    PAUSED_USAGE_LIMIT = "paused_usage_limit"
+
+
+class _CliFailureClass(str, Enum):
+    """Why a phase's CLI call exited non-zero, as far as its output tells."""
+
+    TRANSIENT_API = "transient_api"
+    USAGE_LIMIT = "usage_limit"
+    FATAL = "fatal"
+
+
+def _app_root_exists() -> bool:
+    """Say whether the container root ``/app`` is present."""
+    return Path("/app").exists()
+
+
+def _resolve_project_root() -> Path:
+    """Return the framework root: environment, then ``/app``, then the cwd."""
+    root = os.environ.get("DELTA_FRAMEWORK_ROOT")
+    if root:
+        return Path(root)
+    if _app_root_exists():
+        return Path("/app")
+    return Path.cwd()
+
+
+def discover_milestones(
+    milestones_dir: Path, project_path: Path | None = None
+) -> List[Tuple[int, Path]]:
+    """Return ``(number, path)`` for each milestone file, in ascending order.
+
+    With ``project_path``, milestones at or below its recorded cursor are left out.
+    """
+    milestones = []
+    for entry in milestones_dir.iterdir():
+        match = _MILESTONE_FILE_RE.fullmatch(entry.name)
+        if match:
+            milestones.append((int(match.group(1)), entry))
+    milestones.sort()
+
+    if project_path is not None:
+        cursor = _read_cursor(project_path)
+        if cursor is not None:
+            milestones = [item for item in milestones if item[0] > cursor]
+    return milestones
+
+
+def _read_state(project_path: Path) -> dict:
+    """Return the run state, ``{}`` when there is none or it is not an object.
+
+    Raises ``json.JSONDecodeError`` for a file that is not valid JSON.
+    """
+    state_path = project_path / ".ai" / _STATE_FILENAME
+    if not state_path.exists():
+        return {}
+    with open(state_path, encoding="utf-8") as handle:
+        state = json.load(handle)
+    return state if isinstance(state, dict) else {}
+
+
+def _write_state(project_path: Path, state: dict) -> None:
+    """Replace the run state atomically."""
+    state_dir = project_path / ".ai"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = state_dir / f"{_STATE_FILENAME}.tmp"
+    with open(temp_path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(state, indent=2) + "\n")
+    os.replace(temp_path, state_dir / _STATE_FILENAME)
+
+
+def _is_milestone_number(value: object) -> bool:
+    """Say whether ``value`` is an integer; ``bool`` does not count."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _read_cursor(project_path: Path) -> int | None:
+    """Return the last processed milestone number, or ``None``."""
+    value = _read_state(project_path).get(_CURSOR_KEY)
+    return value if _is_milestone_number(value) else None
+
+
+def _read_operator_review(project_path: Path) -> dict | None:
+    """Return the pending operator-review entry, or ``None`` if absent or malformed."""
+    entry = _read_state(project_path).get(_REVIEW_KEY)
+    if isinstance(entry, dict) and _is_milestone_number(entry.get("milestone")):
+        return entry
+    return None
+
+
+def resolve_phase1_model(
+    milestone_number: int,
+    phase1_model: str | None = None,
+    phase1_model_map: dict | None = None,
+    model: str | None = None,
+) -> str | None:
+    """Pick the Phase 1 model: map entry, map default, phase-1 model, run model."""
+    if phase1_model_map is not None:
+        for key in (milestone_number, "default"):
+            mapped = phase1_model_map.get(key)
+            if mapped is not None:
+                return mapped
+    return phase1_model if phase1_model is not None else model
+
+
+def resolve_phase1_effort(
+    phase1_effort: str | None = None, effort: str | None = None
+) -> str | None:
+    """Pick the Phase 1 effort: the phase-1 value, else the run value."""
+    return phase1_effort if phase1_effort is not None else effort
 
 
 def _cli_haystack(stdout: str, stderr: str) -> str:
-    return f"{stderr}\n{stdout[-_CLI_CLASSIFY_STDOUT_TAIL_CHARS:]}"
+    """Return ``stderr`` and the tail of ``stdout``, lowercased, for matching."""
+    return f"{stderr}\n{stdout[-_CLI_CLASSIFY_STDOUT_TAIL_CHARS:]}".lower()
 
 
-def _has_status_code(haystack: str, signature: str) -> bool:
-    """Tell whether a numeric signature occurs as a status code by itself.
+def _signature_matches(signature: str, haystack: str) -> bool:
+    """Say whether ``haystack`` holds ``signature``.
 
-    A digit run inside a larger token, a test count or a source line number is
-    passed over, and the next occurrence is read.
+    A phrase matches anywhere. A number matches only as a status code by itself,
+    not as part of another number, a test count or a source line.
     """
     number = signature.rstrip()
-    trailing = re.escape(signature[len(number) :])
-    pattern = (
-        rf"(?<![\w.]){number}(?!\w|\.\d)"
-        rf"(?![ \t]*(?:passed|failed|skipped|deselected)\b)"
-        rf"(?={trailing})"
-    )
-    return any(
-        not _SOURCE_LINE_PREFIX_RE.search(haystack[: match.start()])
-        for match in re.finditer(pattern, haystack)
-    )
-
-
-def _matches_any(haystack: str, signatures: Tuple[str, ...]) -> bool:
-    return any(
-        _has_status_code(haystack, signature)
-        if signature.rstrip().isdigit()
-        else signature in haystack
-        for signature in signatures
-    )
+    if not number.isdigit():
+        return signature in haystack
+    for match in re.finditer(re.escape(signature), haystack):
+        start = match.start()
+        line_start = haystack.rfind("\n", 0, start) + 1
+        if _NOT_A_STATUS_BEFORE_RE.search(haystack, line_start, start):
+            continue
+        if _NOT_A_STATUS_AFTER_RE.match(haystack, start + len(number)):
+            continue
+        return True
+    return False
 
 
 def classify_cli_failure(returncode: int, stdout: str, stderr: str) -> _CliFailureClass:
-    """Classify a CLI result; a zero exit and an unrecognized failure are FATAL."""
+    """Classify one CLI result; a usage limit outranks a transient API error.
+
+    An exit code of ``0`` and output that matches no signature are ``FATAL``.
+    """
     if returncode == 0:
         return _CliFailureClass.FATAL
-    haystack = _cli_haystack(stdout, stderr).lower()
-    if _matches_any(haystack, _CLI_USAGE_LIMIT_SIGNATURES):
-        return _CliFailureClass.USAGE_LIMIT
-    if _matches_any(haystack, _CLI_TRANSIENT_API_SIGNATURES):
-        return _CliFailureClass.TRANSIENT_API
+    haystack = _cli_haystack(stdout, stderr)
+    for signatures, failure in (
+        (_CLI_USAGE_LIMIT_SIGNATURES, _CliFailureClass.USAGE_LIMIT),
+        (_CLI_TRANSIENT_API_SIGNATURES, _CliFailureClass.TRANSIENT_API),
+    ):
+        if any(_signature_matches(signature, haystack) for signature in signatures):
+            return failure
     return _CliFailureClass.FATAL
 
 
 def _parse_usage_reset_seconds(stdout: str, stderr: str = "") -> int | None:
-    """Return the seconds until the usage limit resets, or None when not stated.
+    """Return the seconds until a usage limit resets, or ``None``.
 
-    Absolute clock times are out of scope: None leads to a resumable pause.
+    Only a duration that follows a trigger phrase counts. Absolute clock times
+    are out of scope: ``None`` leads to a pause that a later run resumes from.
     """
     haystack = _cli_haystack(stdout, stderr)
     for pattern in _USAGE_RESET_PATTERNS:
         match = pattern.search(haystack)
         if match:
-            amount, unit = match.group(1), match.group(2)
+            amount, unit = match.groups()
             multiplier = 1 if unit is None else _UNIT_SECONDS[unit.lower()]
             return int(amount) * multiplier
     return None
@@ -200,15 +307,18 @@ async def _invoke_with_recovery(
     recovery: config_loader.RecoveryConfig,
     effort: str | None = None,
 ) -> Tuple[int, str, str, bool]:
-    """Run the CLI, retrying transient API errors and waiting out short usage limits.
+    """Run one phase's CLI call, retrying or waiting out recoverable failures.
 
-    Returns (exit code, stdout, stderr, paused). `paused` means a usage limit that
-    cannot be waited out. A timeout or a missing persona file propagates.
+    Returns ``(returncode, stdout, stderr, paused)``. ``paused`` is true only for
+    a usage limit that cannot be waited out. ``FileNotFoundError`` (no persona
+    file) and ``asyncio.TimeoutError`` propagate.
     """
+    # Separate budgets: neither is reset when the failure class changes.
     attempt = 0
     usage_wait_cycles = 0
+
     while True:
-        rc, stdout, stderr = await tools.invoke_claude_cli(
+        returncode, stdout, stderr = await tools.invoke_claude_cli(
             prompt=prompt,
             project_path=str(project_path),
             model=model,
@@ -216,85 +326,91 @@ async def _invoke_with_recovery(
             effort=effort,
             persona_file=str(Path(project_path) / _CODING_PERSONA_RELPATH),
         )
-        failure = classify_cli_failure(rc, stdout, stderr)
+        if returncode == 0:
+            return returncode, stdout, stderr, False
 
-        if failure is _CliFailureClass.TRANSIENT_API:
+        failure = classify_cli_failure(returncode, stdout, stderr)
+        if failure == _CliFailureClass.FATAL:
+            return returncode, stdout, stderr, False
+
+        if failure == _CliFailureClass.TRANSIENT_API:
             if attempt >= recovery.api_retry_max:
-                return rc, stdout, stderr, False
+                return returncode, stdout, stderr, False
             delay = recovery.api_retry_base_delay_seconds * (3**attempt)
             logger.warning(
                 f"MILESTONE {milestone_number} Phase {phase} transient API error "
-                f"(rc={rc}). Retrying in {delay}s "
+                f"(rc={returncode}). Retrying in {delay}s "
                 f"(attempt {attempt + 1}/{recovery.api_retry_max})..."
             )
-            attempt += 1
             await asyncio.sleep(delay)
+            attempt += 1
+            continue
 
-        elif failure is _CliFailureClass.USAGE_LIMIT:
-            reset_seconds = _parse_usage_reset_seconds(stdout, stderr)
-            cap_seconds = recovery.usage_limit_wait_cap_minutes * 60
-            if (
-                reset_seconds is not None
-                and reset_seconds <= cap_seconds
-                and usage_wait_cycles < _USAGE_WAIT_MAX_CYCLES
-            ):
-                wait_seconds = reset_seconds + _USAGE_WAIT_BUFFER_SECONDS
-                usage_wait_cycles += 1
-                logger.warning(
-                    f"MILESTONE {milestone_number} Phase {phase} usage limit detected. "
-                    f"Waiting {wait_seconds}s "
-                    f"(cycle {usage_wait_cycles}/{_USAGE_WAIT_MAX_CYCLES})..."
-                )
-                await asyncio.sleep(wait_seconds)
-            else:
-                reset_display = "unknown" if reset_seconds is None else f"{reset_seconds}s"
-                logger.error(
-                    f"===== FOREMAN PAUSED (usage limit) \N{EM DASH} milestone "
-                    f"{milestone_number} Phase {phase} ===== reset={reset_display} "
-                    f"cap={cap_seconds}s. Cursor NOT advanced; re-run the Foreman to "
-                    f"resume from milestone {milestone_number}. ======"
-                )
-                return rc, stdout, stderr, True
+        reset_seconds = _parse_usage_reset_seconds(stdout, stderr)
+        cap_seconds = recovery.usage_limit_wait_cap_minutes * 60
+        if (
+            reset_seconds is not None
+            and reset_seconds <= cap_seconds
+            and usage_wait_cycles < _USAGE_WAIT_MAX_CYCLES
+        ):
+            usage_wait_cycles += 1
+            wait_seconds = reset_seconds + _USAGE_WAIT_BUFFER_SECONDS
+            logger.warning(
+                f"MILESTONE {milestone_number} Phase {phase} usage limit detected. "
+                f"Waiting {wait_seconds}s "
+                f"(cycle {usage_wait_cycles}/{_USAGE_WAIT_MAX_CYCLES})..."
+            )
+            await asyncio.sleep(wait_seconds)
+            continue
 
-        else:
-            return rc, stdout, stderr, False
+        reset_display = "unknown" if reset_seconds is None else f"{reset_seconds}s"
+        logger.error(
+            "===== FOREMAN PAUSED (usage limit) \N{EM DASH} "
+            f"milestone {milestone_number} Phase {phase} ===== "
+            f"reset={reset_display} cap={cap_seconds}s. Cursor NOT advanced; "
+            f"re-run the Foreman to resume from milestone {milestone_number}. ======"
+        )
+        return returncode, stdout, stderr, True
 
 
 def _extract_operator_review(stdout: str) -> str | None:
-    """Return the summary on the last operator-review sentinel line, or None."""
+    """Return the summary on the last operator-review line, or ``None``.
+
+    Only a line that starts with the sentinel, indentation aside, counts.
+    """
     summary = None
     for line in stdout.splitlines():
         stripped = line.strip()
-        if stripped.startswith(_OPERATOR_REVIEW_SENTINEL):
-            summary = stripped[len(_OPERATOR_REVIEW_SENTINEL) :].strip()
+        if stripped.startswith(_REVIEW_SENTINEL):
+            summary = stripped[len(_REVIEW_SENTINEL) :].strip()
     if summary is None:
         return None
-    # A bare sentinel still has to pause the build, so it cannot read as empty.
-    return summary[:_OPERATOR_REVIEW_MAX_CHARS] or "(no summary given)"
+    # A bare sentinel still has to pause the run.
+    return summary[:_REVIEW_SUMMARY_MAX_CHARS] or "(no summary given)"
 
 
 async def _run_phase(
-    milestone_number: int,
-    phase: int,
     prompt: str,
     *,
     project_path: Path,
+    milestone_number: int,
+    phase: int,
     model: str | None,
+    effort: str | None,
     timeout: int | None,
     recovery: config_loader.RecoveryConfig,
-    effort: str | None,
     logger: logging.Logger,
     detail: dict,
 ) -> Tuple[MilestoneStatus | None, str, float]:
-    """Run one phase's CLI call. Return (failure status, stdout, seconds taken).
+    """Run one phase, log how it ended and fill ``detail`` if it did not succeed.
 
-    A status other than None ends the milestone, and `detail` then says why.
+    Returns ``(status, stdout, duration)``; ``status`` is ``None`` for a green
+    phase, else the status that ends the milestone.
     """
-    label = f"MILESTONE {milestone_number} Phase {phase}"
-    start_time = time.monotonic()
+    started_at = time.monotonic()
     try:
-        rc, stdout, stderr, paused = await _invoke_with_recovery(
-            prompt=prompt,
+        returncode, stdout, stderr, paused = await _invoke_with_recovery(
+            prompt,
             project_path=project_path,
             milestone_number=milestone_number,
             phase=phase,
@@ -304,28 +420,34 @@ async def _run_phase(
             effort=effort,
         )
     except asyncio.TimeoutError:
-        # No result line: there is no exit code, and the streams are unavailable.
-        duration = time.monotonic() - start_time
-        detail.update(phase=phase, returncode=None, timed_out=True)
-        logger.error(f"{label} TIMEOUT after {duration:.1f}s (limit={timeout}s)")
+        # No result line: there is no exit code and no output to report.
+        duration = time.monotonic() - started_at
+        logger.error(
+            f"MILESTONE {milestone_number} Phase {phase} TIMEOUT after "
+            f"{duration:.1f}s (limit={timeout}s)"
+        )
+        detail.update({"phase": phase, "returncode": None, "timed_out": True})
         return MilestoneStatus.TIMEOUT, "", duration
+    duration = time.monotonic() - started_at
 
-    duration = time.monotonic() - start_time
     logger.info(
-        f"{label} exit_code={rc} duration={duration:.1f}s "
+        f"MILESTONE {milestone_number} Phase {phase} exit_code={returncode} "
+        f"duration={duration:.1f}s "
         f"stdout_tail={_tail(stdout, _PHASE_LOG_TAIL_CHARS)!r} "
         f"stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
     )
 
     if paused:
-        detail.update(phase=phase, returncode=rc, reason="usage_limit_pause")
-        return MilestoneStatus.PAUSED_USAGE_LIMIT, stdout, duration
-    if rc != 0:
-        detail.update(phase=phase, returncode=rc)
-        logger.error(
-            f"{label} FAILED with exit code {rc}. "
-            f"stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
+        detail.update(
+            {"phase": phase, "returncode": returncode, "reason": "usage_limit_pause"}
         )
+        return MilestoneStatus.PAUSED_USAGE_LIMIT, stdout, duration
+    if returncode != 0:
+        logger.error(
+            f"MILESTONE {milestone_number} Phase {phase} FAILED with exit code "
+            f"{returncode}. stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
+        )
+        detail.update({"phase": phase, "returncode": returncode})
         failed = (
             MilestoneStatus.PHASE1_FAILED
             if phase == 1
@@ -351,37 +473,37 @@ async def _run_milestone(
     effort: str | None = None,
     phase1_effort: str | None = None,
 ) -> MilestoneStatus:
-    """Implement, finalize, commit and verify one milestone.
+    """Run both phases of one milestone, commit it and check the commit.
 
-    A status other than COMPLETE comes with its discriminators in `detail`. No
-    state is written here: the cursor and the amend belong to the caller.
+    ``detail`` is filled in place with why a milestone did not complete, and with
+    any operator review Phase 2 asked for. The cursor and the run state are the
+    caller's.
     """
-    recovery = config_loader.get_recovery_config()
-
     resolved_model = resolve_phase1_model(
         milestone_number, phase1_model, phase1_model_map, model
     )
     resolved_effort = resolve_phase1_effort(phase1_effort, effort)
+    recovery = config_loader.get_recovery_config()
     logger.info(
         f"MILESTONE {milestone_number} Phase 1 model={resolved_model} "
         f"effort={resolved_effort or 'default'}"
     )
+
     status, phase1_stdout, phase1_duration = await _run_phase(
-        milestone_number,
-        1,
         _build_phase1_prompt(milestone_number, milestone_path),
         project_path=project_path,
+        milestone_number=milestone_number,
+        phase=1,
         model=resolved_model,
+        effort=resolved_effort,
         timeout=timeout,
         recovery=recovery,
-        effort=resolved_effort,
         logger=logger,
         detail=detail,
     )
     if status is not None:
         return status
 
-    # So that Phase 2's `git diff` shows the files Phase 1 created.
     try:
         await _run_git_intent_to_add(project_path, logger)
     except Exception as exc:
@@ -391,40 +513,44 @@ async def _run_milestone(
         )
 
     status, phase2_stdout, _ = await _run_phase(
-        milestone_number,
-        2,
         _build_phase2_prompt(
             milestone_number, milestone_path, phase1_stdout, phase1_duration
         ),
         project_path=project_path,
+        milestone_number=milestone_number,
+        phase=2,
         model=model,
+        effort=effort,
         timeout=timeout,
         recovery=recovery,
-        effort=effort,
         logger=logger,
         detail=detail,
     )
     if status is not None:
         return status
 
-    # Read before the commit, so a failed commit still reports the request.
-    review_summary = _extract_operator_review(phase2_stdout)
-    if review_summary is not None:
-        detail["operator_review"] = review_summary
+    summary = _extract_operator_review(phase2_stdout)
+    if summary is not None:
+        detail["operator_review"] = summary
         logger.warning(
             f"MILESTONE {milestone_number} Phase 2 requested operator review: "
-            f"{review_summary}"
+            f"{summary}"
         )
 
-    rc, subject = await _run_git_commit(
+    returncode, subject = await _run_git_commit(
         project_path, milestone_number, milestone_path, logger
     )
-    if rc != 0:
+    if returncode != 0:
         detail.update(
-            reason="commit_failed", phase=2, returncode=rc, expected_subject=subject
+            {
+                "reason": "commit_failed",
+                "phase": 2,
+                "returncode": returncode,
+                "expected_subject": subject,
+            }
         )
         logger.error(
-            f"MILESTONE {milestone_number} commit FAILED with exit code {rc} "
+            f"MILESTONE {milestone_number} commit FAILED with exit code {returncode} "
             f"(subject {subject!r}). Cursor not advanced."
         )
         return MilestoneStatus.PHASE2_FAILED
@@ -436,12 +562,14 @@ async def _run_milestone(
     if not commit_ok:
         expected_prefix = f"feat: MILESTONE_{milestone_number}"
         detail.update(
-            phase=2,
-            returncode=-1,
-            reason="missing_canonical_commit",
-            written_subject=subject,
-            expected_prefix=expected_prefix,
-            head_subject=head_subject,
+            {
+                "phase": 2,
+                "returncode": -1,
+                "reason": "missing_canonical_commit",
+                "written_subject": subject,
+                "expected_prefix": expected_prefix,
+                "head_subject": head_subject,
+            }
         )
         logger.error(
             "PHASE 2 COMPLETION CHECK: FAILED\n"
@@ -455,14 +583,30 @@ async def _run_milestone(
 
 
 def _tail(text: str | None, limit: int) -> str:
+    """Return the last ``limit`` characters of ``text``; ``""`` for ``None``."""
     return (text or "")[-limit:]
 
 
-async def _run_git(project_path: Path, *args: str) -> Tuple[int, str, str]:
-    """Run one git command and return (exit code, stdout, stderr).
+def _milestone_title(milestone_path: Path) -> str | None:
+    """Return the title in the spec's milestone heading, or ``None``."""
+    try:
+        # Strict: a replacement character must not reach a commit subject.
+        text = milestone_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    match = _COMMIT_TITLE_HEADING_RE.search(text)
+    if match is None:
+        return None
+    title = " ".join(match.group(1).replace("`", "").split())
+    return title[:_COMMIT_TITLE_MAX_CHARS].strip() or None
 
-    On a timeout or a cancellation the process group is killed and reaped, then the
-    exception is re-raised. A spawn `OSError` propagates.
+
+async def _run_git(project_path: Path, *args: str) -> Tuple[int, str, str]:
+    """Run one git command; return ``(returncode, stdout, stderr)``.
+
+    On a hang or a cancellation the process group is killed, so that no
+    grandchild outlives the call, and the error is re-raised. A spawn
+    ``OSError`` propagates.
     """
     process = await asyncio.create_subprocess_exec(
         "git",
@@ -478,7 +622,6 @@ async def _run_git(project_path: Path, *args: str) -> Tuple[int, str, str]:
             process.communicate(), timeout=_GIT_SUBPROCESS_TIMEOUT_SECONDS
         )
     except (asyncio.TimeoutError, asyncio.CancelledError):
-        # The whole group: a grandchild holding the pipes outlives a killed child.
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -495,24 +638,22 @@ async def _run_git(project_path: Path, *args: str) -> Tuple[int, str, str]:
     )
 
 
-def _log_git_timeout(what: str, project_path: Path, logger: logging.Logger) -> None:
-    logger.error(
-        f"{what} timed out after {_GIT_SUBPROCESS_TIMEOUT_SECONDS}s in "
-        f"{project_path} \N{EM DASH} killed."
-    )
+async def _run_git_writer(
+    what: str, project_path: Path, logger: logging.Logger, *args: str
+) -> Tuple[int, str, str]:
+    """Run ``_run_git`` for a call that changes the repository.
 
-
-def _milestone_title(milestone_path: Path) -> str | None:
-    """Return the title in the milestone's heading, or None when there is none."""
+    A hang is logged under the name ``what`` and reported as
+    ``_GIT_TIMEOUT_RETURNCODE``, which the caller must not log a second time.
+    """
     try:
-        content = milestone_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    match = _COMMIT_TITLE_HEADING_RE.search(content)
-    if match is None:
-        return None
-    title = " ".join(match.group(1).replace("`", "").split())
-    return title[:_COMMIT_TITLE_MAX_CHARS].strip() or None
+        return await _run_git(project_path, *args)
+    except asyncio.TimeoutError:
+        logger.error(
+            f"{what} timed out after {_GIT_SUBPROCESS_TIMEOUT_SECONDS}s in "
+            f"{project_path} \N{EM DASH} killed."
+        )
+        return _GIT_TIMEOUT_RETURNCODE, "", ""
 
 
 async def _run_git_commit(
@@ -521,113 +662,112 @@ async def _run_git_commit(
     milestone_path: Path,
     logger: logging.Logger,
 ) -> Tuple[int, str]:
-    """Stage everything and write the milestone commit. Return (exit code, subject)."""
+    """Commit the whole working tree as the milestone's commit.
+
+    Returns ``(returncode, subject)``; the subject is the one it would have
+    committed when a git call fails.
+    """
     subject = f"feat: MILESTONE_{milestone_number}"
     title = _milestone_title(milestone_path)
-    if title is not None:
+    if title:
         subject = f"{subject} - {title}"
 
-    what = "git add"
-    try:
-        rc, stdout, stderr = await _run_git(project_path, "add", ".")
-        if rc != 0:
+    returncode, _, stderr = await _run_git_writer(
+        "git add", project_path, logger, "add", "."
+    )
+    if returncode != 0:
+        if returncode != _GIT_TIMEOUT_RETURNCODE:
             logger.error(
-                f"git add exited {rc} in {project_path} \N{EM DASH} no commit written. "
-                f"stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
+                f"git add exited {returncode} in {project_path} \N{EM DASH} no "
+                f"commit written. stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
             )
-            return rc, subject
+        return returncode, subject
 
-        what = "git commit"
-        rc, stdout, stderr = await _run_git(project_path, "commit", "-m", subject)
-    except asyncio.TimeoutError:
-        _log_git_timeout(what, project_path, logger)
-        return _GIT_TIMEOUT_RETURNCODE, subject
-
-    if rc != 0:
+    returncode, stdout, stderr = await _run_git_writer(
+        "git commit", project_path, logger, "commit", "-m", subject
+    )
+    if returncode not in (0, _GIT_TIMEOUT_RETURNCODE):
         logger.error(
-            f"git commit exited {rc} in {project_path}. "
+            f"git commit exited {returncode} in {project_path}. "
             f"stdout_tail={_tail(stdout, _PHASE_LOG_TAIL_CHARS)!r} "
             f"stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
         )
-    return rc, subject
-
-
-async def _run_git_amend(
-    project_path: Path,
-    logger: logging.Logger,
-) -> int:
-    """Stage everything and fold it into HEAD. Return git's exit code."""
-    what = "git add"
-    try:
-        rc, _, stderr = await _run_git(project_path, "add", ".")
-        if rc != 0:
-            logger.error(
-                f"git add exited {rc} in {project_path} \N{EM DASH} skipping the amend. "
-                f"stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
-            )
-            return rc
-
-        what = "git commit --amend"
-        rc, _, stderr = await _run_git(project_path, "commit", "--amend", "--no-edit")
-    except asyncio.TimeoutError:
-        _log_git_timeout(what, project_path, logger)
-        return _GIT_TIMEOUT_RETURNCODE
-
-    if rc != 0:
-        logger.error(
-            f"git commit --amend exited {rc} in {project_path}. "
-            f"stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
-        )
-    return rc
+    return returncode, subject
 
 
 async def _run_git_intent_to_add(project_path: Path, logger: logging.Logger) -> int:
-    """Make untracked files show in `git diff`. Return git's exit code."""
-    try:
-        rc, _, stderr = await _run_git(project_path, "add", "--intent-to-add", ".")
-    except asyncio.TimeoutError:
-        _log_git_timeout("git add --intent-to-add", project_path, logger)
-        return _GIT_TIMEOUT_RETURNCODE
-
-    if rc != 0:
+    """Make untracked files show in ``git diff``, staging none of their content."""
+    returncode, _, stderr = await _run_git_writer(
+        "git add --intent-to-add",
+        project_path,
+        logger,
+        "add",
+        "--intent-to-add",
+        ".",
+    )
+    if returncode not in (0, _GIT_TIMEOUT_RETURNCODE):
         logger.warning(
-            f"git add --intent-to-add exited {rc} in {project_path} \N{EM DASH} "
-            "Phase 2 runs without it. "
+            f"git add --intent-to-add exited {returncode} in {project_path} "
+            "\N{EM DASH} Phase 2 runs without it. "
             f"stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
         )
-    return rc
+    return returncode
+
+
+async def _run_git_amend(project_path: Path, logger: logging.Logger) -> int:
+    """Amend the milestone commit with the run state; return the exit code."""
+    returncode, _, stderr = await _run_git_writer(
+        "git add", project_path, logger, "add", "."
+    )
+    if returncode != 0:
+        if returncode != _GIT_TIMEOUT_RETURNCODE:
+            logger.error(
+                f"git add exited {returncode} in {project_path} \N{EM DASH} skipping "
+                f"the amend. stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
+            )
+        return returncode
+
+    returncode, _, stderr = await _run_git_writer(
+        "git commit --amend", project_path, logger, "commit", "--amend", "--no-edit"
+    )
+    if returncode not in (0, _GIT_TIMEOUT_RETURNCODE):
+        logger.error(
+            f"git commit --amend exited {returncode} in {project_path}. "
+            f"stderr_tail={_tail(stderr, _PHASE_LOG_TAIL_CHARS)!r}"
+        )
+    return returncode
 
 
 async def _verify_canonical_commit(
     project_path: Path, milestone_number: int
 ) -> Tuple[bool, str]:
-    """Check that HEAD is this milestone's commit.
+    """Check that HEAD's subject is the milestone's.
 
-    Returns (matched, HEAD subject), or (False, error) when git log fails.
+    Returns ``(matched, subject)``, or ``(False, reason)`` when HEAD's subject
+    cannot be read.
     """
     try:
-        rc, stdout, stderr = await _run_git(
+        returncode, stdout, stderr = await _run_git(
             project_path, "log", "-1", "--pretty=format:%s"
         )
-    # Must stay first: `TimeoutError` is a subclass of `OSError`.
+    # TimeoutError is an OSError subclass, so it has to be caught first.
     except asyncio.TimeoutError:
         return False, (
-            f"git log timed out after {_GIT_SUBPROCESS_TIMEOUT_SECONDS}s "
-            f"in {project_path}"
+            f"git log timed out after {_GIT_SUBPROCESS_TIMEOUT_SECONDS}s in "
+            f"{project_path}"
         )
     except OSError as exc:
         return False, f"git log could not be started: {exc!r}"
-
-    if rc != 0:
-        return False, f"git log exited {rc}: {stderr.strip()}"
+    if returncode != 0:
+        return False, f"git log exited {returncode}: {stderr.strip()}"
     head_subject = stdout.strip()
     prefix = f"feat: MILESTONE_{milestone_number}"
     matched = head_subject == prefix or head_subject.startswith(prefix + " ")
     return matched, head_subject
 
 
-def _build_phase1_prompt(milestone_number: int, milestone_path: Path | str) -> str:
-    """Return the Phase 1 (Implement) prompt. The spec is named, never inlined."""
+def _build_phase1_prompt(milestone_number: int, milestone_path: Path) -> str:
+    """Return the Phase 1 (Implement) prompt; it points at the spec, never inlines it."""
     spec_path = Path(milestone_path).absolute()
     return f"""# Directive Content
 
@@ -641,29 +781,31 @@ work, and its content is deliberately NOT reproduced here.
 
 # Supplementary Context
 
-This invocation is Phase 1 (Implement) of the Two-Phase Milestone
-Execution Protocol described in your coding-agent persona. Follow that
-protocol's "Phase 1: The 'Implement' Command" sub-section exactly.
+This invocation is Phase 1 (Implement) of the
+Two-Phase Milestone Execution Protocol in your coding-agent persona.
+Follow that protocol's "Phase 1: The 'Implement' Command" sub-section exactly.
 
 # Output Instructions
 
 Implement Milestone {milestone_number}'s technical tasks, then write
-and run tests that verify your work, running them the way your
-persona says to run tests. Stop without committing:
-the engine writes this milestone's commit itself. The retrospective,
-described in your persona's Retrospective Format section, belongs to
-Phase 2: do not write it now. Discharge Phase 1's
-obligations under the Two-Phase Protocol and then stop; Phase 2 is
-dispatched as a separate invocation."""
+and run tests that verify your work, running them the way your persona says to run tests.
+Stop without committing: the engine writes this milestone's commit itself.
+The retrospective, described in your persona's Retrospective Format section,
+belongs to Phase 2: do not write it now.
+Discharge Phase 1's obligations under the Two-Phase Protocol and then stop;
+Phase 2 is dispatched as a separate invocation."""
 
 
 def _build_phase2_prompt(
     milestone_number: int,
-    milestone_path: Path | str,
+    milestone_path: Path,
     phase1_stdout: str,
     phase1_duration: float,
 ) -> str:
-    """Return the Phase 2 (Finalize) prompt, carrying the tail of Phase 1's stdout."""
+    """Return the Phase 2 (Finalize) prompt, carrying the tail of Phase 1's output.
+
+    A Phase 1 longer than the threshold adds a note, which is always the last line.
+    """
     spec_path = Path(milestone_path).absolute()
     tail = _tail(phase1_stdout, _PHASE1_CONTEXT_TAIL_CHARS)
     prompt = f"""# Directive Content
@@ -675,16 +817,15 @@ The milestone specification is the file at:
 
 # Supplementary Context
 
-This invocation is Phase 2 (Finalize) of the Two-Phase Milestone
-Execution Protocol described in your coding-agent persona. Follow that
-protocol's Phase 2 sub-section exactly.
+This invocation is Phase 2 (Finalize) of the
+Two-Phase Milestone Execution Protocol in your coding-agent persona.
+Follow that protocol's Phase 2 sub-section exactly.
 
-Phase 1 was a separate invocation. Its work is uncommitted in the
-working tree: inspect it with `git status` and `git diff`. HEAD is the
-previous milestone.
+Phase 1 was a separate invocation.
+Its work is uncommitted in the working tree: inspect it with `git status` and `git diff`.
+HEAD is the previous milestone.
 
-Phase 1 completed in {phase1_duration:.1f}s. The trailing output of
-Phase 1 was:
+Phase 1 completed in {phase1_duration:.1f}s. The trailing output of Phase 1 was:
 
 ```
 {tail}
@@ -692,121 +833,43 @@ Phase 1 was:
 
 # Output Instructions
 
-Add a new entry to the top of `.ai/RETROSPECTIVE.md`, directly below
-the `# Retrospective Log` title, using
-your persona's Retrospective Format section. Reflect on the Phase 1
-output above in the entry's 'Phase 1 Execution Analysis' section. If one
-of the persona's operator review triggers holds, end your final message
-with the `OPERATOR REVIEW REQUESTED: <one line>` sentinel line.
+Add a new entry to the top of `.ai/RETROSPECTIVE.md`,
+directly below the `# Retrospective Log` title, using
+your persona's Retrospective Format section.
+Reflect on the Phase 1 output above in the entry's `Phase 1 Execution Analysis` section.
+If one of the persona's operator-review triggers holds, end your final message with the
+`OPERATOR REVIEW REQUESTED: <one line>` sentinel line.
 
-Then stop: do NOT commit and do not stage anything. The engine writes
-this milestone's commit once this invocation returns."""
+Then stop: do NOT commit and do not stage anything.
+The engine writes this milestone's commit once this invocation returns."""
+
     if phase1_duration > _PHASE1_PERF_FLAG_THRESHOLD:
         prompt += (
             f"\nNOTE: Phase 1 took {phase1_duration:.1f}s (over the 300s mark). "
-            "In 'Phase 1 Execution Analysis', say where the time went. If an earlier "
-            "entry of this retrospective already records the same cause, cite that "
-            "milestone and say only whether this one differs; do not repeat its "
-            "suggestions. A long Phase 1 is expected as the suite grows and is not "
-            "by itself a fault."
+            "In 'Phase 1 Execution Analysis', say where the time went. "
+            "If an earlier entry of this retrospective already records the same "
+            "cause, cite that milestone and say only whether this one differs; "
+            "do not repeat its suggestions. A long Phase 1 is expected as the "
+            "suite grows and is not by itself a fault."
         )
     return prompt
 
 
-def _app_root_exists() -> bool:
-    return Path("/app").exists()
+def _acquire_build_lock(project_path: Path) -> int | None:
+    """Lock the build directory; return its descriptor, or ``None`` if it is held.
 
-
-def _resolve_project_root() -> Path:
-    """Return `DELTA_FRAMEWORK_ROOT`, else `/app`, else the working directory."""
-    override = os.environ.get("DELTA_FRAMEWORK_ROOT")
-    if override:
-        return Path(override)
-    if _app_root_exists():
-        return Path("/app")
-    return Path.cwd()
-
-
-def resolve_phase1_model(
-    milestone_number: int,
-    phase1_model: str | None,
-    phase1_model_map: dict | None,
-    model: str | None,
-) -> str | None:
-    """Pick the Phase 1 model: map[n] > map["default"] > phase1_model > model."""
-    if phase1_model_map is not None:
-        for key in (milestone_number, "default"):
-            if phase1_model_map.get(key) is not None:
-                return phase1_model_map[key]
-    if phase1_model is not None:
-        return phase1_model
-    return model
-
-
-def resolve_phase1_effort(phase1_effort: str | None, effort: str | None) -> str | None:
-    """Pick the Phase 1 effort; None means the CLI default."""
-    return phase1_effort if phase1_effort is not None else effort
-
-
-def _state_path(project_path: Path) -> Path:
-    return project_path / ".ai" / "foreman_state.json"
-
-
-def _read_state(project_path: Path) -> dict:
-    """Return the Foreman state, or {} when there is none. Invalid JSON raises."""
-    try:
-        text = _state_path(project_path).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return {}
-    state = json.loads(text)
-    return state if isinstance(state, dict) else {}
-
-
-def _write_state(project_path: Path, state: dict) -> None:
-    """Replace the state file atomically."""
-    state_path = _state_path(project_path)
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = state_path.with_name(state_path.name + ".tmp")
-    tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_path, state_path)
-
-
-def _is_milestone_number(value: object) -> bool:
-    # bool subclasses int, so True would pass as milestone 1.
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _read_cursor(project_path: Path) -> int | None:
-    value = _read_state(project_path).get("last_processed_milestone")
-    return value if _is_milestone_number(value) else None
-
-
-def _read_operator_review(project_path: Path) -> dict | None:
-    entry = _read_state(project_path).get("operator_review")
-    if isinstance(entry, dict) and _is_milestone_number(entry.get("milestone")):
-        return entry
-    return None
-
-
-def discover_milestones(
-    milestones_dir: Path, project_path: Path | None = None
-) -> List[Tuple[int, Path]]:
-    """List `MILESTONE_<n>.md` files in ascending order of `n`.
-
-    With `project_path`, milestones at or below its recorded cursor are left out.
+    Closing the descriptor releases the lock, as does the death of the process.
     """
-    milestones: List[Tuple[int, Path]] = []
-    for path in milestones_dir.iterdir():
-        match = _MILESTONE_FILE_RE.fullmatch(path.name)
-        if match:
-            milestones.append((int(match.group(1)), path))
-    milestones.sort()
-
-    if project_path is not None:
-        cursor = _read_cursor(project_path)
-        if cursor is not None:
-            milestones = [item for item in milestones if item[0] > cursor]
-    return milestones
+    descriptor = os.open(project_path, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 async def run_foreman(
@@ -820,10 +883,17 @@ async def run_foreman(
     effort: str | None = None,
     phase1_effort: str | None = None,
 ) -> int:
-    """Run every unprocessed milestone of a project, in ascending order.
+    """Run every unprocessed milestone of one build, in ascending order.
 
-    Returns 0 when all are done, 1 when a milestone fails, and 2 on a resumable
-    pause (usage limit or operator review).
+    Returns:
+        ``0`` when nothing is left to do, ``1`` on a failed milestone or when
+        another Foreman holds the build, ``2`` on a resumable pause (usage limit
+        or operator review).
+
+    Raises:
+        ValueError: ``thread_id`` is not a UUID.
+        FileNotFoundError: The project or milestones directory is missing.
+        json.JSONDecodeError: The run state file is corrupt.
     """
     thread_uuid = str(uuid.UUID(thread_id))
 
@@ -839,141 +909,149 @@ async def run_foreman(
 
     if container_name is None:
         container_name = f"{project_name}-delta-1"
+
+    # Resolved once, so that every phase of the run uses the same values.
     if model is None:
         model = config_loader.get_default_claude_model()
     if effort is None:
         effort = config_loader.get_default_claude_effort()
 
-    repo = persistence.ThreadRepository(db_path=str(db_path.absolute()))
+    lock = _acquire_build_lock(project_path)
+    if lock is None:
+        logger.error(f"a Foreman is already running {project_name}")
+        return 1
+
     try:
-        thread = await repo.read(thread_uuid)
-        if thread is None:
-            logger.warning(
-                f"thread {thread_uuid} not found in {db_path} \N{EM DASH} "
-                "seeding a new row (no Plan CLI seed for this UUID)"
-            )
-            thread = await repo.create(uuid=thread_uuid)
-
-        # Acknowledged before discovery, so the empty-list exit clears it too.
-        if (
-            (entry := _read_operator_review(project_path)) is not None
-            and (cursor := _read_cursor(project_path)) is not None
-            and entry["milestone"] <= cursor
-        ):
-            logger.info(
-                f"Resuming past operator review requested at milestone {entry['milestone']}"
-            )
-            state = _read_state(project_path)
-            state.pop("operator_review", None)
-            _write_state(project_path, state)
-
-        milestones = discover_milestones(milestones_dir, project_path=project_path)
-        if not milestones:
-            print("No unprocessed milestones found. Exiting.", flush=True)
-            return 0
-
-        for milestone_number, milestone_path in milestones:
-            await observability.log_event(
-                project_path=str(project_path),
-                thread_id=thread_uuid,
-                event_type=observability.MILESTONE_START,
-                payload={
-                    "milestone_index": milestone_number,
-                    "milestone_name": milestone_path.stem,
-                    "container": container_name,
-                    "model": model,
-                    "phase1_model": resolve_phase1_model(
-                        milestone_number, phase1_model, phase1_model_map, model
-                    ),
-                    "effort": effort,
-                    "phase1_effort": resolve_phase1_effort(phase1_effort, effort),
-                },
-            )
-
-            started_at = time.monotonic()
-            detail: dict = {}
-            status = await _run_milestone(
-                milestone_number,
-                milestone_path,
-                thread_uuid,
-                project_path,
-                model,
-                phase1_model,
-                phase1_model_map,
-                container_name,
-                timeout,
-                logger,
-                detail,
-                effort=effort,
-                phase1_effort=phase1_effort,
-            )
-            duration_seconds = round(time.monotonic() - started_at, 2)
-
-            # `phase`, `returncode` and the like come only from `detail`.
-            await observability.log_event(
-                project_path=str(project_path),
-                thread_id=thread_uuid,
-                event_type=observability.MILESTONE_END,
-                payload={
-                    "milestone_index": milestone_number,
-                    "milestone_name": milestone_path.stem,
-                    "status": status.value,
-                    "duration_seconds": duration_seconds,
-                    **detail,
-                },
-            )
-
-            if status == MilestoneStatus.PAUSED_USAGE_LIMIT:
-                thread.status = MilestoneStatus.PAUSED_USAGE_LIMIT.value
-                await repo.update(thread)
-                return 2
-            if status in (
-                MilestoneStatus.PHASE1_FAILED,
-                MilestoneStatus.PHASE2_FAILED,
-                MilestoneStatus.TIMEOUT,
-            ):
-                thread.status = status.value
-                await repo.update(thread)
-                return 1
-
-            # The cursor is written before the amend, so each commit carries its own.
-            state = _read_state(project_path)
-            state["last_processed_milestone"] = milestone_number
-            _write_state(project_path, state)
-
-            try:
-                rc = await _run_git_amend(project_path, logger)
-                if rc != 0:
-                    logger.warning(
-                        f"commit amendment for milestone {milestone_number} exited {rc} "
-                        "\N{EM DASH} continuing"
-                    )
-            except Exception as exc:
+        repo = persistence.ThreadRepository(db_path=str(db_path.absolute()))
+        try:
+            thread = await repo.read(thread_uuid)
+            if thread is None:
                 logger.warning(
-                    f"commit amendment for milestone {milestone_number} raised {exc!r} "
-                    "\N{EM DASH} continuing"
+                    f"thread {thread_uuid} not found in {db_path} \N{EM DASH} "
+                    "seeding a new row (no Plan CLI seed for this UUID)"
                 )
+                thread = await repo.create(uuid=thread_uuid)
 
-            thread.status = MilestoneStatus.COMPLETE.value
-            await repo.update(thread)
-
-            if detail.get("operator_review") is not None:
+            # Before discovery, so a review of the last milestone is cleared too.
+            if (
+                (entry := _read_operator_review(project_path)) is not None
+                and (cursor := _read_cursor(project_path)) is not None
+                and entry["milestone"] <= cursor
+            ):
+                logger.info(
+                    "Resuming past operator review requested at milestone "
+                    f"{entry['milestone']}"
+                )
                 state = _read_state(project_path)
-                state["operator_review"] = {
-                    "milestone": milestone_number,
-                    "summary": detail["operator_review"],
-                }
+                del state[_REVIEW_KEY]
                 _write_state(project_path, state)
-                logger.error(
-                    f"===== FOREMAN PAUSED (operator review) \N{EM DASH} milestone "
-                    f"{milestone_number} ===== {detail['operator_review']}. Milestone "
-                    f"{milestone_number} is committed and the cursor advanced; read "
-                    ".ai/RETROSPECTIVE.md \N{SECTION SIGN} \"Operator Review Requested\" "
-                    f"for milestone {milestone_number}, act, and re-run the Foreman to "
-                    f"resume from milestone {milestone_number + 1}. ======"
-                )
-                return 2
 
-        return 0
+            milestones = discover_milestones(milestones_dir, project_path=project_path)
+            if not milestones:
+                print("No unprocessed milestones found. Exiting.", flush=True)
+                return 0
+
+            for milestone_number, milestone_path in milestones:
+                await observability.log_event(
+                    project_path=str(project_path),
+                    thread_id=thread_uuid,
+                    event_type=observability.MILESTONE_START,
+                    payload={
+                        "milestone_index": milestone_number,
+                        "milestone_name": milestone_path.stem,
+                        "container": container_name,
+                        "model": model,
+                        "phase1_model": resolve_phase1_model(
+                            milestone_number, phase1_model, phase1_model_map, model
+                        ),
+                        "effort": effort,
+                        "phase1_effort": resolve_phase1_effort(phase1_effort, effort),
+                    },
+                )
+
+                started_at = time.monotonic()
+                detail: dict = {}
+                status = await _run_milestone(
+                    milestone_number,
+                    milestone_path,
+                    thread_uuid,
+                    project_path,
+                    model,
+                    phase1_model,
+                    phase1_model_map,
+                    container_name,
+                    timeout,
+                    logger,
+                    detail,
+                    effort=effort,
+                    phase1_effort=phase1_effort,
+                )
+                duration_seconds = round(time.monotonic() - started_at, 2)
+
+                await observability.log_event(
+                    project_path=str(project_path),
+                    thread_id=thread_uuid,
+                    event_type=observability.MILESTONE_END,
+                    payload={
+                        "milestone_index": milestone_number,
+                        "milestone_name": milestone_path.stem,
+                        "status": status.value,
+                        "duration_seconds": duration_seconds,
+                        **detail,
+                    },
+                )
+
+                if status != MilestoneStatus.COMPLETE:
+                    thread.status = status.value
+                    await repo.update(thread)
+                    # A usage-limit pause is resumable, so it is not a failure.
+                    if status == MilestoneStatus.PAUSED_USAGE_LIMIT:
+                        return 2
+                    return 1
+
+                # The cursor is written before the amend, so that the milestone's
+                # commit carries it.
+                state = _read_state(project_path)
+                state[_CURSOR_KEY] = milestone_number
+                _write_state(project_path, state)
+
+                try:
+                    returncode = await _run_git_amend(project_path, logger)
+                    if returncode != 0:
+                        logger.warning(
+                            f"commit amendment for milestone {milestone_number} "
+                            f"exited {returncode} \N{EM DASH} continuing"
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        f"commit amendment for milestone {milestone_number} "
+                        f"raised {exc!r} \N{EM DASH} continuing"
+                    )
+
+                thread.status = MilestoneStatus.COMPLETE.value
+                await repo.update(thread)
+
+                summary = detail.get("operator_review")
+                if summary is not None:
+                    state = _read_state(project_path)
+                    state[_REVIEW_KEY] = {
+                        "milestone": milestone_number,
+                        "summary": summary,
+                    }
+                    _write_state(project_path, state)
+                    logger.error(
+                        "===== FOREMAN PAUSED (operator review) \N{EM DASH} "
+                        f"milestone {milestone_number} ===== {summary}. "
+                        f"Milestone {milestone_number} is committed and the cursor "
+                        "advanced; read .ai/RETROSPECTIVE.md \N{SECTION SIGN} "
+                        '"Operator Review Requested" for milestone '
+                        f"{milestone_number}, act, and re-run the Foreman to resume "
+                        f"from milestone {milestone_number + 1}. ======"
+                    )
+                    return 2
+
+            return 0
+        finally:
+            await repo.close()
     finally:
-        await repo.close()
+        os.close(lock)

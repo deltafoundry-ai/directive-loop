@@ -1,9 +1,8 @@
-"""Scaffold template verification and bootstrap engine tests."""
+"""Tests for the scaffold template and ``app.orchestrator.bootstrap``."""
 
 import ast
 import asyncio
 import configparser
-import contextlib
 import json
 import logging
 import os
@@ -11,10 +10,13 @@ import posixpath
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import time
 import tomllib
+import types
 from pathlib import Path, PurePosixPath
+from unittest.mock import AsyncMock, call
 
 import pytest
 import yaml
@@ -23,14 +25,30 @@ import app.orchestrator.bootstrap as bootstrap
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEMPLATE = REPO_ROOT / "scaffold" / "epoch-framework"
-PLACEHOLDER = "{{PROJECT_NAME}}"
-PERSONA_SENTENCE = "You are the **Claude Coding Agent**"
+BOOTSTRAP_SOURCE = (
+    REPO_ROOT / "modules" / "orchestrator" / "src" / "app" / "orchestrator" / "bootstrap.py"
+)
 LOGGER_NAME = "app.orchestrator.bootstrap"
+PERSONA = "CLAUDE_CODING_AGENT.md"
+HOOK_NAMES = ("settings.json", "log_event.py", "fence.py")
+SOCKET_MOUNT = "/var/run/docker.sock:/var/run/docker.sock"
 
-GOOD_COMPOSE = 'name: "{{PROJECT_NAME}}"\n\nservices:\n  delta:\n    image: x\n'
-NO_DELTA_COMPOSE = 'name: "{{PROJECT_NAME}}"\n\nservices:\n  other:\n    image: x\n'
+VALID_COMPOSE = 'name: "{{PROJECT_NAME}}"\n\nservices:\n  delta:\n    image: x\n'
+FRAMEWORK_SETTINGS = {
+    "hooks": {
+        "PreToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": [
+                    {"type": "command", "command": "python3 log_event.py"},
+                    {"type": "command", "command": "python3 guard_shell.py"},
+                ],
+            }
+        ]
+    }
+}
 
-TEMPLATE_FILES = [
+REQUIRED_TEMPLATE_FILES = (
     "docker-compose.yml",
     "Dockerfile",
     "pyproject.toml",
@@ -56,17 +74,10 @@ TEMPLATE_FILES = [
     "scripts/verify.py",
     "modules/orchestrator/scripts/__init__.py",
     "modules/orchestrator/scripts/__main__.py",
-]
-
-PYPROJECTS = [
-    "pyproject.toml",
-    "modules/core/pyproject.toml",
-    "modules/orchestrator/pyproject.toml",
-]
+)
 
 
-def _write(root: Path, relative: str, content: str | bytes) -> Path:
-    path = root / relative
+def write(path: Path, content: str | bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(content, str):
         content = content.encode("utf-8")
@@ -74,26 +85,34 @@ def _write(root: Path, relative: str, content: str | bytes) -> Path:
     return path
 
 
-def _snapshot(root: Path) -> dict[str, bytes | None]:
+def snapshot(root: Path) -> dict[str, bytes | None]:
     return {
         path.relative_to(root).as_posix(): path.read_bytes() if path.is_file() else None
         for path in root.rglob("*")
     }
 
 
-def _use_shipped_template(framework_root: Path) -> Path:
-    destination = framework_root / "scaffold" / "epoch-framework"
-    shutil.rmtree(destination)
-    shutil.copytree(TEMPLATE, destination, ignore=shutil.ignore_patterns("__pycache__"))
-    return destination
+def bootstrap_records(caplog) -> list[logging.LogRecord]:
+    """Return the INFO-and-above records of the module and of the root logger."""
+    return [
+        record
+        for record in caplog.records
+        if record.name in (LOGGER_NAME, "root") and record.levelno >= logging.INFO
+    ]
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def framework_root(tmp_path, monkeypatch) -> Path:
-    """A throwaway framework root, so that no test writes under the real one."""
+    """A temporary framework root that ``init_project`` resolves to."""
     root = tmp_path / "framework"
-    _write(root, "scaffold/epoch-framework/docker-compose.yml", GOOD_COMPOSE)
-    _write(root, "blueprints/personas/CLAUDE_CODING_AGENT.md", PERSONA_SENTENCE + "\n")
+    template = root / "scaffold" / "epoch-framework"
+    write(template / "docker-compose.yml", VALID_COMPOSE)
+    write(template / "README.md", "# {{PROJECT_NAME}}\n")
+    write(template / "CLAUDE.md", "template general file\n")
+    write(template / ".claude" / "settings.json", json.dumps(FRAMEWORK_SETTINGS))
+    for hook in ("log_event.py", "fence.py", "guard_shell.py"):
+        write(template / ".claude" / hook, f"# factory {hook}\n")
+    write(root / "blueprints" / "personas" / PERSONA, "framework persona\n")
     monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(root))
     return root
 
@@ -103,142 +122,178 @@ def template_dir(framework_root) -> Path:
     return framework_root / "scaffold" / "epoch-framework"
 
 
+class GitRecorder:
+    """Stands in for the subprocess calls and records each of them."""
+
+    def __init__(self):
+        self.calls: list[tuple[tuple, dict]] = []
+        self.returncode = 0
+        self.stderr = b""
+
+    @property
+    def argv(self) -> list[tuple]:
+        return [args for args, _ in self.calls]
+
+    async def exec(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+
+        async def communicate():
+            return b"", self.stderr
+
+        return types.SimpleNamespace(
+            returncode=self.returncode, communicate=communicate
+        )
+
+    def other(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        raise AssertionError(f"unexpected subprocess call: {args}")
+
+
 @pytest.fixture
-def subprocess_calls(monkeypatch) -> list[tuple[tuple, dict]]:
-    calls = []
-    real_exec = asyncio.create_subprocess_exec
-
-    async def spy(*argv, **kwargs):
-        calls.append((argv, kwargs))
-        return await real_exec(*argv, **kwargs)
-
-    monkeypatch.setattr(bootstrap.asyncio, "create_subprocess_exec", spy)
-    return calls
+def git(monkeypatch) -> GitRecorder:
+    recorder = GitRecorder()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder.exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", recorder.other)
+    monkeypatch.setattr(subprocess, "Popen", recorder.other)
+    return recorder
 
 
-# --- Scaffold template verification -----------------------------------------
+# ---------------------------------------------------------------------------
+# Scaffold template verification
+# ---------------------------------------------------------------------------
 
 
-def _compose() -> dict:
-    return yaml.safe_load((TEMPLATE / "docker-compose.yml").read_text("utf-8"))
+def compose_text() -> str:
+    return (TEMPLATE / "docker-compose.yml").read_text(encoding="utf-8")
 
 
-def _delta() -> dict:
-    return _compose()["services"]["delta"]
+def compose_config() -> dict:
+    return yaml.safe_load(compose_text())
 
 
-def _ini(path: Path) -> configparser.SectionProxy:
-    parser = configparser.ConfigParser(interpolation=None)
-    parser.read_string(path.read_text("utf-8"))
-    return parser["pytest"]
+def delta_service() -> dict:
+    return compose_config()["services"]["delta"]
 
 
-def _toml(relative: str) -> dict:
-    return tomllib.loads((TEMPLATE / relative).read_text("utf-8"))
+def host_mount(relative: str, suffix: str = "") -> str:
+    return f"${{HOST_PROJECT_ROOT}}/{relative}:/app/{relative}{suffix}"
 
 
-def _code_lines(relative: str) -> list[str]:
-    lines = (TEMPLATE / relative).read_text("utf-8").splitlines()
-    return [line for line in lines if not line.lstrip().startswith("#")]
-
-
-def _forbidden_copy_lines(lines: list[str]) -> list[str]:
-    """COPY/ADD instructions naming `blueprints` or a `data/` path as a source."""
-    joined = re.sub(r"\\\n", " ", "\n".join(lines)).split("\n")
-    found = []
-    for line in joined:
-        parts = line.split(maxsplit=1)
-        if len(parts) < 2 or parts[0].upper() not in ("COPY", "ADD"):
+def dockerfile_instructions(lines: list[str]) -> list[str]:
+    """Join continuation lines and drop comments and blanks."""
+    instructions, pending = [], ""
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        arguments = parts[1].split()
-        while arguments and arguments[0].startswith("--"):
-            arguments.pop(0)
-        rest = " ".join(arguments)
-        if rest.startswith("["):
-            arguments = json.loads(rest)
-        for source in arguments[:-1]:
-            names = [p for p in PurePosixPath(source).parts if p != "/"]
-            if names and (names[0] == "data" or "blueprints" in names):
-                found.append(line)
+        if stripped.endswith("\\"):
+            pending += stripped[:-1] + " "
+            continue
+        instructions.append(pending + stripped)
+        pending = ""
+    return instructions
+
+
+def forbidden_copies(lines: list[str]) -> list[str]:
+    """Return each COPY or ADD naming ``blueprints`` or ``data`` as a source."""
+    hits = []
+    for instruction in dockerfile_instructions(lines):
+        keyword, _, rest = instruction.partition(" ")
+        if keyword.upper() not in ("COPY", "ADD"):
+            continue
+        words = rest.split()
+        while words and words[0].startswith("--"):
+            words.pop(0)
+        if words and words[0].startswith("["):
+            words = json.loads(" ".join(words))
+        for source in words[:-1]:
+            parts = PurePosixPath(posixpath.normpath(source).lstrip("/")).parts
+            if parts and parts[0] in ("blueprints", "data"):
+                hits.append(instruction)
                 break
-    return found
+    return hits
 
 
-@pytest.mark.parametrize("relative", TEMPLATE_FILES)
+def gitignore_entries() -> list[str]:
+    lines = (TEMPLATE / ".gitignore").read_text(encoding="utf-8").splitlines()
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+@pytest.mark.parametrize("relative", REQUIRED_TEMPLATE_FILES)
 def test_required_template_file_exists(relative):
-    assert len(TEMPLATE_FILES) == 25
     assert (TEMPLATE / relative).is_file()
 
 
+def test_required_template_inventory_has_25_rows():
+    assert len(set(REQUIRED_TEMPLATE_FILES)) == 25
+
+
 def test_b01_project_name_only_in_name_field_service_is_delta():
-    text = (TEMPLATE / "docker-compose.yml").read_text("utf-8")
-
-    assert text.count(PLACEHOLDER) == 1
-    [line] = [line for line in text.splitlines() if PLACEHOLDER in line]
-    assert line.startswith("name:")
-    assert _compose()["name"] == PLACEHOLDER
-    assert set(_compose()["services"]) == {"delta"}
+    text = compose_text()
+    holding = [line for line in text.splitlines() if "{{PROJECT_NAME}}" in line]
+    assert text.count("{{PROJECT_NAME}}") == 1
+    assert holding[0].startswith("name:")
+    assert list(compose_config()["services"]) == ["delta"]
 
 
-def test_template_compose_has_no_container_name():
-    assert "container_name" not in _delta()
+def test_b02_host_mounts_use_host_project_root():
+    sources = [
+        volume.split(":")[0]
+        for volume in delta_service()["volumes"]
+        if volume != SOCKET_MOUNT
+    ]
+    assert sources
+    assert all(source.startswith("${HOST_PROJECT_ROOT}/") for source in sources)
+    assert "{{PROJECT_ROOT}}" not in compose_text()
 
 
-def test_template_compose_binds_all_canonical_mounts():
-    canonical = {
-        "${HOST_PROJECT_ROOT}/modules:/app/modules",
-        "${HOST_PROJECT_ROOT}/pytest.ini:/app/pytest.ini",
-        "${HOST_PROJECT_ROOT}/CLAUDE.md:/app/CLAUDE.md:ro",
-        "${HOST_PROJECT_ROOT}/.ai:/app/.ai",
-        "${HOST_PROJECT_ROOT}/blueprints:/app/blueprints",
-        "${HOST_PROJECT_ROOT}/scaffold:/app/scaffold",
-        "${HOST_PROJECT_ROOT}/data:/app/data",
-    }
-
-    assert canonical <= set(_delta()["volumes"])
+def test_b03_no_container_name():
+    for service in compose_config()["services"].values():
+        assert "container_name" not in service
 
 
-def test_template_compose_mounts_docker_socket_and_no_other_outside_root():
-    socket_mount = "/var/run/docker.sock:/var/run/docker.sock"
-    volumes = _delta()["volumes"]
-
-    assert socket_mount in volumes
-    for volume in volumes:
-        if volume != socket_mount:
-            assert volume.startswith("${HOST_PROJECT_ROOT}/"), volume
-    assert "{{PROJECT_ROOT}}" not in (TEMPLATE / "docker-compose.yml").read_text("utf-8")
-
-
-def test_template_compose_loads_env_file():
-    assert ".env" in _delta()["env_file"]
-
-
-def test_template_compose_attaches_delta_to_bridge_network():
-    assert _compose()["networks"]["delta_network"]["driver"] == "bridge"
-    assert "delta_network" in _delta()["networks"]
+def test_b04_all_seven_project_mounts():
+    volumes = delta_service()["volumes"]
+    expected = [
+        host_mount("modules"),
+        host_mount("pytest.ini"),
+        host_mount("CLAUDE.md", ":ro"),
+        host_mount(".ai"),
+        host_mount("blueprints"),
+        host_mount("scaffold"),
+        host_mount("data"),
+    ]
+    assert set(expected) <= set(volumes)
+    assert not [volume for volume in volumes if volume.startswith("./")]
 
 
-def test_template_compose_environment():
-    assert {
-        "PYTHONPATH=/app/modules/core/src:/app/modules/orchestrator/src"
-        ":/app/modules/orchestrator",
-        "DELTA_BLUEPRINTS_DIR=/app/blueprints",
-        "PYTHONUNBUFFERED=1",
-    } <= set(_delta()["environment"])
+def test_b05_env_file():
+    assert ".env" in delta_service()["env_file"]
 
 
-def test_template_compose_command():
-    assert _delta()["command"] == "tail -f /dev/null"
+def test_b06_ai_mount():
+    volumes = delta_service()["volumes"]
+    assert "${HOST_PROJECT_ROOT}/.ai:/app/.ai" in volumes
+    assert "./.ai:/app/.ai" not in volumes
 
 
-def test_template_compose_init():
-    assert _delta()["init"] is True
+def test_b07_blueprints_scaffold_and_data_mounts():
+    volumes = delta_service()["volumes"]
+    assert "${HOST_PROJECT_ROOT}/blueprints:/app/blueprints" in volumes
+    assert "${HOST_PROJECT_ROOT}/scaffold:/app/scaffold" in volumes
+    assert "${HOST_PROJECT_ROOT}/data:/app/data" in volumes
 
 
-def test_template_dockerfile_never_copies_blueprints_or_data():
-    lines = (TEMPLATE / "Dockerfile").read_text("utf-8").splitlines()
+def test_b08_modules_pytest_ini_and_claude_md_mounts():
+    volumes = delta_service()["volumes"]
+    assert "${HOST_PROJECT_ROOT}/modules:/app/modules" in volumes
+    assert "${HOST_PROJECT_ROOT}/pytest.ini:/app/pytest.ini" in volumes
+    assert "${HOST_PROJECT_ROOT}/CLAUDE.md:/app/CLAUDE.md:ro" in volumes
 
-    assert _forbidden_copy_lines(lines) == []
+
+def test_b09_dockerfile_copies_no_blueprints_or_data():
+    lines = (TEMPLATE / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    assert forbidden_copies(lines) == []
 
 
 @pytest.mark.parametrize(
@@ -249,214 +304,199 @@ def test_template_dockerfile_never_copies_blueprints_or_data():
         "COPY ./data/ /app/data",
     ],
 )
-def test_forbidden_copy_check_reports_exactly_the_decoy(decoy):
-    lines = (TEMPLATE / "Dockerfile").read_text("utf-8").splitlines()
+def test_b09_copy_check_reports_exactly_the_decoy(decoy):
+    lines = (TEMPLATE / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    assert forbidden_copies([*lines, decoy]) == [decoy]
 
-    assert _forbidden_copy_lines([*lines, decoy]) == [decoy]
 
-
-def test_template_dockerfile_workdir_is_app_at_every_modules_copy():
-    workdir = "/"
-    seen = []
-    for line in (TEMPLATE / "Dockerfile").read_text("utf-8").splitlines():
+def test_b10_workdir_is_app_at_each_modules_copy():
+    workdir, at_copies = "/", []
+    lines = (TEMPLATE / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    for line in lines:
         if line.startswith("WORKDIR "):
             workdir = posixpath.join(workdir, line.split()[1])
         elif line.startswith("COPY modules/"):
-            seen.append(workdir)
-
-    assert seen == ["/app", "/app", "/app"]
-
-
-def test_template_pytest_ini_settings():
-    section = _ini(TEMPLATE / "pytest.ini")
-
-    assert section["asyncio_mode"] == "auto"
-    assert section["asyncio_default_fixture_loop_scope"] == "function"
-    assert section["filterwarnings"] == "error"
+            at_copies.append(workdir)
+    assert at_copies == ["/app", "/app", "/app"]
 
 
-def test_template_root_pyproject_tables():
-    data = _toml("pyproject.toml")
+def test_b11_delta_network_bridge():
+    assert compose_config()["networks"]["delta_network"]["driver"] == "bridge"
+    assert "delta_network" in delta_service()["networks"]
 
-    assert isinstance(data["project"], dict)
-    assert data["tool"]["poetry"]["packages"]
-    assert data["tool"]["poetry"]["group"]["dev"]["dependencies"]
+
+def test_b12_docker_socket_mount():
+    assert SOCKET_MOUNT in delta_service()["volumes"]
+
+
+def test_b13_environment_entries():
+    environment = delta_service()["environment"]
+    if isinstance(environment, list):
+        environment = dict(entry.split("=", 1) for entry in environment)
+    assert environment["PYTHONPATH"] == (
+        "/app/modules/core/src:/app/modules/orchestrator/src:/app/modules/orchestrator"
+    )
+    assert environment["DELTA_BLUEPRINTS_DIR"] == "/app/blueprints"
+    assert str(environment["PYTHONUNBUFFERED"]) == "1"
+
+
+def test_b14_command():
+    assert delta_service()["command"] == "tail -f /dev/null"
+
+
+def test_b15_pytest_ini_settings():
+    parser = configparser.ConfigParser()
+    parser.read_string((TEMPLATE / "pytest.ini").read_text(encoding="utf-8"))
+    assert parser["pytest"]["asyncio_mode"] == "auto"
+    assert parser["pytest"]["asyncio_default_fixture_loop_scope"] == "function"
+    assert parser["pytest"]["filterwarnings"] == "error"
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "pyproject.toml",
+        "modules/core/pyproject.toml",
+        "modules/orchestrator/pyproject.toml",
+    ],
+)
+def test_b15_pytest_asyncio_floor(relative):
+    config = tomllib.loads((TEMPLATE / relative).read_text(encoding="utf-8"))
+    spec = config["tool"]["poetry"]["group"]["dev"]["dependencies"]["pytest-asyncio"]
+    major, minor = re.search(r"(\d+)(?:\.(\d+))?", spec).groups()
+    assert (int(major), int(minor or 0)) >= (0, 24)
 
 
 @pytest.mark.parametrize("module", ["core", "orchestrator"])
-def test_template_module_pyproject_packages(module):
-    data = _toml(f"modules/{module}/pyproject.toml")
+def test_b17_module_pyproject_packages(module):
+    path = TEMPLATE / "modules" / module / "pyproject.toml"
+    config = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert {"include": "app", "from": "src"} in config["tool"]["poetry"]["packages"]
 
-    assert data["tool"]["poetry"]["packages"] == [{"include": "app", "from": "src"}]
+
+def test_b18_claude_directory_and_hook_registration():
+    for name in ("settings.json", "log_event.py", "guard_shell.py", "fence.py"):
+        assert (TEMPLATE / ".claude" / name).is_file()
+
+    settings = json.loads(
+        (TEMPLATE / ".claude" / "settings.json").read_text(encoding="utf-8")
+    )
+    tools_by_script: dict[str, set[str]] = {"guard_shell.py": set(), "fence.py": set()}
+    for entry in settings["hooks"]["PreToolUse"]:
+        for hook in entry["hooks"]:
+            for script, tools in tools_by_script.items():
+                if script in hook["command"]:
+                    tools.update(entry["matcher"].split("|"))
+    assert "Bash" in tools_by_script["guard_shell.py"]
+    assert {
+        "Bash",
+        "Read",
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+        "Glob",
+        "Grep",
+    } <= tools_by_script["fence.py"]
 
 
-@pytest.mark.parametrize("relative", PYPROJECTS)
-def test_template_pytest_asyncio_floor(relative):
-    spec = _toml(relative)["tool"]["poetry"]["group"]["dev"]["dependencies"][
-        "pytest-asyncio"
-    ]
-    major, minor = re.search(r"(\d+)\.(\d+)", spec).groups()
-
-    assert (int(major), int(minor)) >= (0, 24)
+def test_b19_init_true():
+    assert delta_service()["init"] is True
 
 
 @pytest.mark.parametrize("module", ["core", "orchestrator"])
 def test_template_module_lock_equals_framework_lock(module):
-    relative = f"modules/{module}/poetry.lock"
-
+    relative = Path("modules") / module / "poetry.lock"
     assert (TEMPLATE / relative).read_bytes() == (REPO_ROOT / relative).read_bytes()
 
 
-def test_template_gitignore_keeps_locks_and_ignores_env():
-    lines = _code_lines(".gitignore")
-
-    assert not [line for line in lines if "poetry.lock" in line]
-    assert ".env" in lines
+def test_template_gitignore_keeps_locks():
+    assert not [line for line in gitignore_entries() if "poetry.lock" in line]
 
 
-def test_template_claude_directory():
-    for name in ("settings.json", "log_event.py", "guard_shell.py", "fence.py"):
-        assert (TEMPLATE / ".claude" / name).is_file(), name
+def test_template_gitignore_ignores_env():
+    assert ".env" in gitignore_entries()
 
 
-# --- Namespace packages and root test configuration -------------------------
+def test_template_root_pyproject_is_pep621():
+    config = tomllib.loads((TEMPLATE / "pyproject.toml").read_text(encoding="utf-8"))
+    assert isinstance(config["project"], dict)
+    assert "packages" in config["tool"]["poetry"]
+
+
+# ---------------------------------------------------------------------------
+# Namespace packages and root pytest configuration
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "path",
+    "relative",
     [
-        REPO_ROOT / "modules/core/src/app/__init__.py",
-        REPO_ROOT / "modules/orchestrator/src/app/__init__.py",
-        TEMPLATE / "modules/core/src/app/__init__.py",
-        TEMPLATE / "modules/orchestrator/src/app/__init__.py",
+        "modules/core/src/app/__init__.py",
+        "modules/orchestrator/src/app/__init__.py",
+        "scaffold/epoch-framework/modules/core/src/app/__init__.py",
+        "scaffold/epoch-framework/modules/orchestrator/src/app/__init__.py",
     ],
-    ids=["core", "orchestrator", "template-core", "template-orchestrator"],
 )
-def test_namespace_init_extends_path(path):
-    body = [ast.dump(node) for node in ast.parse(path.read_text("utf-8")).body]
-
-    for statement in (
-        "from pkgutil import extend_path",
-        "__path__ = extend_path(__path__, __name__)",
-    ):
-        assert ast.dump(ast.parse(statement).body[0]) in body
+def test_namespace_init_extends_path(relative):
+    expected = ast.parse(
+        "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)"
+    ).body
+    source = (REPO_ROOT / relative).read_text(encoding="utf-8")
+    body = [ast.dump(node) for node in ast.parse(source).body]
+    for node in expected:
+        assert ast.dump(node) in body
 
 
 def test_root_pytest_ini_pythonpath():
-    assert _ini(REPO_ROOT / "pytest.ini")["pythonpath"] == (
-        "modules/core/src modules/orchestrator/src modules/orchestrator"
-    )
+    lines = (REPO_ROOT / "pytest.ini").read_text(encoding="utf-8").splitlines()
+    assert [line for line in lines if line.startswith("pythonpath")] == [
+        "pythonpath = modules/core/src modules/orchestrator/src modules/orchestrator"
+    ]
 
 
-# --- AST guards -------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 
-def _bootstrap_tree() -> ast.Module:
-    return ast.parse(Path(bootstrap.__file__).read_text("utf-8"))
-
-
-def _top_level_imports() -> list[str]:
-    names = []
-    for node in _bootstrap_tree().body:
-        if isinstance(node, ast.Import):
-            names += [alias.name.split(".")[0] for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            names.append((node.module or "").split(".")[0])
-    return names
-
-
-class TestNoModuleLevelYaml:
-    def test_no_module_level_yaml_import(self):
-        assert "yaml" not in _top_level_imports()
-
-    def test_module_level_imports_are_standard_library(self):
-        assert set(_top_level_imports()) <= sys.stdlib_module_names
-
-    async def test_copytree_oserror_propagates_unwrapped(self, monkeypatch):
-        failure = OSError("disk full")
-
-        def explode(*args, **kwargs):
-            raise failure
-
-        monkeypatch.setattr(bootstrap.shutil, "copytree", explode)
-
-        with pytest.raises(OSError) as raised:
-            await bootstrap.init_project("proj")
-
-        assert raised.value is failure
-
-
-class TestContainerDetection:
-    def test_single_module_level_definition(self):
-        tree = _bootstrap_tree()
-        definitions = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == "_is_running_in_container"
-        ]
-
-        assert len(definitions) == 1
-        assert definitions[0] in tree.body
-
-    @pytest.mark.parametrize("present", [True, False])
-    def test_probes_dockerenv(self, monkeypatch, present):
-        probed = []
-
-        def fake_exists(self, *args, **kwargs):
-            probed.append(str(self))
-            return present
-
-        monkeypatch.setattr(Path, "exists", fake_exists)
-        result = bootstrap._is_running_in_container()
-        monkeypatch.undo()
-
-        assert result is present
-        assert probed == ["/.dockerenv"]
-
-
-# --- _framework_root() ------------------------------------------------------
-
-
-def _fake_app(monkeypatch, *, present: bool) -> None:
+def patch_exists(monkeypatch, path: str, value: bool) -> None:
+    """Make ``Path.exists`` answer ``value`` for ``path`` only."""
     real_exists = Path.exists
 
-    def fake_exists(self, *args, **kwargs):
-        if str(self) == "/app":
-            return present
-        return real_exists(self, *args, **kwargs)
+    def exists(self, **kwargs):
+        if str(self) == path:
+            return value
+        return real_exists(self, **kwargs)
 
-    monkeypatch.setattr(Path, "exists", fake_exists)
+    monkeypatch.setattr(Path, "exists", exists)
 
 
 class TestFrameworkRoot:
     def test_env_var_wins(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(tmp_path / "custom"))
-
-        assert bootstrap._framework_root() == tmp_path / "custom"
+        monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(tmp_path))
+        patch_exists(monkeypatch, "/app", True)
+        assert bootstrap._framework_root() == tmp_path
 
     def test_app_used_when_env_unset_and_app_exists(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("DELTA_FRAMEWORK_ROOT")
+        monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
         monkeypatch.chdir(tmp_path)
-        _fake_app(monkeypatch, present=True)
-
+        patch_exists(monkeypatch, "/app", True)
         assert bootstrap._framework_root() == Path("/app")
 
     def test_cwd_fallback_when_env_unset_and_app_absent(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("DELTA_FRAMEWORK_ROOT")
+        monkeypatch.delenv("DELTA_FRAMEWORK_ROOT", raising=False)
         monkeypatch.chdir(tmp_path)
-        _fake_app(monkeypatch, present=False)
-
-        assert bootstrap._framework_root() == tmp_path.resolve()
+        patch_exists(monkeypatch, "/app", False)
+        assert bootstrap._framework_root() == tmp_path
 
     def test_empty_env_var_falls_through(self, tmp_path, monkeypatch):
         monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", "")
         monkeypatch.chdir(tmp_path)
-        _fake_app(monkeypatch, present=True)
-
+        patch_exists(monkeypatch, "/app", True)
         assert bootstrap._framework_root() == Path("/app")
 
-    async def test_init_project_reads_root_through_helper(
+    async def test_init_project_uses_framework_root_only(
         self, framework_root, monkeypatch
     ):
         monkeypatch.delenv("DELTA_FRAMEWORK_ROOT")
@@ -468,72 +508,102 @@ class TestFrameworkRoot:
         assert result.is_dir()
 
 
-# --- Phase 1: validation ----------------------------------------------------
+@pytest.mark.parametrize("present", [True, False])
+def test_is_running_in_container_probes_dockerenv(monkeypatch, present):
+    monkeypatch.setenv("DOCKER_HOST", "tcp://decoy")
+    monkeypatch.setenv("RUNNING_IN_DOCKER", "0" if present else "1")
+    patch_exists(monkeypatch, "/.dockerenv", present)
+    assert bootstrap._is_running_in_container() is present
+
+
+async def test_return_value_is_not_resolved(framework_root, tmp_path, monkeypatch):
+    link = tmp_path / "link"
+    link.symlink_to(framework_root, target_is_directory=True)
+    monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(link))
+
+    result = await bootstrap.init_project("proj")
+
+    assert result == link / "data" / "proj"
+
+
+# ---------------------------------------------------------------------------
+# Phase 1
+# ---------------------------------------------------------------------------
 
 
 class TestValidation:
     async def test_validation_does_not_parse_yaml(self, framework_root, monkeypatch):
-        class ExplodingYaml:
-            def __getattr__(self, name):
-                raise AssertionError(f"yaml.{name} used during init_project")
+        class ExplodingYaml(types.ModuleType):
+            def __getattr__(self, attribute):
+                raise AssertionError(f"yaml.{attribute} was used")
 
-        with monkeypatch.context() as patched:
-            patched.setitem(sys.modules, "yaml", ExplodingYaml())
-            result = await bootstrap.init_project("proj")
+        monkeypatch.setitem(sys.modules, "yaml", ExplodingYaml("yaml"))
+
+        result = await bootstrap.init_project("proj")
 
         assert result == framework_root / "data" / "proj"
 
     @pytest.mark.parametrize(
         "compose",
         [
-            "services:  # comment\n  delta:\n    image: x\n",
-            "services:\n# comment\n  delta:\n    image: x\n",
-            "services:\n\n  other:\n    image: x\n  delta:\n",
+            VALID_COMPOSE,
+            VALID_COMPOSE.replace("services:\n", "services:  # comment\n"),
+            VALID_COMPOSE.replace("services:\n", "services:\n# comment\n\n"),
         ],
-        ids=["trailing-comment", "column-0-comment", "second-service"],
+        ids=["plain", "trailing-comment", "column-0-comment"],
     )
-    async def test_accepts(self, template_dir, compose):
-        _write(template_dir, "docker-compose.yml", compose)
+    async def test_accepted_compose(self, framework_root, template_dir, git, compose):
+        write(template_dir / "docker-compose.yml", compose)
 
-        assert (await bootstrap.init_project("proj")).is_dir()
+        result = await bootstrap.init_project("proj")
 
-    async def test_accepts_services_with_trailing_comment(self, template_dir):
-        _write(template_dir, "docker-compose.yml", "services:  # comment\n  delta:\n")
+        assert result.is_dir()
 
-        assert (await bootstrap.init_project("proj")).is_dir()
+    async def test_accepts_services_with_trailing_comment(
+        self, framework_root, template_dir, git
+    ):
+        write(
+            template_dir / "docker-compose.yml",
+            'name: "{{PROJECT_NAME}}"\nservices:  # comment\n  delta:\n    image: x\n',
+        )
+
+        result = await bootstrap.init_project("proj")
+
+        assert result == framework_root / "data" / "proj"
 
     @pytest.mark.parametrize(
         "compose",
         [
-            "x:\n  services:\n    delta:\n",
-            "services:\n  delta-db:\n    image: x\n",
-            "services:\n  app:\n    image: x\nnetworks:\n  delta:\n",
+            'name: "{{PROJECT_NAME}}"\n\n  services:\n  delta:\n    image: x\n',
+            VALID_COMPOSE.replace("  delta:\n", "  delta-db:\n"),
+            'name: "{{PROJECT_NAME}}"\nservices:\n  db:\n    image: x\n'
+            "networks:\n  delta:\n    driver: bridge\n",
             'name: "{{PROJECT_NAME}}"\n\nservices:\n  delta:  # c\n    image: x\n',
-            'services:\n  delta:\n    image: "{{PROJECT_NAME}}"\n',
-            NO_DELTA_COMPOSE,
+            VALID_COMPOSE.replace("image: x", 'image: "{{PROJECT_NAME}}"'),
+            'name: "{{PROJECT_NAME}}"\n\nservices:\n  web:\n    image: x\n',
         ],
         ids=[
             "indented-services",
-            "delta-db-only",
+            "delta-db",
             "delta-under-networks",
-            "delta-trailing-comment",
-            "placeholder-off-name-line",
+            "delta-with-comment",
+            "placeholder-outside-name",
             "no-delta",
         ],
     )
-    async def test_rejects_and_creates_nothing(
-        self, framework_root, template_dir, subprocess_calls, compose
+    async def test_rejected_compose_creates_nothing(
+        self, framework_root, template_dir, git, compose
     ):
-        _write(template_dir, "docker-compose.yml", compose)
+        write(template_dir / "docker-compose.yml", compose)
 
         with pytest.raises(bootstrap.BlueprintValidationError):
             await bootstrap.init_project("proj")
 
         assert not (framework_root / "data").exists()
-        assert subprocess_calls == []
+        assert git.calls == []
 
     async def test_missing_compose_without_source_is_rejected(
-        self, framework_root, template_dir
+        self, framework_root, template_dir, git
     ):
         (template_dir / "docker-compose.yml").unlink()
 
@@ -541,362 +611,469 @@ class TestValidation:
             await bootstrap.init_project("proj")
 
         assert not (framework_root / "data").exists()
+        assert git.calls == []
 
-    async def test_shipped_template_bootstraps(self, framework_root):
-        _use_shipped_template(framework_root)
+    async def test_shipped_template_bootstraps(self, framework_root, template_dir):
+        shutil.rmtree(template_dir)
+        shutil.copytree(TEMPLATE, template_dir)
 
-        target = await bootstrap.init_project("proj")
+        result = await bootstrap.init_project("proj")
 
-        compose = (target / "docker-compose.yml").read_text("utf-8")
+        compose = (result / "docker-compose.yml").read_text(encoding="utf-8")
         assert 'name: "proj"' in compose
-        assert PLACEHOLDER not in compose
-        survivors = [
-            path.relative_to(target).as_posix()
-            for path in target.rglob("*")
-            if path.is_file()
-            and path.suffix in {".yml", ".yaml", ".toml", ".md"}
-            and path.relative_to(target).parts[0]
-            not in bootstrap._REPLICATED_ASSET_TREES
-            and PLACEHOLDER.encode() in path.read_bytes()
-        ]
-        assert survivors == []
+        assert "{{PROJECT_NAME}}" not in compose
+        assert (result / ".git").is_dir()
+        for script in ("__init__.py", "__main__.py"):
+            assert (result / "modules" / "orchestrator" / "scripts" / script).is_file()
 
 
-# --- Phase 2 and Phase 5 ----------------------------------------------------
+# ---------------------------------------------------------------------------
+# Phase 2
+# ---------------------------------------------------------------------------
 
 
-class TestPhase2And5:
-    @pytest.mark.parametrize("with_template", [True, False])
-    async def test_existing_directory_is_refused(
-        self, framework_root, template_dir, subprocess_calls, with_template
+class TestNoModuleLevelYaml:
+    @staticmethod
+    def top_level_imports(source: str) -> set[str]:
+        """Return the root package of each top-level import statement."""
+        names = set()
+        for node in ast.parse(source).body:
+            if isinstance(node, ast.Import):
+                names.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                names.add((node.module or "").split(".")[0])
+        return names
+
+    def test_no_module_level_yaml_import(self):
+        source = BOOTSTRAP_SOURCE.read_text(encoding="utf-8")
+        assert "yaml" not in self.top_level_imports(source)
+
+    def test_module_level_imports_are_standard_library(self):
+        source = BOOTSTRAP_SOURCE.read_text(encoding="utf-8")
+        assert self.top_level_imports(source) <= sys.stdlib_module_names
+
+    def test_check_sees_top_level_imports_only(self):
+        assert "yaml" in self.top_level_imports("import yaml\n")
+        assert "yaml" in self.top_level_imports("from yaml import safe_load\n")
+        assert "yaml" not in self.top_level_imports("def f():\n    import yaml\n")
+
+    async def test_copytree_oserror_propagates_unwrapped(
+        self, framework_root, monkeypatch
     ):
-        if not with_template:
-            shutil.rmtree(template_dir)
-        existing = framework_root / "data" / "proj"
-        existing.mkdir(parents=True)
+        failure = OSError("disk full")
 
-        with pytest.raises(bootstrap.BootstrapError) as raised:
+        def fail(*args, **kwargs):
+            raise failure
+
+        monkeypatch.setattr(shutil, "copytree", fail)
+
+        with pytest.raises(OSError) as caught:
             await bootstrap.init_project("proj")
 
-        assert str(raised.value) == f"Project directory already exists: {existing}"
-        assert subprocess_calls == []
-        assert list(existing.iterdir()) == []
+        assert caught.value is failure
+
+
+class TestPhase2:
+    async def test_existing_directory_with_template(self, framework_root, git):
+        (framework_root / "data" / "proj").mkdir(parents=True)
+
+        with pytest.raises(bootstrap.BootstrapError) as caught:
+            await bootstrap.init_project("proj")
+
+        assert str(caught.value) == (
+            f"Project directory already exists: {framework_root / 'data' / 'proj'}"
+        )
+        assert git.calls == []
+
+    async def test_existing_directory_without_template(
+        self, framework_root, template_dir, git
+    ):
+        shutil.rmtree(template_dir)
+        (framework_root / "data" / "proj").mkdir(parents=True)
+
+        with pytest.raises(bootstrap.BootstrapError):
+            await bootstrap.init_project("proj")
+
+        assert git.calls == []
 
     async def test_absent_template_creates_bare_project(
         self, framework_root, template_dir, caplog
     ):
-        shutil.rmtree(template_dir)
         caplog.set_level(logging.INFO)
+        shutil.rmtree(template_dir)
 
-        target = await bootstrap.init_project("proj")
+        result = await bootstrap.init_project("proj")
 
-        assert target.is_dir()
-        assert not (target / "docker-compose.yml").exists()
-        assert (
+        assert result == framework_root / "data" / "proj"
+        assert result.is_dir()
+        assert [record.getMessage() for record in bootstrap_records(caplog)] == [
             f"Template subdirectory absent, creating bare project: {template_dir}"
-            in caplog.messages
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Phase 3
+# ---------------------------------------------------------------------------
+
+
+class TestPhase3:
+    async def test_no_host_path_substitution(
+        self, framework_root, template_dir, monkeypatch
+    ):
+        monkeypatch.setenv("HOST_PROJECT_ROOT", "/decoy/host/root")
+        write(
+            template_dir / "docker-compose.yml",
+            VALID_COMPOSE + "    volumes:\n"
+            "      - ${HOST_PROJECT_ROOT}/modules:/app/modules\n",
         )
 
-    async def test_env_file_is_empty(self, template_dir):
-        _write(template_dir, ".env", "GOOGLE_API_KEY=probe")
+        result = await bootstrap.init_project("proj")
 
-        env_file = (await bootstrap.init_project("proj")) / ".env"
-
-        assert env_file.is_file()
-        assert env_file.stat().st_size == 0
-
-    async def test_orchestrator_scripts_arrive(self, template_dir):
-        for name in ("__init__.py", "__main__.py"):
-            _write(template_dir, f"modules/orchestrator/scripts/{name}", '"""x"""\n')
-
-        target = await bootstrap.init_project("proj")
-
-        for name in ("__init__.py", "__main__.py"):
-            assert (target / "modules/orchestrator/scripts" / name).is_file()
-
-
-# --- Phase 3: identity templating -------------------------------------------
-
-
-class TestPhase3Templating:
-    async def test_replaces_exactly_the_suffix_set(self, template_dir):
-        templated = ["root.yml", "a/b/deep.yaml", "project.toml", "sub/doc.md"]
-        untouched = ["code.py", "notes.txt"]
-        for relative in templated + untouched:
-            _write(template_dir, relative, "x: {{PROJECT_NAME}}\n")
-
-        target = await bootstrap.init_project("proj")
-
-        for relative in templated:
-            assert (target / relative).read_bytes() == b"x: proj\n", relative
-        for relative in untouched:
-            assert (target / relative).read_bytes() == b"x: {{PROJECT_NAME}}\n"
-
-    async def test_preserves_bytes_and_line_endings(self, template_dir):
-        _write(template_dir, "raw.md", b"\xff {{PROJECT_NAME}}\r\n")
-
-        target = await bootstrap.init_project("proj")
-
-        assert (target / "raw.md").read_bytes() == b"\xff proj\r\n"
-
-    async def test_no_host_path_substitution(self, framework_root, monkeypatch):
-        _use_shipped_template(framework_root)
-        monkeypatch.setenv("HOST_PROJECT_ROOT", "/decoy/host/root")
-
-        target = await bootstrap.init_project("proj")
-
-        compose = (target / "docker-compose.yml").read_text("utf-8")
+        compose = (result / "docker-compose.yml").read_text(encoding="utf-8")
         assert "/decoy/host/root" not in compose
         assert "${HOST_PROJECT_ROOT}/modules:/app/modules" in compose
 
-    def test_legacy_root_placeholder_is_gone(self):
-        assert "{{PROJECT_ROOT}}" not in Path(bootstrap.__file__).read_text("utf-8")
+    def test_legacy_project_root_placeholder_is_gone(self):
+        assert "{{PROJECT_ROOT}}" not in BOOTSTRAP_SOURCE.read_text(encoding="utf-8")
+
+    async def test_suffix_set_is_templated_recursively(
+        self, framework_root, template_dir
+    ):
+        templated = ["extra.yml", "a/b/deep.yaml", "c/config.toml", "d/notes.md"]
+        untouched = ["e/code.py", "f/notes.txt"]
+        for relative in templated + untouched:
+            write(template_dir / relative, "{{PROJECT_NAME}}\n")
+
+        result = await bootstrap.init_project("proj")
+
+        for relative in templated:
+            assert (result / relative).read_bytes() == b"proj\n", relative
+        for relative in untouched:
+            assert (result / relative).read_bytes() == b"{{PROJECT_NAME}}\n", relative
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            (b"\xff {{PROJECT_NAME}}\r\n", b"\xff proj\r\n"),
+            (b"{{PROJECT_NAME}} and {{PROJECT_NAME}}\n", b"proj and proj\n"),
+        ],
+    )
+    async def test_bytes_are_replaced(
+        self, framework_root, template_dir, content, expected
+    ):
+        write(template_dir / "notes.md", content)
+
+        result = await bootstrap.init_project("proj")
+
+        assert (result / "notes.md").read_bytes() == expected
 
 
-# --- Phase 4: asset trees ---------------------------------------------------
+# ---------------------------------------------------------------------------
+# Phase 4
+# ---------------------------------------------------------------------------
 
 
 class TestPhase4AssetTrees:
     async def test_unprescribed_subtrees_arrive(self, framework_root):
-        _write(framework_root, "blueprints/nobody-named-this/x.txt", "x")
+        write(framework_root / "blueprints" / "zz_unprescribed" / "a.txt", "seeded")
 
-        target = await bootstrap.init_project("proj")
+        result = await bootstrap.init_project("proj")
 
-        assert (target / "blueprints/nobody-named-this/x.txt").read_text() == "x"
+        arrived = result / "blueprints" / "zz_unprescribed" / "a.txt"
+        assert arrived.read_text(encoding="utf-8") == "seeded"
 
     async def test_every_tree_arrives(self, framework_root):
         for tree in bootstrap._REPLICATED_ASSET_TREES:
-            _write(framework_root, f"{tree}/probe.txt", tree)
+            write(framework_root / tree / "entry.txt", tree)
 
-        target = await bootstrap.init_project("proj")
+        result = await bootstrap.init_project("proj")
 
         for tree in bootstrap._REPLICATED_ASSET_TREES:
-            assert (target / tree / "probe.txt").read_text() == tree
+            assert (result / tree / "entry.txt").read_text(encoding="utf-8") == tree
 
-    async def test_named_paths_arrive(self):
-        target = await bootstrap.init_project("proj")
+    async def test_named_paths_arrive(self, framework_root):
+        result = await bootstrap.init_project("proj")
 
-        assert (target / "scaffold/epoch-framework/docker-compose.yml").is_file()
+        assert (result / "scaffold" / "epoch-framework" / "docker-compose.yml").is_file()
 
     async def test_placeholders_preserved_in_replicated_trees(self, framework_root):
-        _write(framework_root, "scaffold/epoch-framework/README.md", "# " + PLACEHOLDER)
+        for tree in bootstrap._REPLICATED_ASSET_TREES:
+            write(framework_root / tree / "kept.md", "{{PROJECT_NAME}}\n")
 
-        target = await bootstrap.init_project("proj")
+        result = await bootstrap.init_project("proj")
 
-        assert (target / "README.md").read_text() == "# proj"
-        replica = target / "scaffold/epoch-framework/README.md"
-        assert replica.read_text() == "# " + PLACEHOLDER
+        for tree in bootstrap._REPLICATED_ASSET_TREES:
+            assert (result / tree / "kept.md").read_bytes() == b"{{PROJECT_NAME}}\n"
+        compose = result / "scaffold" / "epoch-framework" / "docker-compose.yml"
+        assert compose.read_text(encoding="utf-8") == VALID_COMPOSE
+        for path in result.rglob("*"):
+            if path.relative_to(result).parts[0] in bootstrap._REPLICATED_ASSET_TREES:
+                continue
+            if path.suffix in (".yml", ".yaml", ".toml", ".md"):
+                assert b"{{PROJECT_NAME}}" not in path.read_bytes(), path
 
     async def test_existing_destination_tree_is_replaced(
         self, framework_root, template_dir
     ):
-        _write(template_dir, "blueprints/stale.txt", "stale")
-        _write(framework_root, "blueprints/fresh.txt", "fresh")
+        write(template_dir / "blueprints" / "stale.txt", "stale")
 
-        target = await bootstrap.init_project("proj")
+        result = await bootstrap.init_project("proj")
 
-        assert not (target / "blueprints/stale.txt").exists()
-        assert (target / "blueprints/fresh.txt").read_text() == "fresh"
+        assert not (result / "blueprints" / "stale.txt").exists()
+        persona = result / "blueprints" / "personas" / PERSONA
+        assert persona.read_text(encoding="utf-8") == "framework persona\n"
 
-    async def test_missing_tree_is_skipped(self, framework_root, caplog):
-        shutil.rmtree(framework_root / "blueprints")
+    async def test_absent_tree_is_skipped(self, framework_root, caplog):
         caplog.set_level(logging.INFO)
+        shutil.rmtree(framework_root / "blueprints")
 
-        target = await bootstrap.init_project("proj")
+        result = await bootstrap.init_project("proj")
 
-        assert not (target / "blueprints").exists()
-        assert (target / "scaffold").is_dir()
-        skips = [
-            record.getMessage()
-            for record in caplog.records
-            if record.msg == "Replication source absent, skipping: %s"
-        ]
-        assert skips == [
+        assert not (result / "blueprints").exists()
+        assert (result / "scaffold").is_dir()
+        assert [record.getMessage() for record in bootstrap_records(caplog)] == [
             f"Replication source absent, skipping: {framework_root / 'blueprints'}"
         ]
 
+    def test_engine_personas_cite_no_docs(self):
+        for name in (PERSONA, "LEAD_SYSTEMS_ENGINEER.md"):
+            text = (REPO_ROOT / "blueprints" / "personas" / name).read_text(
+                encoding="utf-8"
+            )
+            assert re.findall(r"docs/[\w./-]*\.md", text) == [], name
+
     async def test_docs_do_not_travel(self, framework_root):
-        _write(framework_root, "docs/guide.md", "guide")
-        _write(framework_root, "README.md", "framework readme")
+        write(framework_root / "docs" / "guide.md", "parent document")
+        write(framework_root / "README.md", "parent readme")
 
-        target = await bootstrap.init_project("proj")
+        result = await bootstrap.init_project("proj")
 
-        assert not (target / "docs").exists()
-        assert not (target / "README.md").exists()
-
-    @pytest.mark.parametrize(
-        "persona", ["CLAUDE_CODING_AGENT.md", "LEAD_SYSTEMS_ENGINEER.md"]
-    )
-    def test_engine_personas_cite_no_docs(self, persona):
-        text = (REPO_ROOT / "blueprints" / "personas" / persona).read_text("utf-8")
-
-        assert re.findall(r"docs/\S*\.md", text) == []
+        assert not (result / "docs").exists()
+        assert (result / "README.md").read_text(encoding="utf-8") == "# proj\n"
 
 
 class TestPhase45Retired:
     async def test_target_claude_md_is_template_copy(self, framework_root):
-        _use_shipped_template(framework_root)
+        result = await bootstrap.init_project("proj")
 
-        target = await bootstrap.init_project("proj")
-
-        claude_md = (target / "CLAUDE.md").read_bytes()
-        persona = target / "blueprints/personas/CLAUDE_CODING_AGENT.md"
-        assert claude_md == (TEMPLATE / "CLAUDE.md").read_bytes()
-        assert claude_md != persona.read_bytes()
+        assert (result / "CLAUDE.md").read_text(encoding="utf-8") == (
+            "template general file\n"
+        )
 
     def test_framework_claude_md_is_general_project_file(self):
-        claude_md = (REPO_ROOT / "CLAUDE.md").read_bytes()
+        root_file = (REPO_ROOT / "CLAUDE.md").read_bytes()
+        assert root_file == (TEMPLATE / "CLAUDE.md").read_bytes()
+        assert b"You are the **Claude Coding Agent**" not in root_file
 
-        assert claude_md == (TEMPLATE / "CLAUDE.md").read_bytes()
-        assert PERSONA_SENTENCE.encode() not in claude_md
+
+# ---------------------------------------------------------------------------
+# Source root and Phase 4.6
+# ---------------------------------------------------------------------------
 
 
-# --- Satellite builds -------------------------------------------------------
+def make_satellite(root: Path) -> Path:
+    """A source checkout whose profile has no compose file."""
+    profile = root / "scaffold" / "satellite-profile"
+    write(profile / "README.md", "# {{PROJECT_NAME}}\n")
+    write(profile / ".claude" / "log_event.py", "# satellite log_event\n")
+    write(profile / ".claude" / "extra.txt", "kept")
+    write(root / "blueprints" / "personas" / PERSONA, "satellite persona\n")
+    return root
 
 
 @pytest.fixture
 def satellite(tmp_path) -> Path:
-    root = tmp_path / "satellite"
-    _write(root, "scaffold/kit/README.md", "# {{PROJECT_NAME}}\n")
-    _write(root, "blueprints/personas/CLAUDE_CODING_AGENT.md", "satellite persona\n")
-    return root
+    return make_satellite(tmp_path / "satellite")
 
 
-def _seed_factory_hooks(framework_root: Path, settings: dict | None = None) -> Path:
-    hook_dir = framework_root / "scaffold/epoch-framework/.claude"
-    for name in ("settings.json", "log_event.py", "fence.py"):
-        _write(hook_dir, name, (TEMPLATE / ".claude" / name).read_bytes())
-    if settings is not None:
-        _write(hook_dir, "settings.json", json.dumps(settings))
-    return hook_dir
+async def build_satellite(source: Path | str) -> Path:
+    return await bootstrap.init_project(
+        "proj", template="satellite-profile", source=str(source)
+    )
 
 
-async def _build_satellite(satellite: Path, name: str = "proj") -> Path:
-    return await bootstrap.init_project(name, template="kit", source=str(satellite))
+class TestSourceRoot:
+    async def test_satellite_without_compose_builds(self, framework_root, satellite):
+        write(framework_root / "blueprints" / "framework_only.md", "factory")
 
+        result = await build_satellite(satellite)
 
-def _commands(settings: dict) -> dict[str, list[str]]:
-    return {
-        event: [hook["command"] for entry in entries for hook in entry["hooks"]]
-        for event, entries in settings["hooks"].items()
-    }
+        assert result == framework_root / "data" / "proj"
+        assert (result / "README.md").read_text(encoding="utf-8") == "# proj\n"
+        persona = result / "blueprints" / "personas" / PERSONA
+        assert persona.read_text(encoding="utf-8") == "satellite persona\n"
+        assert (result / "scaffold" / "satellite-profile" / "README.md").is_file()
+        assert not (result / "blueprints" / "framework_only.md").exists()
+        assert not (result / "scaffold" / "epoch-framework").exists()
 
-
-class TestSatelliteSource:
-    async def test_template_without_compose_builds(self, framework_root, satellite):
-        _write(framework_root, "blueprints/factory-only.md", "factory")
-
-        target = await _build_satellite(satellite)
-
-        assert target == framework_root / "data" / "proj"
-        assert (target / "README.md").read_text() == "# proj\n"
-        persona = target / "blueprints/personas/CLAUDE_CODING_AGENT.md"
-        assert persona.read_text() == "satellite persona\n"
-        assert (target / "scaffold/kit/README.md").is_file()
-        assert not (target / "blueprints/factory-only.md").exists()
-        assert not (target / "scaffold/epoch-framework").exists()
-
-    async def test_compose_without_delta_is_rejected(
-        self, framework_root, satellite, subprocess_calls
+    async def test_satellite_with_invalid_compose_is_rejected(
+        self, framework_root, satellite, git
     ):
-        _write(satellite, "scaffold/kit/docker-compose.yml", NO_DELTA_COMPOSE)
+        write(
+            satellite / "scaffold" / "satellite-profile" / "docker-compose.yml",
+            'name: "{{PROJECT_NAME}}"\nservices:\n  web:\n    image: x\n',
+        )
 
         with pytest.raises(bootstrap.BlueprintValidationError):
-            await _build_satellite(satellite)
+            await build_satellite(satellite)
 
         assert not (framework_root / "data").exists()
-        assert subprocess_calls == []
+        assert git.calls == []
 
     @pytest.mark.parametrize("kind", ["missing", "regular-file"])
-    async def test_non_directory_source(
-        self, tmp_path, framework_root, subprocess_calls, kind
+    async def test_source_that_is_not_a_directory(
+        self, framework_root, tmp_path, git, kind
     ):
-        source = tmp_path / "not-a-dir"
+        source = tmp_path / "not-a-directory"
         if kind == "regular-file":
-            source.write_text("x")
+            write(source, "file")
 
-        with pytest.raises(bootstrap.BootstrapError) as raised:
+        with pytest.raises(bootstrap.BootstrapError) as caught:
             await bootstrap.init_project("proj", source=str(source))
 
-        assert str(raised.value) == f"Source root is not a directory: {source}"
+        assert str(caught.value) == f"Source root is not a directory: {source}"
         assert not (framework_root / "data").exists()
-        assert subprocess_calls == []
+        assert git.calls == []
 
     @pytest.mark.parametrize(
-        "kind", ["direct", "symlink", "dot-dot", "root-is-symlink"]
+        "form", ["root", "symlink", "dot-dot", "real-path-of-linked-root"]
     )
     async def test_framework_root_as_source_is_refused(
-        self, tmp_path, framework_root, monkeypatch, subprocess_calls, kind
+        self, framework_root, tmp_path, monkeypatch, git, form
     ):
         link = tmp_path / "link"
         link.symlink_to(framework_root, target_is_directory=True)
         source = {
-            "direct": framework_root,
-            "symlink": link,
-            "dot-dot": framework_root / ".." / framework_root.name,
-            "root-is-symlink": framework_root,
-        }[kind]
-        if kind == "root-is-symlink":
+            "root": str(framework_root),
+            "symlink": str(link),
+            "dot-dot": f"{framework_root}/blueprints/..",
+            "real-path-of-linked-root": str(framework_root),
+        }[form]
+        if form == "real-path-of-linked-root":
             monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(link))
-        before = _snapshot(framework_root)
+        before = snapshot(framework_root)
 
-        with pytest.raises(bootstrap.BootstrapError) as raised:
-            await bootstrap.init_project("proj", source=str(source))
+        with pytest.raises(bootstrap.BootstrapError) as caught:
+            await bootstrap.init_project("proj", source=source)
 
-        assert str(raised.value) == (
-            f"{source} is the framework root: a framework build takes no --source; "
-            "omit it"
+        assert str(caught.value) == (
+            f"{Path(source)} is the framework root: "
+            "a framework build takes no --source; omit it"
         )
-        assert _snapshot(framework_root) == before
-        assert subprocess_calls == []
+        assert snapshot(framework_root) == before
+        assert git.calls == []
 
-    async def test_same_last_component_elsewhere_builds(self, tmp_path, framework_root):
-        other = tmp_path / "elsewhere" / framework_root.name
-        _write(other, "scaffold/kit/README.md", "x")
-
-        assert (await _build_satellite(other)).is_dir()
-
-    async def test_relative_source_is_recorded_resolved(
-        self, tmp_path, satellite, monkeypatch
+    async def test_satellite_with_the_roots_basename_builds(
+        self, framework_root, tmp_path
     ):
-        monkeypatch.chdir(tmp_path)
+        other = make_satellite(tmp_path / "elsewhere" / framework_root.name)
 
-        target = await bootstrap.init_project("proj", template="kit", source="satellite")
+        result = await build_satellite(other)
 
-        record = (target / ".ai" / "source_root").read_text("utf-8")
-        assert record == f"{satellite.resolve()}\n"
+        assert result == framework_root / "data" / "proj"
 
 
-class TestSatelliteHooks:
-    async def test_installs_hooks_without_the_guard(self, framework_root, satellite):
-        factory = json.loads((TEMPLATE / ".claude/settings.json").read_text("utf-8"))
-        seeded = json.loads(json.dumps(factory))
-        seeded["hooks"]["PreToolUse"].append(
-            {
-                "matcher": "Extra",
-                "hooks": [{"type": "command", "command": "python3 guard_shell.py -x"}],
-            }
-        )
-        hook_dir = _seed_factory_hooks(framework_root, seeded)
+class TestPhase46:
+    @staticmethod
+    def hook_dir(framework_root: Path) -> Path:
+        return framework_root / "scaffold" / "epoch-framework" / ".claude"
 
-        target = await _build_satellite(satellite)
+    @staticmethod
+    def seed_real_hooks(hook_dir: Path) -> None:
+        for name in HOOK_NAMES:
+            shutil.copyfile(TEMPLATE / ".claude" / name, hook_dir / name)
 
+    @staticmethod
+    def installed_settings(result: Path) -> dict:
+        path = result / ".claude" / "settings.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def commands(settings: dict) -> list[str]:
+        return [
+            hook["command"]
+            for entries in settings["hooks"].values()
+            for entry in entries
+            for hook in entry["hooks"]
+        ]
+
+    async def test_hooks_and_fence_are_installed_without_the_guard(
+        self, framework_root, satellite
+    ):
+        hook_dir = self.hook_dir(framework_root)
+        self.seed_real_hooks(hook_dir)
+        factory = json.loads((hook_dir / "settings.json").read_text(encoding="utf-8"))
+        expected_commands = [
+            command
+            for command in self.commands(factory)
+            if "guard_shell.py" not in command
+        ]
+        expected_events = list(factory["hooks"])
+        extra = {"matcher": "Extra", "hooks": [{"command": "x/guard_shell.py"}]}
+        factory["hooks"]["PreToolUse"].append(extra)
+        write(hook_dir / "settings.json", json.dumps(factory))
+
+        result = await build_satellite(satellite)
+
+        claude = result / ".claude"
         for name in ("log_event.py", "fence.py"):
-            assert (target / ".claude" / name).read_bytes() == (
-                hook_dir / name
-            ).read_bytes()
-        assert not (target / ".claude/guard_shell.py").exists()
-        text = (target / ".claude/settings.json").read_text("utf-8")
-        written = json.loads(text)
-        assert text == json.dumps(written, indent=2) + "\n"
-        assert _commands(written) == {
-            event: [c for c in commands if "guard_shell.py" not in c]
-            for event, commands in _commands(factory).items()
-        }
-        assert "Extra" not in [e.get("matcher") for e in written["hooks"]["PreToolUse"]]
+            assert (claude / name).read_bytes() == (hook_dir / name).read_bytes()
+        settings = self.installed_settings(result)
+        assert self.commands(settings) == expected_commands
+        assert list(settings["hooks"]) == expected_events
+        matchers = [entry.get("matcher") for entry in settings["hooks"]["PreToolUse"]]
+        assert "Extra" not in matchers
+        assert not (claude / "guard_shell.py").exists()
+        assert (claude / "extra.txt").read_text(encoding="utf-8") == "kept"
+
+    async def test_absent_hook_source_installs_nothing(
+        self, framework_root, tmp_path, caplog
+    ):
+        caplog.set_level(logging.INFO)
+        bare = tmp_path / "bare"
+        write(bare / "blueprints" / "a.txt", "a")
+        write(bare / "scaffold" / "p" / "README.md", "p")
+        shutil.rmtree(self.hook_dir(framework_root))
+
+        result = await bootstrap.init_project("proj", template="p", source=str(bare))
+
+        assert not (result / ".claude").exists()
+        assert [record.getMessage() for record in bootstrap_records(caplog)] == [
+            f"Event hook source absent, skipping: {self.hook_dir(framework_root)}"
+        ]
+
+    @pytest.mark.parametrize("absent", HOOK_NAMES)
+    async def test_any_absent_hook_file_installs_nothing(
+        self, framework_root, tmp_path, caplog, absent
+    ):
+        caplog.set_level(logging.INFO)
+        bare = tmp_path / "bare"
+        write(bare / "blueprints" / "a.txt", "a")
+        write(bare / "scaffold" / "p" / "README.md", "p")
+        (self.hook_dir(framework_root) / absent).unlink()
+
+        result = await bootstrap.init_project("proj", template="p", source=str(bare))
+
+        assert not (result / ".claude").exists()
+        assert [record.getMessage() for record in bootstrap_records(caplog)] == [
+            f"Event hook source absent, skipping: {self.hook_dir(framework_root)}"
+        ]
+
+    async def test_factory_build_keeps_the_templates_settings(
+        self, framework_root, template_dir
+    ):
+        self.seed_real_hooks(self.hook_dir(framework_root))
+
+        result = await bootstrap.init_project("proj")
+
+        assert (result / ".claude" / "settings.json").read_bytes() == (
+            TEMPLATE / ".claude" / "settings.json"
+        ).read_bytes()
+        assert (result / ".claude" / "guard_shell.py").is_file()
+        assert not (result / ".ai").exists()
 
     @pytest.mark.parametrize(
-        ("settings", "expected"),
+        ("factory", "expected"),
         [
             (
                 {
@@ -905,11 +1082,11 @@ class TestSatelliteHooks:
                             {
                                 "hooks": [
                                     {"command": "keep"},
-                                    {"command": "guard_shell.py"},
+                                    {"command": "x/guard_shell.py"},
                                 ]
                             }
                         ],
-                        "OnlyGuard": [{"hooks": [{"command": "guard_shell.py"}]}],
+                        "OnlyGuard": [{"hooks": [{"command": "x/guard_shell.py"}]}],
                     }
                 },
                 {"hooks": {"Keep": [{"hooks": [{"command": "keep"}]}]}},
@@ -928,364 +1105,392 @@ class TestSatelliteHooks:
                 {"hooks": {"Keep": [{"hooks": [{"command": "keep"}]}]}},
             ),
         ],
-        ids=["empty-event", "entry-without-hooks"],
+        ids=["event-left-empty", "entry-without-hooks"],
     )
-    async def test_prunes_empty_entries_and_events(
-        self, framework_root, satellite, settings, expected
+    async def test_empty_entries_and_events_are_removed(
+        self, framework_root, satellite, factory, expected
     ):
-        _seed_factory_hooks(framework_root, settings)
+        write(self.hook_dir(framework_root) / "settings.json", json.dumps(factory))
 
-        target = await _build_satellite(satellite)
+        result = await build_satellite(satellite)
 
-        written = (target / ".claude/settings.json").read_text("utf-8")
-        assert json.loads(written) == expected
+        assert self.installed_settings(result) == expected
 
-    @pytest.mark.parametrize(
-        "absent", ["settings.json", "log_event.py", "fence.py", "all"]
-    )
-    async def test_missing_hook_source_installs_nothing(
-        self, framework_root, satellite, caplog, absent
+    async def test_shipped_settings_lose_only_the_guard(
+        self, framework_root, satellite
     ):
-        hook_dir = framework_root / "scaffold/epoch-framework/.claude"
-        if absent != "all":
-            _seed_factory_hooks(framework_root)
-            (hook_dir / absent).unlink()
-        caplog.set_level(logging.INFO)
+        self.seed_real_hooks(self.hook_dir(framework_root))
+        expected = json.loads(
+            (TEMPLATE / ".claude" / "settings.json").read_text(encoding="utf-8")
+        )
+        for entries in expected["hooks"].values():
+            for entry in entries:
+                entry["hooks"] = [
+                    hook
+                    for hook in entry["hooks"]
+                    if "guard_shell.py" not in hook["command"]
+                ]
+                assert entry["hooks"]
 
-        target = await _build_satellite(satellite)
+        result = await build_satellite(satellite)
 
-        assert not (target / ".claude").exists()
-        message = f"Event hook source absent, skipping: {hook_dir}"
-        assert caplog.messages.count(message) == 1
+        assert self.installed_settings(result) == expected
+        written = (result / ".claude" / "settings.json").read_text(encoding="utf-8")
+        assert written == json.dumps(expected, indent=2) + "\n"
 
-    async def test_factory_build_changes_nothing(self, framework_root):
-        _use_shipped_template(framework_root)
+    async def test_source_record_holds_the_resolved_path(
+        self, framework_root, satellite, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
 
-        target = await bootstrap.init_project("proj")
+        result = await build_satellite("satellite")
 
-        assert (target / ".claude/settings.json").read_bytes() == (
-            TEMPLATE / ".claude/settings.json"
-        ).read_bytes()
-        assert not (target / ".ai").exists()
+        record = result / ".ai" / "source_root"
+        assert record.read_text(encoding="utf-8") == f"{satellite.resolve()}\n"
 
 
-# --- Phase 6: git, logging, return value ------------------------------------
+# ---------------------------------------------------------------------------
+# Phases 5 and 6
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("template_env", [None, "GOOGLE_API_KEY=probe"])
+async def test_env_file_is_empty(framework_root, template_dir, template_env):
+    if template_env is not None:
+        write(template_dir / ".env", template_env)
+
+    result = await bootstrap.init_project("proj")
+
+    assert (result / ".env").is_file()
+    assert (result / ".env").stat().st_size == 0
 
 
 class TestPhase6GitInit:
-    async def test_git_init_is_the_only_subprocess(self, subprocess_calls):
-        target = await bootstrap.init_project("proj")
-
-        assert [argv for argv, _ in subprocess_calls] == [("git", "init")]
-        kwargs = subprocess_calls[0][1]
-        assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
-        assert kwargs["cwd"] == str(target)
-        assert (target / ".git").is_dir()
-
-    async def test_git_failure_message(self, framework_root, monkeypatch):
-        class FailedProcess:
-            returncode = 128
-
-            async def communicate(self):
-                return b"", b"fatal: boom\n"
-
-        async def fake_exec(*argv, **kwargs):
-            return FailedProcess()
-
-        monkeypatch.setattr(bootstrap.asyncio, "create_subprocess_exec", fake_exec)
-
-        with pytest.raises(bootstrap.BootstrapError) as raised:
-            await bootstrap.init_project("proj")
-
-        target_dir = framework_root / "data" / "proj"
-        assert str(raised.value) == (
-            f"git init failed in {target_dir} (exit 128): fatal: boom"
-        )
-
     async def test_init_project_logs_only_the_registered_info_lines(
-        self, tmp_path, framework_root, caplog
+        self, framework_root, template_dir, satellite, tmp_path, caplog
     ):
         caplog.set_level(logging.INFO)
 
-        await bootstrap.init_project("complete")
+        await bootstrap.init_project("factory")
+        await bootstrap.init_project(
+            "satellite-build", template="satellite-profile", source=str(satellite)
+        )
+        assert bootstrap_records(caplog) == []
 
-        assert [r for r in caplog.records if r.levelno >= logging.INFO] == []
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        shutil.rmtree(framework_root / "scaffold")
+        await bootstrap.init_project("bare", source=str(empty))
 
-        sparse = tmp_path / "sparse"
-        _write(sparse, "blueprints/x.txt", "x")
-        await bootstrap.init_project("sparse", template="kit", source=str(sparse))
-
-        records = [r for r in caplog.records if r.levelno >= logging.INFO]
-        hook_dir = framework_root / "scaffold/epoch-framework/.claude"
-        assert [r.getMessage() for r in records] == [
-            "Template subdirectory absent, creating bare project: "
-            f"{sparse / 'scaffold' / 'kit'}",
-            f"Replication source absent, skipping: {sparse / 'scaffold'}",
-            f"Event hook source absent, skipping: {hook_dir}",
+        records = bootstrap_records(caplog)
+        assert {record.name for record in records} == {LOGGER_NAME}
+        assert [record.msg for record in records] == [
+            "Template subdirectory absent, creating bare project: %s",
+            "Replication source absent, skipping: %s",
+            "Replication source absent, skipping: %s",
+            "Event hook source absent, skipping: %s",
         ]
-        assert {(r.name, r.levelno) for r in records} == {(LOGGER_NAME, logging.INFO)}
 
-    async def test_return_path_is_not_resolved(
-        self, tmp_path, framework_root, monkeypatch
-    ):
-        link = tmp_path / "link"
-        link.symlink_to(framework_root, target_is_directory=True)
-        monkeypatch.setenv("DELTA_FRAMEWORK_ROOT", str(link))
-
+    async def test_git_init_is_the_only_subprocess(self, framework_root, git):
         result = await bootstrap.init_project("proj")
 
-        assert result == link / "data" / "proj"
+        assert git.argv == [("git", "init")]
+        kwargs = git.calls[0][1]
+        assert kwargs["cwd"] == os.fspath(result)
+        assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
+        assert kwargs["stdout"] == asyncio.subprocess.PIPE
+        assert kwargs["stderr"] == asyncio.subprocess.PIPE
+
+    async def test_git_init_failure(self, framework_root, git):
+        git.returncode = 128
+        git.stderr = b"fatal: boom\n"
+        target = framework_root / "data" / "proj"
+
+        with pytest.raises(bootstrap.BootstrapError) as caught:
+            await bootstrap.init_project("proj")
+
+        assert str(caught.value) == (
+            f"git init failed in {target} (exit 128): fatal: boom"
+        )
 
 
-# --- Runtime integration: helpers -------------------------------------------
+# ---------------------------------------------------------------------------
+# Runtime helpers
+# ---------------------------------------------------------------------------
 
-REAL_SLEEP = asyncio.sleep
-ENV_TAIL = (
-    ". Copy .env.example to .env and set that value. It is the HOST_PROJECT_ROOT "
-    "the target container receives in its own environment via `env_file`, and the "
-    "one a manual `docker compose` run from the target directory interpolates into "
-    "the volume paths."
+
+class TestSingleSourceContainerProbe:
+    def test_exactly_one_definition_at_module_level(self):
+        tree = ast.parse(BOOTSTRAP_SOURCE.read_text(encoding="utf-8"))
+        definitions = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "_is_running_in_container"
+        ]
+        assert len(definitions) == 1
+        assert definitions[0] in tree.body
+
+    @pytest.mark.parametrize("present", [False, True])
+    def test_dockerenv_decides_whatever_the_env_says(self, monkeypatch, present):
+        monkeypatch.setenv("RUNNING_IN_DOCKER", "1")
+        monkeypatch.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
+        patch_exists(monkeypatch, "/.dockerenv", present)
+        assert bootstrap._is_running_in_container() is present
+
+
+MISSING_HOST_ROOT = (
+    "HOST_PROJECT_ROOT environment variable is required to translate container "
+    "paths for the Docker daemon."
 )
-UNSET_PROBLEM = "Target .env file does not set HOST_PROJECT_ROOT"
-
-
-def _guard_message(problem: str, root: Path, host_root: Path | None = None) -> str:
-    return (
-        f"{problem}: {root / '.env'}. Target '{root.name}' must set "
-        "HOST_PROJECT_ROOT to its own host-absolute root, exactly: "
-        f"{host_root or root}" + ENV_TAIL
-    )
-
-
-class FakeProcess:
-    def __init__(self, returncode=0, stdout=b"", stderr=b""):
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
-
-    async def communicate(self):
-        return self.stdout, self.stderr
-
-
-class FakeDocker:
-    """Stands in for `create_subprocess_exec`, so that no test runs `docker`."""
-
-    def __init__(self):
-        self.calls = []
-        self.compose = FakeProcess()
-        self.ps = FakeProcess(stdout=b"Up 1 second\n")
-
-    async def __call__(self, *argv, **kwargs):
-        self.calls.append((argv, kwargs))
-        return self.compose if argv[1] == "compose" else self.ps
-
-    def named(self, verb: str) -> list[tuple[tuple, dict]]:
-        return [call for call in self.calls if call[0][1] == verb]
-
-
-@pytest.fixture
-def docker(monkeypatch) -> FakeDocker:
-    fake = FakeDocker()
-    monkeypatch.setattr(bootstrap.asyncio, "create_subprocess_exec", fake)
-    return fake
-
-
-@pytest.fixture
-def sleeps(monkeypatch) -> list[float]:
-    recorded = []
-
-    async def fake_sleep(delay, *args, **kwargs):
-        recorded.append(delay)
-
-    monkeypatch.setattr(bootstrap.asyncio, "sleep", fake_sleep)
-    return recorded
-
-
-def _on_host(monkeypatch) -> None:
-    monkeypatch.setattr(bootstrap, "_is_running_in_container", lambda: False)
-
-
-def _in_container(monkeypatch) -> None:
-    monkeypatch.setattr(bootstrap, "_is_running_in_container", lambda: True)
-
-
-@pytest.fixture
-def runtime_target(tmp_path) -> Path:
-    root = (tmp_path / "m7-runtime-target").resolve()
-    _write(root, "docker-compose.yml", 'name: "demo"\n')
-    _write(root, ".env", f"HOST_PROJECT_ROOT={root}\n")
-    return root
-
-
-def _report_as_app_path(monkeypatch, real_root: Path) -> Path:
-    """Make `real_root` resolve to `/app/data/<name>`, with its files readable there."""
-    app_root = Path("/app/data") / real_root.name
-    real_resolve, real_is_file = Path.resolve, Path.is_file
-    real_read_text = Path.read_text
-
-    def to_real(path):
-        if path.is_relative_to(app_root):
-            return real_root / path.relative_to(app_root)
-        return path
-
-    def fake_resolve(self, *args, **kwargs):
-        if self in (real_root, app_root):
-            return app_root
-        return real_resolve(self, *args, **kwargs)
-
-    def fake_is_file(self, *args, **kwargs):
-        return real_is_file(to_real(self), *args, **kwargs)
-
-    def fake_read_text(self, *args, **kwargs):
-        return real_read_text(to_real(self), *args, **kwargs)
-
-    monkeypatch.setattr(Path, "resolve", fake_resolve)
-    monkeypatch.setattr(Path, "is_file", fake_is_file)
-    monkeypatch.setattr(Path, "read_text", fake_read_text)
-    return app_root
-
-
-# --- Path translation, env parsing, compose name ----------------------------
 
 
 class TestTranslateToHostPath:
-    @pytest.mark.parametrize("path", ["/application/p", "/elsewhere/p", "/app"])
-    def test_other_paths_pass_through(self, monkeypatch, path):
+    @pytest.mark.parametrize("path", ["/application/p", "/elsewhere/p"])
+    def test_other_paths_pass_through_without_host_root(self, monkeypatch, path):
         monkeypatch.delenv("HOST_PROJECT_ROOT", raising=False)
-
         assert bootstrap._translate_to_host_path(Path(path)) == Path(path)
 
-    @pytest.mark.parametrize("value", ["", None])
+    def test_other_paths_ignore_a_set_host_root(self, monkeypatch):
+        monkeypatch.setenv("HOST_PROJECT_ROOT", "/host/root")
+        path = Path("/application/p")
+        assert bootstrap._translate_to_host_path(path) == path
+
+    def test_app_path_is_rebased_on_host_root(self, monkeypatch):
+        monkeypatch.setenv("HOST_PROJECT_ROOT", "/host/root")
+        assert bootstrap._translate_to_host_path(Path("/app/data/p")) == Path(
+            "/host/root/data/p"
+        )
+
+    @pytest.mark.parametrize("value", ["", None], ids=["empty", "unset"])
     def test_app_path_requires_host_root(self, monkeypatch, value):
         if value is None:
             monkeypatch.delenv("HOST_PROJECT_ROOT", raising=False)
         else:
             monkeypatch.setenv("HOST_PROJECT_ROOT", value)
 
-        with pytest.raises(bootstrap.BootstrapError) as raised:
-            bootstrap._translate_to_host_path(Path("/app/data/proj"))
+        with pytest.raises(bootstrap.BootstrapError) as caught:
+            bootstrap._translate_to_host_path(Path("/app/data/p"))
 
-        assert str(raised.value) == (
-            "HOST_PROJECT_ROOT environment variable is required to translate "
-            "container paths for the Docker daemon."
-        )
-
-    def test_app_path_is_translated(self, monkeypatch):
-        monkeypatch.setenv("HOST_PROJECT_ROOT", "/host/root")
-
-        result = bootstrap._translate_to_host_path(Path("/app/data/proj"))
-
-        assert result == Path("/host/root/data/proj")
-
-
-class TestParseEnvFile:
-    @pytest.mark.parametrize(
-        ("text", "expected"),
-        [
-            (
-                "\n# comment\nno equals here\n A = b=c \nQ='x'\nD=\"y\"\n"
-                "M='x\"\nN=\"'z'\"\n",
-                {"A": "b=c", "Q": "x", "D": "y", "M": "'x\"", "N": "'z'"},
-            ),
-            ("K='\n", {"K": "'"}),
-            ("K=first\nK=\n", {"K": ""}),
-        ],
-        ids=["mixed", "single-quote-character", "later-empty-wins"],
-    )
-    def test_parses(self, tmp_path, text, expected):
-        env_file = _write(tmp_path, ".env", text)
-
-        assert bootstrap._parse_env_file(env_file) == expected
+        assert str(caught.value) == MISSING_HOST_ROOT
 
 
 class TestReadProjectName:
-    def test_name_is_stripped(self, tmp_path):
-        compose = _write(tmp_path, "docker-compose.yml", 'name: " demo "\n')
+    @pytest.mark.parametrize(
+        ("text", "got"),
+        [
+            ("name: 5\n", "5"),
+            ("- a\n- b\n", "None"),
+            ("just-a-scalar\n", "None"),
+            ("services: {}\n", "None"),
+            ("", "None"),
+            ('name: "   "\n', "'   '"),
+        ],
+        ids=["number", "list", "scalar", "no-name", "empty-file", "blank"],
+    )
+    def test_unusable_name_raises(self, tmp_path, text, got):
+        compose = write(tmp_path / "docker-compose.yml", text)
 
+        with pytest.raises(bootstrap.BootstrapError) as caught:
+            bootstrap._read_project_name(compose)
+
+        assert str(caught.value) == (
+            f"Compose file at {compose} does not contain a string `name:` field; "
+            f"got: {got}"
+        )
+
+    def test_name_is_stripped(self, tmp_path):
+        compose = write(tmp_path / "docker-compose.yml", 'name: " demo "\n')
         assert bootstrap._read_project_name(compose) == "demo"
 
-    def test_blank_name_raises(self, tmp_path):
-        compose = _write(tmp_path, "docker-compose.yml", 'name: "   "\n')
-
-        with pytest.raises(bootstrap.BootstrapError) as raised:
-            bootstrap._read_project_name(compose)
-
-        assert str(raised.value).endswith("got: '   '")
-
-    @pytest.mark.parametrize(
-        "text",
-        ["name: 5\n", "- a\n- b\n", "scalar\n", "services: {}\n", ""],
-        ids=["int", "list", "scalar", "no-name", "empty-file"],
-    )
-    def test_non_string_name_raises(self, tmp_path, text):
-        compose = _write(tmp_path, "docker-compose.yml", text)
-
-        with pytest.raises(
-            bootstrap.BootstrapError,
-            match=r"Compose file at .* does not contain a string `name:` field; "
-            r"got: .*",
-        ):
-            bootstrap._read_project_name(compose)
-
-    async def test_missing_compose_file_is_not_wrapped(self, tmp_path, docker):
+    def test_absent_file_is_not_wrapped(self, tmp_path):
         with pytest.raises(FileNotFoundError):
-            await bootstrap.start_target_runtime(tmp_path)
+            bootstrap._read_project_name(tmp_path / "docker-compose.yml")
+
+
+class TestParseEnvFile:
+    def test_one_layer_of_matching_quotes_is_stripped(self, tmp_path):
+        env = write(
+            tmp_path / ".env",
+            "\n# comment\nno equals here\n A = b=c \nQ='x'\nD=\"y\"\nM='x\"\n"
+            "N=\"'z'\"\n",
+        )
+        assert bootstrap._parse_env_file(env) == {
+            "A": "b=c",
+            "Q": "x",
+            "D": "y",
+            "M": "'x\"",
+            "N": "'z'",
+        }
+
+    def test_single_quote_character_is_kept(self, tmp_path):
+        env = write(tmp_path / ".env", "K='\n")
+        assert bootstrap._parse_env_file(env) == {"K": "'"}
+
+    def test_later_declaration_wins_even_when_empty(self, tmp_path):
+        env = write(tmp_path / ".env", "K=first\nK=\n")
+        assert bootstrap._parse_env_file(env) == {"K": ""}
+
+
+# ---------------------------------------------------------------------------
+# start_target_runtime
+# ---------------------------------------------------------------------------
+
+COMPOSE_ARGV = ("docker", "compose", "up", "-d", "--build")
+POLL_ARGV = (
+    "docker",
+    "ps",
+    "--filter",
+    "name=demo-delta",
+    "--format",
+    "{{.Status}}",
+)
+UP_MESSAGE = "Target container %s-delta is up."
+NEVER_UP = "Container demo-delta did not report an 'Up' status after 30 attempts."
+TARGET_COMPOSE = (
+    'name: "demo"\nservices:\n  delta:\n    volumes:\n'
+    "      - ${HOST_PROJECT_ROOT}/modules:/app/modules\n"
+)
+
+
+def env_problem(problem: str, root: Path, host_root: Path) -> str:
+    return (
+        f"{problem}: {root / '.env'}. Target '{root.name}' must set "
+        "HOST_PROJECT_ROOT to its own host-absolute root, exactly: "
+        f"{host_root}. Copy .env.example to .env and set that value. It is the "
+        "HOST_PROJECT_ROOT the target container receives in its own environment "
+        "via `env_file`, and the one a manual `docker compose` run from the "
+        "target directory interpolates into the volume paths."
+    )
+
+
+@pytest.fixture
+def target(tmp_path) -> Path:
+    """A host-side target whose ``.env`` names its own root."""
+    root = tmp_path.resolve() / "demo"
+    write(root / "docker-compose.yml", TARGET_COMPOSE)
+    write(root / ".env", f"# set by the operator\nHOST_PROJECT_ROOT={root}\n")
+    return root
+
+
+class DockerRecorder:
+    """Stands in for ``docker``; each result is (returncode, stdout, stderr)."""
+
+    def __init__(self):
+        self.calls: list[tuple[tuple, dict]] = []
+        self.compose = (0, b"", b"")
+        self.poll = (0, b"Up 1 second\n", b"")
+
+    @property
+    def argv(self) -> list[tuple]:
+        return [args for args, _ in self.calls]
+
+    async def exec(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        code, stdout, stderr = self.compose if args[1] == "compose" else self.poll
+
+        async def communicate():
+            return stdout, stderr
+
+        # No pid: an attempt to kill this stand-in fails loudly.
+        return types.SimpleNamespace(returncode=code, communicate=communicate)
+
+
+@pytest.fixture
+def docker(monkeypatch) -> DockerRecorder:
+    recorder = DockerRecorder()
+
+    def refuse(*args, **kwargs):
+        raise AssertionError(f"unexpected subprocess call: {args}")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder.exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    return recorder
+
+
+@pytest.fixture
+def mock_sleep(monkeypatch) -> AsyncMock:
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    return sleep
+
+
+def set_in_container(monkeypatch, value: bool) -> None:
+    monkeypatch.setattr(bootstrap, "_is_running_in_container", lambda: value)
+
+
+def fake_app_path(monkeypatch, target: Path) -> Path:
+    """Make ``target`` resolve to ``/app/data/<name>``; its files stay put."""
+    app_path = Path("/app/data") / target.name
+    real_resolve, real_is_file = Path.resolve, Path.is_file
+    real_read_text = Path.read_text
+
+    def located(path: Path) -> Path:
+        if path.is_relative_to(app_path):
+            return target / path.relative_to(app_path)
+        return path
+
+    def resolve(self, strict=False):
+        if self in (target, app_path):
+            return app_path
+        return real_resolve(self, strict=strict)
+
+    def is_file(self, **kwargs):
+        return real_is_file(located(self), **kwargs)
+
+    def read_text(self, *args, **kwargs):
+        return real_read_text(located(self), *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    return app_path
+
+
+class TestReadBeforeGuard:
+    async def test_invalid_name_fails_before_guard_and_subprocess(
+        self, target, docker
+    ):
+        write(target / "docker-compose.yml", "name: 5\n")
+        (target / ".env").unlink()
+
+        with pytest.raises(bootstrap.BootstrapError, match="string `name:` field"):
+            await bootstrap.start_target_runtime(target)
 
         assert docker.calls == []
 
-    async def test_name_is_validated_before_env_guard(self, tmp_path, docker):
-        _write(tmp_path, "docker-compose.yml", "services: {}\n")
+    async def test_absent_compose_file_is_not_wrapped(self, target, docker):
+        (target / "docker-compose.yml").unlink()
 
-        with pytest.raises(bootstrap.BootstrapError, match="Compose file at"):
-            await bootstrap.start_target_runtime(tmp_path)
+        with pytest.raises(FileNotFoundError):
+            await bootstrap.start_target_runtime(target)
 
         assert docker.calls == []
-
-
-class TestContainerDetectionIgnoresEnvironment:
-    @pytest.mark.parametrize("present", [True, False])
-    def test_env_vars_do_not_decide(self, monkeypatch, present):
-        monkeypatch.setenv("RUNNING_IN_DOCKER", "1")
-        monkeypatch.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
-        real_exists = Path.exists
-
-        def fake_exists(self, *args, **kwargs):
-            if str(self) == "/.dockerenv":
-                return present
-            return real_exists(self, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "exists", fake_exists)
-
-        assert bootstrap._is_running_in_container() is present
-
-
-# --- .env mount guard -------------------------------------------------------
 
 
 class TestEnvMountGuard:
-    async def _refused(self, root: Path, docker: FakeDocker) -> str:
-        with pytest.raises(bootstrap.BootstrapError) as raised:
-            await bootstrap.start_target_runtime(root)
+    @staticmethod
+    async def assert_refused(target: Path, docker, problem: str) -> None:
+        with pytest.raises(bootstrap.BootstrapError) as caught:
+            await bootstrap.start_target_runtime(target)
+
+        assert str(caught.value) == env_problem(problem, target, target)
         assert docker.calls == []
-        return str(raised.value)
 
     async def test_missing_env_raises_before_compose(
-        self, runtime_target, docker, monkeypatch
+        self, target, docker, monkeypatch
     ):
-        _on_host(monkeypatch)
-        (runtime_target / ".env").unlink()
+        set_in_container(monkeypatch, False)
+        (target / ".env").unlink()
 
-        message = await self._refused(runtime_target, docker)
+        await self.assert_refused(target, docker, "Target .env file is missing")
 
-        assert message == _guard_message("Target .env file is missing", runtime_target)
+    async def test_directory_at_env_counts_as_missing(self, target, docker):
+        (target / ".env").unlink()
+        (target / ".env").mkdir()
 
-    async def test_directory_at_env_is_reported_missing(self, runtime_target, docker):
-        (runtime_target / ".env").unlink()
-        (runtime_target / ".env").mkdir()
-
-        message = await self._refused(runtime_target, docker)
-
-        assert message == _guard_message("Target .env file is missing", runtime_target)
+        await self.assert_refused(target, docker, "Target .env file is missing")
 
     @pytest.mark.parametrize(
         "content",
@@ -1298,339 +1503,348 @@ class TestEnvMountGuard:
         ],
     )
     async def test_unset_host_root_raises_before_compose(
-        self, runtime_target, docker, content
+        self, target, docker, content
     ):
-        _write(runtime_target, ".env", content)
+        write(target / ".env", content)
 
-        message = await self._refused(runtime_target, docker)
-
-        assert message == _guard_message(UNSET_PROBLEM, runtime_target)
-
-    async def test_later_empty_declaration_wins(self, runtime_target, docker):
-        _write(
-            runtime_target,
-            ".env",
-            f"HOST_PROJECT_ROOT={runtime_target}\nHOST_PROJECT_ROOT=\n",
+        await self.assert_refused(
+            target, docker, "Target .env file does not set HOST_PROJECT_ROOT"
         )
 
-        message = await self._refused(runtime_target, docker)
+    async def test_later_empty_declaration_wins(self, target, docker):
+        write(target / ".env", f"HOST_PROJECT_ROOT={target}\nHOST_PROJECT_ROOT=\n")
 
-        assert message == _guard_message(UNSET_PROBLEM, runtime_target)
+        await self.assert_refused(
+            target, docker, "Target .env file does not set HOST_PROJECT_ROOT"
+        )
 
-    @pytest.mark.parametrize("kind", ["other-last-part", "other-parent"])
-    async def test_foreign_root_raises_before_compose(
-        self, tmp_path, runtime_target, docker, kind
-    ):
-        foreign = {
-            "other-last-part": runtime_target.parent / "framework",
-            "other-parent": tmp_path / "elsewhere" / runtime_target.name,
+    @pytest.mark.parametrize("kind", ["wrong-basename", "wrong-prefix"])
+    async def test_another_root_raises_before_compose(self, target, docker, kind):
+        other = {
+            "wrong-basename": target.parent / "other",
+            "wrong-prefix": Path("/wrong/prefix") / target.name,
         }[kind]
-        _write(runtime_target, ".env", f"HOST_PROJECT_ROOT={foreign}\n")
+        write(target / ".env", f"HOST_PROJECT_ROOT={other}\n")
 
-        message = await self._refused(runtime_target, docker)
-
-        assert message == _guard_message(
-            f"Target .env sets HOST_PROJECT_ROOT to {foreign}, which is not this "
-            "target's own root",
-            runtime_target,
+        await self.assert_refused(
+            target,
+            docker,
+            f"Target .env sets HOST_PROJECT_ROOT to {other}, "
+            "which is not this target's own root",
         )
 
 
-# --- docker compose up ------------------------------------------------------
+class TestComposeChild:
+    @pytest.mark.parametrize("in_container", [True, False])
+    async def test_decoy_host_root_replaced_by_target_root(
+        self, target, docker, monkeypatch, in_container
+    ):
+        monkeypatch.setenv("HOST_PROJECT_ROOT", "/decoy/framework")
+        set_in_container(monkeypatch, in_container)
 
+        await bootstrap.start_target_runtime(target)
 
-class TestComposeInvocation:
-    async def test_streams_and_cwd_kwargs(self, runtime_target, docker):
-        await bootstrap.start_target_runtime(runtime_target)
+        assert docker.calls[0][1]["env"]["HOST_PROJECT_ROOT"] == str(target)
 
-        [(_, kwargs)] = docker.named("compose")
+    async def test_in_container_app_path(self, target, docker, monkeypatch):
+        monkeypatch.setenv("HOST_PROJECT_ROOT", "/framework/root")
+        set_in_container(monkeypatch, True)
+        write(target / ".env", "HOST_PROJECT_ROOT=/framework/root/data/demo\n")
+        fake_app_path(monkeypatch, target)
+
+        await bootstrap.start_target_runtime(target)
+
+        kwargs = docker.calls[0][1]
+        assert kwargs["env"]["HOST_PROJECT_ROOT"] == "/framework/root/data/demo"
+        assert kwargs["cwd"] == "/app/data/demo"
+
+    async def test_unrelated_env_var_survives(self, target, docker, monkeypatch):
+        monkeypatch.setenv("DELTA_UNRELATED", "kept")
+
+        await bootstrap.start_target_runtime(target)
+
+        env = docker.calls[0][1]["env"]
+        assert env["DELTA_UNRELATED"] == "kept"
+        assert env["PATH"] == os.environ["PATH"]
+
+    async def test_files_byte_identical_after_call(self, target, docker):
+        paths = (target / "docker-compose.yml", target / ".env")
+        before = [path.read_bytes() for path in paths]
+
+        await bootstrap.start_target_runtime(target)
+
+        assert [path.read_bytes() for path in paths] == before
+
+    async def test_compose_argv_only(self, target, docker):
+        """Concerns argv only: the host root travels in ``env=``, never here."""
+        await bootstrap.start_target_runtime(target)
+
+        assert docker.calls[0][0] == COMPOSE_ARGV
+
+    async def test_compose_call_kwargs(self, target, docker):
+        await bootstrap.start_target_runtime(target)
+
+        kwargs = docker.calls[0][1]
         assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
         assert kwargs["stdout"] == asyncio.subprocess.PIPE
         assert kwargs["stderr"] == asyncio.subprocess.PIPE
         assert kwargs["start_new_session"] is True
         assert isinstance(kwargs["cwd"], str)
 
-    async def test_argv_carries_no_host_root(self, runtime_target, docker):
-        """Concerns argv only: the root travels in `env=`, which must stay."""
-        await bootstrap.start_target_runtime(runtime_target)
-
-        [(argv, _)] = docker.named("compose")
-        assert argv == ("docker", "compose", "up", "-d", "--build")
-
-    async def test_decoy_host_root_replaced_by_target_root(
-        self, runtime_target, docker, monkeypatch
+    async def test_relative_path_is_resolved_first(
+        self, target, docker, monkeypatch
     ):
-        monkeypatch.setenv("HOST_PROJECT_ROOT", "/decoy/host/root")
+        monkeypatch.chdir(target.parent)
 
-        await bootstrap.start_target_runtime(runtime_target)
+        await bootstrap.start_target_runtime(Path(target.name))
 
-        [(_, kwargs)] = docker.named("compose")
-        assert kwargs["env"]["HOST_PROJECT_ROOT"] == str(runtime_target)
-
-    async def test_unrelated_env_var_survives(
-        self, runtime_target, docker, monkeypatch
-    ):
-        monkeypatch.setenv("M7_UNRELATED", "kept")
-
-        await bootstrap.start_target_runtime(runtime_target)
-
-        [(_, kwargs)] = docker.named("compose")
-        assert kwargs["env"]["M7_UNRELATED"] == "kept"
-
-    async def test_files_byte_identical_after_call(self, runtime_target, docker):
-        _write(
-            runtime_target,
-            "docker-compose.yml",
-            'name: "demo"\nservices:\n  delta:\n    volumes:\n'
-            '      - "${HOST_PROJECT_ROOT}/modules:/app/modules"\n',
-        )
-        before = _snapshot(runtime_target)
-
-        await bootstrap.start_target_runtime(runtime_target)
-
-        assert _snapshot(runtime_target) == before
-
-    @pytest.mark.parametrize("in_container", [True, False])
-    async def test_app_path_env_and_cwd_per_context(
-        self, runtime_target, docker, monkeypatch, in_container
-    ):
-        host_root = f"/host/root/data/{runtime_target.name}"
-        _write(runtime_target, ".env", f"HOST_PROJECT_ROOT={host_root}\n")
-        app_root = _report_as_app_path(monkeypatch, runtime_target)
-        monkeypatch.setenv("HOST_PROJECT_ROOT", "/host/root")
-        (_in_container if in_container else _on_host)(monkeypatch)
-
-        await bootstrap.start_target_runtime(runtime_target)
-
-        [(_, kwargs)] = docker.named("compose")
-        assert kwargs["env"]["HOST_PROJECT_ROOT"] == host_root
-        assert kwargs["cwd"] == (str(app_root) if in_container else host_root)
-
-    async def test_compose_failure_raises_with_decoded_stderr(
-        self, runtime_target, docker
-    ):
-        docker.compose = FakeProcess(returncode=17, stderr=b"  boom \xff failure\n")
-
-        with pytest.raises(bootstrap.BootstrapError) as raised:
-            await bootstrap.start_target_runtime(runtime_target)
-
-        assert str(raised.value) == (
-            "`docker compose up` failed (exit 17): boom "
-            "\N{REPLACEMENT CHARACTER} failure"
-        )
-        assert docker.named("ps") == []
+        kwargs = docker.calls[0][1]
+        assert kwargs["cwd"] == str(target)
+        assert kwargs["env"]["HOST_PROJECT_ROOT"] == str(target)
 
 
 class TestContextAwareCwd:
     async def test_host_side_uses_translated_path(
-        self, runtime_target, docker, monkeypatch
+        self, target, docker, monkeypatch
     ):
-        host_root = f"/host/root/data/{runtime_target.name}"
-        _write(runtime_target, ".env", f"HOST_PROJECT_ROOT={host_root}\n")
-        _report_as_app_path(monkeypatch, runtime_target)
         monkeypatch.setenv("HOST_PROJECT_ROOT", "/host/root")
-        _on_host(monkeypatch)
+        set_in_container(monkeypatch, False)
+        write(target / ".env", "HOST_PROJECT_ROOT=/host/root/data/demo\n")
+        fake_app_path(monkeypatch, target)
 
-        await bootstrap.start_target_runtime(runtime_target)
+        await bootstrap.start_target_runtime(target)
 
-        [(_, kwargs)] = docker.named("compose")
-        assert kwargs["cwd"] == host_root
+        assert docker.calls[0][1]["cwd"] == "/host/root/data/demo"
 
 
-# --- Health check polling ---------------------------------------------------
+class TestComposeFailure:
+    async def test_compose_failure_raises_with_decoded_stderr(self, target, docker):
+        docker.compose = (17, b"", b"  boom \xff failure\n")
+
+        with pytest.raises(bootstrap.BootstrapError) as caught:
+            await bootstrap.start_target_runtime(target)
+
+        assert str(caught.value) == (
+            "`docker compose up` failed (exit 17): "
+            "boom \N{REPLACEMENT CHARACTER} failure"
+        )
+        assert docker.argv == [COMPOSE_ARGV]
 
 
 class TestHealthCheck:
     async def test_immediate_up_logs_and_returns(
-        self, runtime_target, docker, sleeps, caplog
+        self, target, docker, mock_sleep, caplog
     ):
         caplog.set_level(logging.INFO)
 
-        await bootstrap.start_target_runtime(runtime_target)
+        await bootstrap.start_target_runtime(target)
 
-        assert [(r.name, r.levelno, r.msg, r.args) for r in caplog.records] == [
-            (LOGGER_NAME, logging.INFO, "Target container %s-delta is up.", ("demo",))
+        records = bootstrap_records(caplog)
+        assert [(record.name, record.msg) for record in records] == [
+            (LOGGER_NAME, UP_MESSAGE)
         ]
-        assert len(docker.named("ps")) == 1
-        assert sleeps == []
+        assert records[0].getMessage() == "Target container demo-delta is up."
+        assert docker.argv == [COMPOSE_ARGV, POLL_ARGV]
+        assert mock_sleep.await_count == 0
 
-    async def test_success_decided_on_stdout_alone(
-        self, runtime_target, docker, sleeps
-    ):
-        docker.ps = FakeProcess(returncode=1, stdout=b"Up 3 seconds \xff\n")
+    async def test_poll_arguments(self, target, docker):
+        await bootstrap.start_target_runtime(target)
 
-        await bootstrap.start_target_runtime(runtime_target)
-
-        assert len(docker.named("ps")) == 1
-
-    async def test_up_on_stderr_is_not_success(self, runtime_target, docker, sleeps):
-        docker.ps = FakeProcess(stdout=b"Exited (0)\n", stderr=b"Up")
-
-        with pytest.raises(TimeoutError) as raised:
-            await bootstrap.start_target_runtime(runtime_target)
-
-        assert str(raised.value) == (
-            "Container demo-delta did not report an 'Up' status after 30 attempts."
-        )
-        assert len(docker.named("ps")) == 30
-        assert sleeps == [2] * 30
-
-    async def test_poll_arguments(self, runtime_target, docker):
-        await bootstrap.start_target_runtime(runtime_target)
-
-        [(argv, kwargs)] = docker.named("ps")
-        assert list(argv) == [
-            "docker",
-            "ps",
-            "--filter",
-            "name=demo-delta",
-            "--format",
-            "{{.Status}}",
-        ]
+        args, kwargs = docker.calls[1]
+        assert args == POLL_ARGV
         assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
         assert kwargs["stdout"] == asyncio.subprocess.PIPE
         assert kwargs["stderr"] == asyncio.subprocess.PIPE
         assert kwargs["start_new_session"] is True
+        assert "shell" not in kwargs
+
+    async def test_success_decided_on_stdout_alone(
+        self, target, docker, mock_sleep
+    ):
+        docker.poll = (1, b"Up 2 seconds\n", b"warning")
+
+        await bootstrap.start_target_runtime(target)
+
+        assert docker.argv == [COMPOSE_ARGV, POLL_ARGV]
+        assert mock_sleep.await_count == 0
+
+    async def test_up_on_stderr_is_not_success(self, target, docker, mock_sleep):
+        docker.poll = (0, b"Exited (0)\n", b"Up")
+
+        with pytest.raises(TimeoutError) as caught:
+            await bootstrap.start_target_runtime(target)
+
+        assert str(caught.value) == NEVER_UP
+
+    async def test_exhaustion_sleeps_after_every_attempt(
+        self, target, docker, mock_sleep
+    ):
+        docker.poll = (1, b"", b"cannot connect to the daemon")
+
+        with pytest.raises(TimeoutError) as caught:
+            await bootstrap.start_target_runtime(target)
+
+        assert str(caught.value) == NEVER_UP
+        assert mock_sleep.call_count == 30
+        assert mock_sleep.await_args_list == [call(2)] * 30
+        assert docker.argv == [COMPOSE_ARGV, *[POLL_ARGV] * 30]
 
 
-# --- Bounded waits and process groups, on real child processes --------------
+# ---------------------------------------------------------------------------
+# Bounded subprocesses, with real child processes standing in for docker
+# ---------------------------------------------------------------------------
+
+# Each leaves a background grandchild holding the pipes; "$PIDFILE" gets its pid.
+HANGS = {
+    "child-waits": 'sleep 30 & echo $! > "$PIDFILE"; wait',
+    "child-exited": 'sleep 30 & echo $! > "$PIDFILE"; exit 0',
+}
+COMPOSE_TIMED_OUT = "`docker compose up` did not finish within 0.3 seconds."
 
 
-class StandIn:
-    """Runs a shell script in place of each `docker` call, with the same kwargs."""
+def is_dead(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return stat.rsplit(")", 1)[1].split()[0] == "Z"
+
+
+class StandIns:
+    """Runs a shell script in place of each ``docker`` call, same kwargs."""
 
     def __init__(self, directory: Path, real_exec):
-        self.directory = directory
+        self.pidfile = directory / "grandchild.pid"
         self.real_exec = real_exec
-        self.scripts = {"compose": ["exit 0"], "ps": ["echo 'Up 1 second'"]}
-        self.verbs = []
-        self.prepare = lambda proc: None
+        self.compose = "exit 0"
+        self.polls = ["echo 'Up 1 second'"]
+        self.argv: list[tuple] = []
+        self.processes: list[asyncio.subprocess.Process] = []
+        self.started = asyncio.Event()
+        self.hang_wait = False
 
-    def hang(self, *, parent_exits: bool) -> str:
-        """A script leaving a background grandchild that holds both pipes."""
-        ending = "exit 0" if parent_exits else "wait"
-        return f"sleep 30 & echo $! > '{self.directory}/grandchild'; {ending}"
+    def hang(self, kind: str) -> str:
+        return HANGS[kind].replace("$PIDFILE", str(self.pidfile))
 
-    async def __call__(self, *argv, **kwargs):
-        verb = argv[1]
-        self.verbs.append(verb)
-        script = self.scripts[verb].pop(0)
-        proc = await self.real_exec("sh", "-c", script, **kwargs)
-        self.prepare(proc)
-        return proc
+    async def exec(self, *args, **kwargs):
+        self.argv.append(args)
+        if args[1] == "compose":
+            script = self.compose
+        else:
+            script = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+        process = await self.real_exec("sh", "-c", script, **kwargs)
+        self.processes.append(process)
+        if self.hang_wait:
+            process.wait = asyncio.Event().wait
+        if script != "exit 0":
+            self.started.set()
+        return process
 
-    async def grandchild(self) -> int:
-        record = self.directory / "grandchild"
-        for _ in range(200):
-            if record.exists() and record.read_text().strip():
-                return int(record.read_text())
-            await REAL_SLEEP(0.01)
-        raise AssertionError("the grandchild never started")
+    def grandchild(self) -> int:
+        return int(self.pidfile.read_text())
 
-    async def assert_grandchild_dead(self) -> None:
-        stat = Path(f"/proc/{await self.grandchild()}/stat")
-        for _ in range(200):
-            try:
-                state = stat.read_text().rsplit(")", 1)[1].split()[0]
-            except (FileNotFoundError, ProcessLookupError):
-                return
-            if state in ("Z", "X"):
-                return
-            await REAL_SLEEP(0.01)
-        raise AssertionError("the grandchild is still running")
+    async def assert_grandchild_dies(self) -> None:
+        pid = self.grandchild()
+        deadline = time.monotonic() + 3
+        while not is_dead(pid):
+            assert time.monotonic() < deadline, f"grandchild {pid} is alive"
+            time.sleep(0.02)
+        # The pipes reach end of file once no process holds them.
+        for process in self.processes:
+            for stream in (process.stdout, process.stderr):
+                await asyncio.wait_for(stream.read(), timeout=2)
 
 
 @pytest.fixture
-def stand_in(tmp_path, monkeypatch):
-    fake = StandIn(tmp_path, asyncio.create_subprocess_exec)
-    monkeypatch.setattr(bootstrap.asyncio, "create_subprocess_exec", fake)
-    yield fake
-    # A failing test must not leave its grandchild running.
-    record = tmp_path / "grandchild"
-    if record.exists():
-        with contextlib.suppress(ProcessLookupError, ValueError):
-            os.kill(int(record.read_text()), signal.SIGKILL)
+def stand_ins(tmp_path, monkeypatch):
+    recorder = StandIns(tmp_path, asyncio.create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder.exec)
+    yield recorder
+    # Do not leave a sleeper behind when a test fails.
+    if recorder.pidfile.exists() and not is_dead(recorder.grandchild()):
+        os.kill(recorder.grandchild(), signal.SIGKILL)
 
 
-PARENT_EXITS = pytest.mark.parametrize(
-    "parent_exits", [False, True], ids=["parent-waits", "parent-exited"]
-)
-COMPOSE_TIMEOUT_MESSAGE = "`docker compose up` did not finish within 0.3 seconds."
-
-
-class TestBoundedProcesses:
+class TestBoundedSubprocesses:
     def test_bounds(self):
         assert bootstrap._COMPOSE_UP_TIMEOUT_SECONDS == 900
         assert bootstrap._DOCKER_PS_TIMEOUT_SECONDS == 10
+        assert bootstrap._HEALTH_CHECK_ATTEMPTS == 30
 
-    async def _compose_times_out(self, root, stand_in, monkeypatch) -> None:
+    @staticmethod
+    async def assert_compose_times_out(target, stand_ins, monkeypatch, kind):
         monkeypatch.setattr(bootstrap, "_COMPOSE_UP_TIMEOUT_SECONDS", 0.3)
-        started = time.monotonic()
+        stand_ins.compose = stand_ins.hang(kind)
 
-        with pytest.raises(bootstrap.BootstrapError) as raised:
-            await bootstrap.start_target_runtime(root)
+        with pytest.raises(bootstrap.BootstrapError) as caught:
+            await asyncio.wait_for(
+                bootstrap.start_target_runtime(target), timeout=5
+            )
 
-        assert time.monotonic() - started < 5
-        assert str(raised.value) == COMPOSE_TIMEOUT_MESSAGE
-        assert stand_in.verbs == ["compose"]
-        await stand_in.assert_grandchild_dead()
+        assert str(caught.value) == COMPOSE_TIMED_OUT
+        assert stand_ins.argv == [COMPOSE_ARGV]
+        await stand_ins.assert_grandchild_dies()
 
-    @PARENT_EXITS
-    async def test_hanging_compose(
-        self, runtime_target, stand_in, monkeypatch, parent_exits
+    @pytest.mark.parametrize("kind", HANGS)
+    async def test_hanging_compose_is_killed(
+        self, target, stand_ins, monkeypatch, kind
     ):
-        stand_in.scripts["compose"] = [stand_in.hang(parent_exits=parent_exits)]
+        await self.assert_compose_times_out(target, stand_ins, monkeypatch, kind)
 
-        await self._compose_times_out(runtime_target, stand_in, monkeypatch)
-
-    @PARENT_EXITS
-    async def test_hanging_first_poll_is_a_failed_attempt(
-        self, runtime_target, stand_in, monkeypatch, sleeps, parent_exits
+    @pytest.mark.parametrize("kind", HANGS)
+    async def test_hanging_poll_is_a_failed_poll(
+        self, target, stand_ins, monkeypatch, mock_sleep, kind
     ):
         monkeypatch.setattr(bootstrap, "_DOCKER_PS_TIMEOUT_SECONDS", 0.3)
-        stand_in.scripts["ps"].insert(0, stand_in.hang(parent_exits=parent_exits))
+        stand_ins.polls = [stand_ins.hang(kind), "echo 'Up 1 second'"]
 
-        await bootstrap.start_target_runtime(runtime_target)
+        await bootstrap.start_target_runtime(target)
 
-        assert stand_in.verbs == ["compose", "ps", "ps"]
-        assert sleeps == [2]
-        await stand_in.assert_grandchild_dead()
+        assert mock_sleep.await_args_list == [call(2)]
+        assert stand_ins.argv == [COMPOSE_ARGV, POLL_ARGV, POLL_ARGV]
+        await stand_ins.assert_grandchild_dies()
 
-    @pytest.mark.parametrize("verb", ["compose", "ps"])
-    async def test_cancellation_kills_the_group(
-        self, runtime_target, stand_in, verb
-    ):
-        stand_in.scripts[verb] = [stand_in.hang(parent_exits=False)]
-        task = asyncio.create_task(bootstrap.start_target_runtime(runtime_target))
-        await stand_in.grandchild()
+    @pytest.mark.parametrize("during", ["compose", "poll"])
+    async def test_cancellation_kills_the_group(self, target, stand_ins, during):
+        if during == "compose":
+            stand_ins.compose = stand_ins.hang("child-waits")
+        else:
+            stand_ins.polls = [stand_ins.hang("child-waits")]
+        task = asyncio.create_task(bootstrap.start_target_runtime(target))
+        # Set only once create_subprocess_exec has returned the process.
+        await asyncio.wait_for(stand_ins.started.wait(), timeout=5)
+        deadline = time.monotonic() + 5
+        while not (stand_ins.pidfile.exists() and stand_ins.pidfile.read_text()):
+            assert time.monotonic() < deadline
+            await asyncio.sleep(0.01)
 
         task.cancel()
 
         with pytest.raises(asyncio.CancelledError):
-            await task
-        await stand_in.assert_grandchild_dead()
+            await asyncio.wait_for(task, timeout=5)
+        await stand_ins.assert_grandchild_dies()
 
-    async def test_process_lookup_error_from_kill_is_suppressed(
-        self, runtime_target, stand_in, monkeypatch
+    async def test_lookup_error_from_killpg_is_suppressed(
+        self, target, stand_ins, monkeypatch
     ):
         real_killpg = os.killpg
 
-        def kill_then_raise(group, signum):
-            real_killpg(group, signum)
+        def killpg(group, signal_number):
+            real_killpg(group, signal_number)
             raise ProcessLookupError
 
-        monkeypatch.setattr(bootstrap.os, "killpg", kill_then_raise)
-        stand_in.scripts["compose"] = [stand_in.hang(parent_exits=False)]
+        monkeypatch.setattr(os, "killpg", killpg)
 
-        await self._compose_times_out(runtime_target, stand_in, monkeypatch)
+        await self.assert_compose_times_out(
+            target, stand_ins, monkeypatch, "child-waits"
+        )
 
-    async def test_hanging_reap_is_bounded(
-        self, runtime_target, stand_in, monkeypatch
-    ):
-        async def never():
-            await asyncio.Event().wait()
+    async def test_reap_is_bounded(self, target, stand_ins, monkeypatch):
+        stand_ins.hang_wait = True
+        started = time.monotonic()
 
-        stand_in.prepare = lambda proc: setattr(proc, "wait", never)
-        stand_in.scripts["compose"] = [stand_in.hang(parent_exits=False)]
+        await self.assert_compose_times_out(
+            target, stand_ins, monkeypatch, "child-waits"
+        )
 
-        await self._compose_times_out(runtime_target, stand_in, monkeypatch)
+        assert time.monotonic() - started < 5

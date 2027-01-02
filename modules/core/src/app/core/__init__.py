@@ -1,6 +1,6 @@
 """Delta Core - Foundation Intelligence Stack"""
 
-# Eager imports: a missing or misnamed export fails here, at import time.
+# Eager on purpose: a missing or misnamed export fails here, at import time.
 from .agents.engineering import LSEAgent
 from .config_loader import (
     get_default_claude_model,

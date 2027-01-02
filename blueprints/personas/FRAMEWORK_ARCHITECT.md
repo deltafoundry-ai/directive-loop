@@ -204,6 +204,15 @@ record is too. One row per review, from three sources:
   check, a gate rerun, a public-document audit or the next build's review. An escape is added to
   its build's row when it surfaces.
 
+**Model cost is a consumption figure, not a bill.** The Operator pays a flat subscription, so no
+run's dollar figure is money spent. It is quoted because one number weighs what a token count
+hides: which model ran, and what kind each token was. `scripts/session_time.sh` computes it from the
+session transcripts: each request's uncached input, output, cache reads and cache writes, each at
+its model's API list price per million tokens, at standard rates (no batch discount, fast mode or
+regional multiplier). Quote cost this way wherever you report one (a register row, a finish, a
+projection), with the token counts beside it. When the script says it left out requests on an
+unpriced model, add that model's row from the public price page before you quote the figure.
+
 Run `scripts/build_reach.sh <build>` before the brief and give every line it prints to the
 reviewer: each one is a tool call that reached outside the build. At each close packet, read the
 register against the sizing rules (`ADVERSARIAL_REVIEWER.md` §Sizing the Review). Over several
@@ -228,7 +237,9 @@ the line; or as a false positive with the reason. Write every disposition to
 positive: `deltactl next` reads the record's existence as this step done. An unread warning is a
 detector nobody runs. In the same pass, run `scripts/carried_citations.sh <build>`, which lists each
 line that cites carried text its milestone does not hold, or that hands the coder to the carried
-text without naming a section (read the carried text: does it hold what the line leaves out?), dispose of every line it prints in the same
+text without naming a section (read the carried text: does it hold what the line leaves out?). It also lists a merged
+"directly before or after" whose carried text keeps the two sides apart, a "Carried … tests" line that names a case
+number its carried text does not hold, and a file whose carried heading appears twice. Dispose of every line it prints in the same
 record, and write there that it ran, even when it printed none. Then run `deltactl eval anchors --directive <d> --build <build>` with and
 without `--golden` for every directive in the plan, read every WEAK and DARK row, and give the
 results to the Adversarial Reviewer with the warning dispositions. Run both again after any
@@ -315,10 +326,22 @@ Checks that a green build does not imply, each learned from a target that had it
    parent's suite kills: the ledger leaves' mutants, plus the AR's part-3 sample of the parent's
    tests the build does not define and of the previous review's proved guards
    (`ADVERSARIAL_REVIEWER.md`, Mode 2). Until that sample is in, the
-   re-apply list is open; never record it as none. A widening the review stopped at its cost cap
-   also leaves the list open, and the review's stop record is its plan: the finish is a
-   promotion-triage measurement that reports verdicts, and each lost guard it finds is graded by
-   reach (one with a reader is re-applied as below; an interior one is declined with its reason).
+   re-apply list is open; never record it as none. The review draws ten per pool and stops, so its
+   sample leaves the list open too, and its stop record is the finish's plan. The finish runs after
+   the release and before the next plan of the same directives; once the next build is promoted, the
+   old suite is no one's oracle. It is a promotion-triage measurement that reports verdicts, and each
+   lost guard it finds is graded by reach (one with a reader is re-applied as below; an interior one
+   is declined with its reason).
+   The framework's finish is a close reading of every entry the review left unsampled. For each old
+   test, list every property it asserts and the build assertion that would fail if the build's code
+   broke it. A property with no such assertion gets one edit of the build's code, kept only when the
+   build's whole suite passes and the old test fails. A single quick reading settles too readily, and
+   a sweep of generated mutants finds few of the guards reading finds. Read a random half first,
+   drawn within each directive, and read the second half unless the first found almost no lost guard
+   with a reader. Record the finish's elapsed time, tokens and model cost at list
+   price (computed as the Mode-2 register's) beside its verdicts.
+   A satellite's pool is finished by the project's architect (the project kit's
+   `PROJECT_ARCHITECT.md` §8).
    A guard whose property the build's suite does not test is re-applied in
    the parent's first change after the release, with a golden REQUIRED property so that the next build writes
    it. A parent-only test, which a target must not write, goes in

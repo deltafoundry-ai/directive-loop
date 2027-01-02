@@ -1,23 +1,25 @@
-"""The planner agent: model bindings, plan routing, generation and parsing."""
+"""The Lead Systems Engineer agent: turns a directive into a milestone plan."""
 
 import asyncio
-import contextlib
 import logging
+import os
 import re
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import httpx
 
 import app.core.llm_factory as llm_factory
-from app.core.config_loader import get_default_gemini_model, load_workflow_config
+from app.core.config_loader import get_default_gemini_model
 from app.core.state import GraphState
 from app.core.utils import resolve_blueprints_dir, strip_markdown_fences
 
 logger = logging.getLogger(__name__)
 
 _PROVIDER = "google"
-_MAX_OUTPUT_TOKENS = 65536  # Amendment #146
+# One ceiling for reasoning and content together on thinking models.
+_MAX_OUTPUT_TOKENS = 65536
 _LSE_PERSONA_FILENAME = "LEAD_SYSTEMS_ENGINEER.md"
 _PLANNING_FORMAT_OVERRIDE = (
     "For this planning step ONLY, output a brief numbered list. "
@@ -25,32 +27,12 @@ _PLANNING_FORMAT_OVERRIDE = (
 )
 _PLAN_ORDINAL_RE = re.compile(r"^(\d+)\.\s+(.*)$")
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+# Underscore only: a hyphenated one-off such as SD-DOCS is not SD-class.
 _SD_CLASS_RE = re.compile(r"^SD_\d+")
-_MILESTONE_FILENAME_RE = re.compile(r"^MILESTONE_(\d+)\.md$")
-
-# Stage 6.5 scoping: code masking, golden structure and section lists.
-_FENCE_RE = re.compile(r"^\s*`{3,}")
-_INLINE_CODE_RE = re.compile(r"(`+)([^`]*)\1")
-_GOLDEN_BULLET_RE = re.compile(r"^(\d+)\.\s")
-_COVERAGE_MAP_RE = re.compile(r"\(Covers Contract\s+([^)]+)\)")
-_GLOBAL_SECTIONS_RE = re.compile(r"^\*\*Global sections:\*\*[ \t]*(\S.*)$", re.MULTILINE)
-_SECTION_SEPARATOR_RE = re.compile(r"[+,]")
-_RANGE_DASH_RE = re.compile("[-\N{EN DASH}\N{EM DASH}]")
-_SECTION_TOKEN_RE = re.compile("\N{SECTION SIGN}?" r"\d+(?:\.\d+)*")
-_SECTION_ID_RE = re.compile(r"\d+(?:\.\d+)*")
-# A numbered contract heading: group 1 is the `#` run, group 2 the bare section id.
-_CONTRACT_HEADING_RE = re.compile(r"^(#{2,4})\s+(\d+(?:\.\d+)*)", re.MULTILINE)
-_DEEPEST_HEADING_LEVEL = 4
-
-# Each tag marker is written as two adjacent literals so that stripping tags from
-# text that quotes this source cannot cut the pattern itself.
-_WRAPPED_PRODUCES_TAG_RE = re.compile(r"[ \t]*`?@" r"produces:[ \t]*\n[ \t]*[A-Za-z0-9_./-]+`?[ \t]?")
-_PRODUCES_TAG_RE = re.compile(r"`?@" r"produces:\s*[^\s`]+`?[ \t]?")
-_PARENTHESIZED_TAGS_RE = re.compile(r"[ \t]*\((?:[ \t]*`?@" r"produces:\s*[^\s`]+`?,?)+[ \t]*\)")
-_EMPTY_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)?\s*$")
-
-_PRECEDENCE_RULE = "Precedence Rule: When Plan Context and Contract disagree on a prescription, follow the Contract."
-
+_PRECEDENCE_RULE = (
+    "Precedence Rule: When Plan Context and Contract disagree on a prescription, "
+    "follow the Contract."
+)
 _PROMPT_CONTRACT = (
     "## VERBATIM FIDELITY (CRITICAL)\n\n"
     "Reproduce EVERY prescriptive token exactly as the source states it: function and "
@@ -69,8 +51,8 @@ _PROMPT_CONTRACT = (
     "## ENUMERATION-ARITY PRESERVATION (CRITICAL)\n\n"
     "Every enumeration reaches the milestone at its full arity. The surfaces below are "
     "the authoritative list:\n"
-    "- Acceptance-criteria lists (\N{SECTION SIGN}7.1): carry the contract's acceptance criteria; do "
-    "NOT rewrite them into new per-milestone criteria.\n"
+    "- Acceptance-criteria lists (\N{SECTION SIGN}7.1): carry the contract's "
+    "acceptance criteria; do NOT rewrite them into new per-milestone criteria.\n"
     "- Numbered case-ladders: render every path; do NOT merge branches whose outcomes "
     "coincide.\n"
     '- Test-coverage enumerations: an N-case "Tests must cover" list reaches the '
@@ -78,146 +60,258 @@ _PROMPT_CONTRACT = (
     "- Tables and file inventories: a markdown TABLE is an enumeration; reproduce EVERY "
     "ROW, even when only VERIFYING the listed items.\n"
 )
-
-# Reliable generation: attempts per milestone and the structural completeness guard.
+# Each tag literal is split in two so that the strip cannot cut it out of a text
+# that quotes this source.
+_WRAPPED_PRODUCES_TAG_RE = re.compile(
+    r"[ \t]*`?@" r"produces:[ \t]*\n[ \t]*[A-Za-z0-9_./-]+`?[ \t]?"
+)
+_PRODUCES_TAG_RE = re.compile(r"`?@" r"produces:\s*[^\s`]+`?[ \t]?")
+_PARENTHESIZED_TAGS_RE = re.compile(
+    r"[ \t]*\((?:[ \t]*`?@" r"produces:\s*[^\s`]+`?,?)+[ \t]*\)"
+)
+_EMPTY_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)?\s*$")
+# Code grammar: "~~~" is not a fence, and backticks never pair across lines.
+_FENCE_RE = re.compile(r"^\s*`{3,}")
+_INLINE_CODE_RE = re.compile(r"(`+)([^`]*)\1")
+# A marker with no payload is no coverage map, so the payload must not be optional.
+_COVERAGE_MAP_RE = re.compile(r"\(Covers Contract\s+([^)]+)\)")
+_GOLDEN_BULLET_RE = re.compile(r"^(\d+)\.\s")
+_GLOBAL_SECTIONS_RE = re.compile(
+    r"^\*\*Global sections:\*\*[ \t]*(\S.*)$", re.MULTILINE
+)
+_RANGE_DASH_RE = re.compile("[-\N{EN DASH}\N{EM DASH}]")
+_SECTION_SEPARATOR_RE = re.compile(r"[+,]")
+_SECTION_TOKEN_RE = re.compile("\N{SECTION SIGN}?\\d+(?:\\.\\d+)*")
+_SECTION_ID_RE = re.compile(r"\d+(?:\.\d+)*")
+# Without MULTILINE, finditer over a contract sees only a heading on its first line.
+_CONTRACT_HEADING_RE = re.compile(r"^(#{2,4})\s+(\d+(?:\.\d+)*)", re.MULTILINE)
+# Use with fullmatch: "$" alone also accepts a name that ends in a newline.
+_MILESTONE_FILE_RE = re.compile(r"^MILESTONE_(\d+)\.md$")
 _MILESTONE_GEN_ATTEMPTS = 3
+# What a finished line ends in; "|" lets a trailing table row pass.
+_COMPLETE_LINE_ENDINGS = (
+    ".", "!", "?", ")", "]", "}", '"', "'", "*", "_", "`", "|",
+)  # fmt: skip
 _MILESTONE_TRUNCATION_REMEDY = (
     "re-roll; if it truncates again the section is over-capacity and must be split"
 )
-_COMPLETE_LINE_ENDINGS = (".", "!", "?", ")", "]", "}", '"', "'", "*", "_", "`", "|")
+# httpx.TransportError covers RemoteProtocolError, the timeouts and ConnectError.
 _TRANSPORT_ERRORS = (httpx.TransportError, ConnectionError, TimeoutError)
+
+# Strip-survival sweep.
+_REGEX_LITERAL_RE = re.compile(r"""re\.compile\(\s*r?(?:"[^"\n]*"|'[^'\n]*')""")
+_CODE_SPAN_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+
+# Absence, placeholder-pin and scoped-absence detectors.
+_ABSENCE_AC_RE = re.compile(r"(?i)(?:\bcontains?\s+no\b[^\n]{0,40}\b(?:stubs?|declarations?)\b|\bdoes\s+not\s+(?:declare|define)\b[^\n]{0,20}`|\bno\b[^\n]{0,40}\b(?:method|stub)\b[^\n]{0,30}\b(?:is|are)\s+declared\b|\bdoes\s+not\s+contain\b[^\n]{0,40}\bstubs?\b)")  # fmt: skip  # noqa: E501
+_NO_STUB_CLAUSE_RE = re.compile(r"(?i)\b(?:do\s+not|must\s+not)\b[^\n]{0,40}?\b(?:declare|stub)\b[^\n]{0,80}?`(?:_[A-Za-z]\w*|execute)(?:\(\))?`")  # fmt: skip  # noqa: E501
+_ABSENCE_GUARD_RE = re.compile(r"(?i)inspection-only|no test asserts absence|do not assert (?:the )?absence|verified by (?:code |review )?inspection|\bdo\s+not\b[^\n]{0,40}\bassert\w*\b[^\n]{0,100}\bare\s+absent\b")  # fmt: skip  # noqa: E501
+_PLACEHOLDER_PIN_RE = re.compile(r"(?i)\b(?:asserts?|pytest\.raises)\b[^\n]{0,120}\bNotImplementedError\b")  # fmt: skip  # noqa: E501
+_PLACEHOLDER_SCAN_GUARD_RE = re.compile(r"(?i)\bno\b[^\n]{0,80}\bplaceholder\b|no_placeholder")  # fmt: skip  # noqa: E501
+_SCOPED_ABSENCE_RE = re.compile(r"(?i)\bverify\s+no\b[^\n]{0,160}\bfor\s+\w")
+_BEHAVIOURAL_GUARD_RE = re.compile(r"(?i)\bbehaviou?ral(?:ly)?\b|\bdecoy\b")
+
+# Negated-phrase check.
+_NEGATION_MARK_RE = re.compile(r"(?:\bNOT\b|\bNEVER\b|\(not\b)[ \t]+")
+_PHRASE_END_RE = re.compile(
+    r"[.,;:()\[\]" "\N{EM DASH}\N{EN DASH}" r"!?]|\s-\s|$"
+)
+_NEGATED_BEFORE_RE = re.compile(r"(?i)(?:\bnot\b|\bnever\b|\bno\b|n't\b|\bwithout\b|\brather than\b|\binstead of\b|\bnor\b)[^.;:!?]*$")  # fmt: skip  # noqa: E501
+_NEGATED_PHRASE_WORDS = 3
+
+# Contradicted-signature check.
+_SIGNATURE_NAME_RE = re.compile(r"(?<![\w.])(?:def\s+)?([A-Za-z_]\w*)\(")
+_ARROW_RE = re.compile(r"\s*->\s*")
+_UNION_BAR_RE = re.compile(r"\s*\|\s*(?=[A-Za-z_])")
+_SIGNATURE_SPAN = 600
+_TYPING_ALIASES = {"Dict": "dict", "List": "list", "Tuple": "tuple", "Set": "set", "FrozenSet": "frozenset", "Type": "type"}  # fmt: skip  # noqa: E501
+_BUILTIN_TYPES = frozenset({"dict", "list", "tuple", "set", "frozenset", "str", "int", "float", "bool", "bytes", "None", "object", "type", "complex", "bytearray"})  # fmt: skip  # noqa: E501
+
+# The directive's carried text.
+_CARRY_HEADING = "## Carried from the directive"
+_CARRY_PREAMBLE = (
+    "The text below is the directive's own, copied verbatim. Where it and the "
+    "specification above differ, the text below governs. Each numbered case below "
+    "is a test of every clause it states; a line above that names a case by number "
+    "points to it and does not restate it."
+)
+_CARRIED_FROM_PREFIX = "*From the contract: "
+_CARRY_LINE_RE = re.compile(r"^[ \t]*\*Carry:\*[ \t]*(.+?)[ \t]*$")
+_CARRY_REF_RE = re.compile(
+    "^\N{SECTION SIGN}" r"(\d+(?:\.\d+)*)(?:\s+\[([^\]]+)\])?\s+(\S.*)$"
+)
+_CARRY_ITEM_RE = re.compile(r"^(\()?(\d+)(?(1)\))$")
+_ITEM_MARKER_RE = re.compile(r"^([ \t]*)(?:(\d+)\.|\((\d+)\))[ \t]")
+_GROUP_LEAD_RE = re.compile(r"^[-*][ \t]+\*\*(.+?)\*\*")
+_LIST_BREAK_RE = re.compile(r"^[ \t]*(?:#|[-*+][ \t]|\d+\.[ \t]|\(\d+\)[ \t])")
+_HISTORY_LABEL_RE = re.compile(r"[ \t]*\((?i:amendments?) #[^()\n]*\)")
+
+# Run warnings record.
+_WARNINGS_FILENAME = "WARNINGS.md"
+
+# Coverage-completeness sweep.
+_GATE_SECTIONS_RE = re.compile(r"^\*\*Gate sections:\*\*[ \t]*(\S.*)$", re.MULTILINE)
+
+# Synthesis archive. The manifest pattern keeps a letter suffix such as "5.3b".
+_INDEX_HEADER = (
+    "| N | title | model | prompt bytes | excerpt bytes | sections in slice |"
+)
+_INDEX_SEPARATOR = "|---|---|---|---|---|---|"
+_INDEX_ROW_RE = re.compile(r"^\| (\d+) \|")
+_MANIFEST_HEADING_RE = re.compile(r"^#{2,4}\s+(\d+(?:\.\d+)*[a-z]?)", re.MULTILINE)
+
+# Milestone writer: the heading stamp and the title's local-label strip.
+_GENERATED_HEADING_RE = re.compile(r"^###\s+Milestone\b[^\n:]*:?", re.MULTILINE)
+_LOCAL_LABEL_LEAD_RE = re.compile(
+    r"^[ \t]*M\d+(?:[ \t]+[-" "\N{EN DASH}\N{EM DASH}" r"]|:)[ \t]+(?=\S)"
+)
+_LOCAL_LABEL_TAIL_RE = re.compile(r"(?<=\S)[ \t]*\(M\d+\)[ \t]*$")
 
 
 def _load_lse_persona() -> str:
-    """Return the planner persona; raise RuntimeError when the file is absent."""
+    """Return the persona text; a missing file is a broken install and raises."""
     persona_path = resolve_blueprints_dir() / "personas" / _LSE_PERSONA_FILENAME
     if not persona_path.is_file():
-        raise RuntimeError(f"LSE persona file not found: {persona_path}")
+        raise RuntimeError(
+            f"LSE persona file not found: {persona_path}. "
+            "Planning cannot run without it."
+        )
     return persona_path.read_text(encoding="utf-8")
 
 
 def _normalize_section_id(token: str) -> str:
-    """Return `token` without surrounding whitespace or leading section signs."""
-    return token.strip().lstrip("\N{SECTION SIGN}").strip()
-
-
-def _blank(text: str) -> str:
-    """Return `text` with every character except line breaks replaced by a space."""
-    return re.sub(r"[^\r\n]", " ", text)
+    """Return ``token`` without surrounding whitespace or leading section signs."""
+    return re.sub("^[\\s\N{SECTION SIGN}]+", "", token.strip())
 
 
 def _mask_code(text: str) -> str:
-    """Return `text` with fenced blocks and inline code spans blanked.
+    """Return ``text`` with fenced blocks and inline code spans turned to spaces.
 
-    Length, offsets and line breaks are kept. An unterminated fence masks to the
-    end of the text, and backticks pair within one line only.
+    Length, offsets and line breaks are kept. A fence that is never closed
+    masks through the end of the text.
     """
     masked = []
-    fenced = False
-    for line in text.split("\n"):
-        if _FENCE_RE.match(line):
-            fenced = not fenced
-            masked.append(_blank(line))
-        elif fenced:
-            masked.append(_blank(line))
+    in_fence = False
+    for line in text.splitlines(keepends=True):
+        body = line.splitlines()[0]
+        if _FENCE_RE.match(body):
+            in_fence = not in_fence
+            code = " " * len(body)
+        elif in_fence:
+            code = " " * len(body)
         else:
-            masked.append(_INLINE_CODE_RE.sub(lambda span: _blank(span.group()), line))
-    return "\n".join(masked)
+            code = _INLINE_CODE_RE.sub(lambda span: " " * len(span.group()), body)
+        masked.append(code + line[len(body) :])
+    return "".join(masked)
 
 
-def _expand_section_chunk(chunk: str) -> List[str]:
-    """Return the section ids of one separator-free chunk of a section list."""
-    if not _RANGE_DASH_RE.search(chunk):
-        return [_normalize_section_id(token) for token in _SECTION_TOKEN_RE.findall(chunk)]
+def _expand_dash_chunk(chunk: str) -> List[str]:
+    """Return the ids of a chunk that holds a dash.
 
-    # Only a part blank before normalising is dropped: a bare section sign stays, as "".
-    ids = [_normalize_section_id(part) for part in _RANGE_DASH_RE.split(chunk) if part.strip()]
-    if len(ids) != 2 or not all(_SECTION_ID_RE.fullmatch(part) for part in ids):
-        return ids
-
-    start, end = ids
-    head, _, first = start.rpartition(".")
-    end_head, end_dot, last = end.rpartition(".")
-    if end_dot and end_head != head:
-        return [start, end]
-    prefix = f"{head}." if head else ""
-    if int(last) < int(first):
-        return [start, f"{prefix}{last}"]
-    return [f"{prefix}{number}" for number in range(int(first), int(last) + 1)]
-
-
-def _parse_section_list(payload: str) -> List[str]:
-    """Return the ids a `+`/`,`-separated section list names, in order, ranges expanded."""
-    return [
-        section
-        for chunk in _SECTION_SEPARATOR_RE.split(payload)
-        for section in _expand_section_chunk(chunk.strip())
+    A well-formed range is expanded over its last component. Anything else
+    keeps every part, normalised.
+    """
+    # Blank is judged before normalising: a bare section sign stays as "".
+    parts = [
+        _normalize_section_id(part)
+        for part in _RANGE_DASH_RE.split(chunk)
+        if part.strip()
     ]
+    if len(parts) != 2 or not all(_SECTION_ID_RE.fullmatch(part) for part in parts):
+        return parts
+    start_head, _, start_tail = parts[0].rpartition(".")
+    end_head, _, end_tail = parts[1].rpartition(".")
+    # An end without a head inherits the start's whole head.
+    if end_head and end_head != start_head:
+        return parts
+    first, last = int(start_tail), int(end_tail)
+    if last < first:
+        return parts
+    prefix = f"{start_head}." if start_head else ""
+    return [f"{prefix}{number}" for number in range(first, last + 1)]
+
+
+def _tokenize_section_list(payload: str) -> List[str]:
+    """Return the section ids of ``payload`` in declaration order, repeats kept."""
+    section_ids: List[str] = []
+    for chunk in _SECTION_SEPARATOR_RE.split(payload):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if _RANGE_DASH_RE.search(chunk):
+            section_ids.extend(_expand_dash_chunk(chunk))
+        else:
+            section_ids.extend(
+                _normalize_section_id(token)
+                for token in _SECTION_TOKEN_RE.findall(chunk)
+            )
+    return section_ids
 
 
 def _extract_golden_path(directive_text: str) -> str | None:
-    """Return the Golden Path body under Distilled Wisdom, or None if absent or empty."""
+    """Return the Golden Path body under Distilled Wisdom, or ``None`` if unusable."""
     wisdom = re.search(r"## Distilled Wisdom[^\n]*\n", directive_text)
     if wisdom is None:
         return None
-    # Keep the heading's newline, so a heading on the very next line still matches.
-    section = directive_text[wisdom.end() - 1 :]
-    section = section.split("\n## ", 1)[0]
-
+    # Each slice keeps its heading's newline, so a heading on the very next
+    # line still reads as a boundary.
+    section = directive_text[wisdom.end() - 1 :].split("\n## ", 1)[0]
     golden = re.search(r"### Golden Path[^\n]*\n", section)
     if golden is None:
         return None
-    body = section[golden.end() - 1 :]
-    next_heading = re.search(r"\n#{1,3} ", body)
-    if next_heading is not None:
-        body = body[: next_heading.start()]
+    body = re.split(r"\n#{1,3} ", section[golden.end() - 1 :], maxsplit=1)[0]
     return body.strip() or None
 
 
 def _parse_plan(plan_text: str) -> List[Tuple[int, str, str]]:
-    """Return `(ordinal, title, scope)` for each top-level numbered entry."""
+    """Return ``(ordinal, title, scope)`` for each unindented numbered entry."""
     entries = []
     for line in plan_text.splitlines():
-        if line != line.lstrip():
+        # An indented "N." line is a sub-list item, not a milestone.
+        if line.startswith((" ", "\t")):
             continue
         line = re.sub(r"^[-*]\s+", "", line)
         match = _PLAN_ORDINAL_RE.match(line)
         if match is None:
             continue
-        remainder = _BOLD_RE.sub(r"\1", match.group(2))
-        title, *scope = re.split(r"(?:[\N{EM DASH}\N{EN DASH}]|:\s)", remainder, maxsplit=1)
+        # Bold goes first: it may wrap the title-scope separator.
+        rest = _BOLD_RE.sub(r"\1", match.group(2))
+        # No bare hyphen: titles contain hyphens.
+        title, *scope = re.split(
+            "(?:[\N{EM DASH}\N{EN DASH}]|:\\s)", rest, maxsplit=1
+        )
         entries.append((int(match.group(1)), title.strip(), "".join(scope).strip()))
     return entries
 
 
 def _strip_produces_tags(text: str) -> str:
-    """Return `text` without its `@produces:` tags; all other text is unchanged."""
-    if "@produces" not in text:
+    """Return ``text`` without its produces annotations; untagged lines are kept."""
+    marker = "@" "produces"
+    if marker not in text:
         return text
-    kept = []
+    # A wrapped tag spans two lines, so it must go before the text is split.
     unwrapped = _WRAPPED_PRODUCES_TAG_RE.sub("\n", text)
+    kept = []
     for line in unwrapped.splitlines(keepends=True):
+        if marker not in line:
+            kept.append(line)
+            continue
         body = line.splitlines()[0]
-        if "@produces" in body:
-            stripped = _PRODUCES_TAG_RE.sub("", _PARENTHESIZED_TAGS_RE.sub("", body))
-            # A line that only mentions the marker held no tag: leave it as it is.
-            if stripped != body:
-                stripped = stripped.rstrip()
-                if _EMPTY_LIST_ITEM_RE.match(stripped):
-                    continue
-                line = stripped + line[len(body) :]
-        kept.append(line)
+        ending = line[len(body) :]
+        stripped = _PRODUCES_TAG_RE.sub("", _PARENTHESIZED_TAGS_RE.sub("", body))
+        if stripped == body:
+            # The line only mentions the marker: it held no tag.
+            kept.append(line)
+            continue
+        stripped = stripped.rstrip()
+        if not _EMPTY_LIST_ITEM_RE.match(stripped):
+            kept.append(stripped + ending)
     return "".join(kept)
 
 
-# Step 6c, strip survival: what the tag strip must not cut.
-_REGEX_LITERAL_RE = re.compile(r"""re\.compile\(\s*r?(?:"[^"\n]*"|'[^'\n]*')""")
-_CODE_SPAN_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
-
-
 def _strip_casualties(text: str) -> List[str]:
-    """Return the regex literals in `text` that the tag strip would alter."""
-    if "@produces" not in text:
+    """Return the regex literals of ``text`` that the produces strip would alter."""
+    if "@" "produces" not in text:
         return []
     stripped = _strip_produces_tags(text)
     return [
@@ -228,16 +322,14 @@ def _strip_casualties(text: str) -> List[str]:
 
 
 def _span_casualties(text: str) -> List[str]:
-    """Return each line holding a code span that quotes a tag among other characters.
-
-    A single-backtick span that is exactly a tag is a declaration, not a casualty.
-    """
-    if "@produces" not in text:
+    """Return the stripped lines whose code spans hold a tag among other text."""
+    marker = "@" "produces"
+    if marker not in text:
         return []
     return [
         line.strip()
         for line in text.splitlines()
-        if "@produces" in line
+        if marker in line
         and any(
             not _PRODUCES_TAG_RE.fullmatch(span.group(0))
             and _PRODUCES_TAG_RE.search(span.group(2))
@@ -246,20 +338,11 @@ def _span_casualties(text: str) -> List[str]:
     ]
 
 
-# Step 9a: absence prescriptions (R1, R2), placeholder pins (R3), scoped absences (R4).
-_ABSENCE_AC_RE = re.compile(r"(?i)(?:\bcontains?\s+no\b[^\n]{0,40}\b(?:stubs?|declarations?)\b|\bdoes\s+not\s+(?:declare|define)\b[^\n]{0,20}`|\bno\b[^\n]{0,40}\b(?:method|stub)\b[^\n]{0,30}\b(?:is|are)\s+declared\b|\bdoes\s+not\s+contain\b[^\n]{0,40}\bstubs?\b)")
-_NO_STUB_CLAUSE_RE = re.compile(r"(?i)\b(?:do\s+not|must\s+not)\b[^\n]{0,40}?\b(?:declare|stub)\b[^\n]{0,80}?`(?:_[A-Za-z]\w*|execute)(?:\(\))?`")
-_ABSENCE_GUARD_RE = re.compile(r"(?i)inspection-only|no test asserts absence|do not assert (?:the )?absence|verified by (?:code |review )?inspection|\bdo\s+not\b[^\n]{0,40}\bassert\w*\b[^\n]{0,100}\bare\s+absent\b")
-_PLACEHOLDER_PIN_RE = re.compile(r"(?i)\b(?:asserts?|pytest\.raises)\b[^\n]{0,120}\bNotImplementedError\b")
-_PLACEHOLDER_SCAN_GUARD_RE = re.compile(r"(?i)\bno\b[^\n]{0,80}\bplaceholder\b|no_placeholder")
-_SCOPED_ABSENCE_RE = re.compile(r"(?i)\bverify\s+no\b[^\n]{0,160}\bfor\s+\w")
-_BEHAVIOURAL_GUARD_RE = re.compile(r"(?i)\bbehaviou?ral(?:ly)?\b|\bdecoy\b")
-
-
 def _scan_absence_prescriptions(text: str) -> List[str]:
-    """Return the unguarded absence lines, then at most one no-stub clause.
+    """Return the lines of ``text`` that prescribe an unmarked absence.
 
-    The clause is looked for only when no line of `text` carries the guard.
+    A no-stub clause counts only when no line of ``text`` carries the guard,
+    and then only the first one.
     """
     lines = text.splitlines()
     hits = [
@@ -268,21 +351,25 @@ def _scan_absence_prescriptions(text: str) -> List[str]:
         if _ABSENCE_AC_RE.search(line) and not _ABSENCE_GUARD_RE.search(line)
     ]
     if not _ABSENCE_GUARD_RE.search(text):
-        hits.extend([line for line in lines if _NO_STUB_CLAUSE_RE.search(line)][:1])
+        for line in lines:
+            if _NO_STUB_CLAUSE_RE.search(line):
+                hits.append(line)
+                break
     return hits
 
 
 def _scan_placeholder_pins(text: str) -> List[str]:
-    """Return the lines that have a test expect a placeholder's NotImplementedError."""
+    """Return the lines that pin a placeholder body to ``NotImplementedError``."""
     return [
         line
         for line in text.splitlines()
-        if _PLACEHOLDER_PIN_RE.search(line) and not _PLACEHOLDER_SCAN_GUARD_RE.search(line)
+        if _PLACEHOLDER_PIN_RE.search(line)
+        and not _PLACEHOLDER_SCAN_GUARD_RE.search(line)
     ]
 
 
 def _scan_scoped_absences(text: str) -> List[str]:
-    """Return the lines that verify an absence for one use without a behavioural test."""
+    """Return the lines that verify a scoped absence other than behaviourally."""
     return [
         line
         for line in text.splitlines()
@@ -290,282 +377,31 @@ def _scan_scoped_absences(text: str) -> List[str]:
     ]
 
 
-# Steps 6d and 9c: the directive's own text, appended to each milestone file.
-_CARRY_HEADING = "## Carried from the directive"
-_CARRY_PREAMBLE = "The text below is the directive's own, copied verbatim. Where it and the specification above differ, the text below governs. Each numbered case below is a test of every clause it states; a line above that names a case by number points to it and does not restate it."
-_CARRY_LINE_RE = re.compile(r"^[ \t]*\*Carry:\*[ \t]*(.+?)[ \t]*$")
-_CARRY_REF_RE = re.compile("^\N{SECTION SIGN}" r"(\d+(?:\.\d+)*)(?:\s+\[([^\]]+)\])?\s+(\S.*)$")
-_CARRY_ITEM_RE = re.compile(r"^(\()?(\d+)(?(1)\))$")
-_ITEM_MARKER_RE = re.compile(r"^([ \t]*)(?:(\d+)\.|\((\d+)\))[ \t]")
-_GROUP_LEAD_RE = re.compile(r"^[-*][ \t]+\*\*(.+?)\*\*")
-_LIST_BREAK_RE = re.compile(r"^[ \t]*(?:#|[-*+][ \t]|\d+\.[ \t]|\(\d+\)[ \t])")
-_HISTORY_LABEL_RE = re.compile(r"[ \t]*\((?i:amendments?) #[^()\n]*\)")
-_CARRIED_FROM_PREFIX = "*From the contract: "
-
-
-def _synthesized_part(text: str) -> str:
-    """Return the part of a milestone file that precedes the carried heading line."""
-    return text.split(f"\n{_CARRY_HEADING}\n", 1)[0]
-
-
-def _golden_bullets(golden_text: str) -> Dict[int, str]:
-    """Return each golden bullet's text, keyed by the bullet's own ordinal.
-
-    An unindented numbered line opens a bullet, which runs until the next one or
-    until a line starting `#` or `**[`.
-    """
-    bullets: Dict[int, List[str]] = {}
-    current: Optional[List[str]] = None
-    for line in golden_text.splitlines():
-        opening = _GOLDEN_BULLET_RE.match(line)
-        if opening is not None:
-            current = bullets[int(opening.group(1))] = [line]
-        elif line.startswith(("#", "**[")):
-            current = None
-        elif current is not None:
-            current.append(line)
-
-    for lines in bullets.values():
-        # The opening line is never blank, so only the tail can be.
-        while not lines[-1].strip():
-            lines.pop()
-    return {ordinal: "\n".join(lines) for ordinal, lines in bullets.items()}
-
-
-def _contract_section(contract_text: str, section: str) -> str | None:
-    """Return the body of the contract heading numbered `section`, or None.
-
-    The body keeps sub-sections and unnumbered headings, and ends at the next
-    numbered heading of the same or a higher level.
-    """
-    # Masking keeps offsets, so these matches index into the original text.
-    headings = list(_CONTRACT_HEADING_RE.finditer(_mask_code(contract_text)))
-    for index, heading in enumerate(headings):
-        if heading.group(2) != section:
-            continue
-        newline = contract_text.find("\n", heading.end())
-        start = len(contract_text) if newline < 0 else newline + 1
-        end = next(
-            (
-                other.start()
-                for other in headings[index + 1 :]
-                if len(other.group(1)) <= len(heading.group(1))
-            ),
-            len(contract_text),
-        )
-        return contract_text[start:end]
-    return None
-
-
-def _contract_group(section_text: str, label: str) -> List[str]:
-    """Return the lines of the one group whose bold lead starts with `label`.
-
-    Raises ValueError unless exactly one line of the section leads such a group.
-    """
-    label_re = re.compile(rf"{re.escape(label)}(?![\w-])")
-    lines = section_text.splitlines()
-    starts = [
-        index
-        for index, line in enumerate(lines)
-        if (lead := _GROUP_LEAD_RE.match(line)) and label_re.match(lead.group(1))
-    ]
-    if len(starts) != 1:
-        raise ValueError(f"{len(starts)} groups led by [{label}], not one")
-
-    start = starts[0]
-    end = next(
-        (
-            index
-            for index in range(start + 1, len(lines))
-            if lines[index].strip() and not lines[index].startswith((" ", "\t"))
-        ),
-        len(lines),
-    )
-    return lines[start:end]
-
-
-def _parse_carry_items(spec: str) -> Tuple[List[int], bool]:
-    """Return the item numbers `spec` names, as written, and whether they read `(n)`."""
-    numbers: List[int] = []
-    styles = set()
-    for part in (piece.strip() for piece in spec.split(",")):
-        bounds = [_CARRY_ITEM_RE.fullmatch(bound.strip()) for bound in _RANGE_DASH_RE.split(part)]
-        if len(bounds) > 2 or not all(bounds):
-            raise ValueError(f"{part!r} is not an item number or range")
-        first, last = int(bounds[0].group(2)), int(bounds[-1].group(2))
-        if last < first:
-            raise ValueError(f"{part!r} runs backwards")
-        styles.update(bound.group(1) is not None for bound in bounds)
-        numbers.extend(range(first, last + 1))
-
-    if len(styles) > 1:
-        raise ValueError("it mixes (n) and n items")
-    return numbers, True in styles
-
-
-def _carry_items(block: str, parenthesized: bool) -> Tuple[List[str], Dict[int, str], set[int]]:
-    """Return `(lead_lines, items, lazy)` for the items of one marker style in `block`.
-
-    `lead_lines` precede the first item. `lazy` numbers the items ended by a plain
-    line that follows their text directly.
-    """
-    lines = block.splitlines()
-    style_group = 3 if parenthesized else 2
-    markers = [_ITEM_MARKER_RE.match(line) for line in lines]
-    depth = min(
-        (len(marker.group(1)) for marker in markers if marker and marker.group(style_group)),
-        default=0,
-    )
-
-    lead: List[str] = []
-    found: List[Tuple[int, List[str]]] = []
-    lazy: set[int] = set()
-    seen: set[int] = set()
-    current: Optional[int] = None
-    for line, marker in zip(lines, markers):
-        indent = len(line) - len(line.lstrip(" \t"))
-        if marker and marker.group(style_group) and indent == depth:
-            ends_current = True
-        else:
-            ends_current = bool(line.strip()) and indent <= depth
-
-        if current is not None and ends_current:
-            if found[-1][1][-1].strip() and not _LIST_BREAK_RE.match(line):
-                lazy.add(current)
-            current = None
-
-        if marker and marker.group(style_group) and indent == depth:
-            number = int(marker.group(style_group))
-            # A repeated number is read past: the first item with it wins.
-            current = None if number in seen else number
-            if current is not None:
-                seen.add(number)
-                found.append((number, [line]))
-        elif current is not None:
-            found[-1][1].append(line)
-        elif not seen:
-            lead.append(line)
-
-    items = {number: "\n".join(item_lines).rstrip() for number, item_lines in found}
-    return lead, items, lazy
-
-
-def _resolve_carry_ref(ref: str, contract_text: str) -> Tuple[str, List[Tuple[int, int, bool]]]:
-    """Return the block one reference routes and its `(number, line count, lazy)` items.
-
-    Raises ValueError when the reference does not name items the contract has.
-    """
-    match = _CARRY_REF_RE.fullmatch(ref)
-    if match is None:
-        raise ValueError("it is not of the form \N{SECTION SIGN}<section> [<group>] <items>")
-    section, label, spec = match.groups()
-
-    block = _contract_section(contract_text, section)
-    if block is None:
-        raise ValueError(f"the contract has no \N{SECTION SIGN}{section}")
-    if label is not None:
-        block = "\n".join(_contract_group(block, label))
-
-    numbers, parenthesized = _parse_carry_items(spec)
-    lead, items, lazy = _carry_items(block, parenthesized)
-    wanted = list(dict.fromkeys(numbers))
-    missing = [str(number) for number in wanted if number not in items]
-    if missing:
-        raise ValueError(f"no item {', '.join(missing)} there")
-
-    parts = [f"{_CARRIED_FROM_PREFIX}{ref}*"]
-    # Only a group has a lead to copy: a section's intro is not routed.
-    if label is not None:
-        parts.append("\n".join(lead).rstrip())
-    parts.append("\n".join(items[number] for number in wanted))
-    triples = [(number, items[number].count("\n") + 1, number in lazy) for number in wanted]
-    return "\n\n".join(parts), triples
-
-
-def _carry_resolutions(
-    golden_text: str, contract_text: str
-) -> Dict[int, List[Tuple[str, str, List[Tuple[int, int, bool]]]]]:
-    """Return `(ref, text, items)` for every reference of every golden bullet.
-
-    Raises RuntimeError naming the bullet and the first reference that fails.
-    """
-    resolutions = {}
-    for ordinal, bullet in _golden_bullets(golden_text).items():
-        resolved = []
-        for line in bullet.split("\n"):
-            carry = _CARRY_LINE_RE.match(line)
-            if carry is None:
-                continue
-            for ref in (piece.strip() for piece in carry.group(1).split(";")):
-                if not ref:
-                    continue
-                try:
-                    text, items = _resolve_carry_ref(ref, contract_text)
-                except ValueError as exc:
-                    raise RuntimeError(
-                        f"Golden bullet {ordinal} carries an unresolvable reference {ref!r}: {exc}."
-                    ) from exc
-                resolved.append((ref, text, items))
-        resolutions[ordinal] = resolved
-    return resolutions
-
-
-def _carry_appendices(golden_text: str, contract_text: str) -> Dict[int, str]:
-    """Return each golden bullet's appendix: the bullet, then what its references route."""
-    bullets = _golden_bullets(golden_text)
-    appendices = {}
-    for ordinal, resolved in _carry_resolutions(golden_text, contract_text).items():
-        appendix = "\n\n".join([bullets[ordinal], *(text for _, text, _ in resolved)])
-        appendices[ordinal] = _HISTORY_LABEL_RE.sub("", _strip_produces_tags(appendix))
-    return appendices
-
-
-def _read_for_sweep(path: Path) -> str | None:
-    """Return the synthesized part of a milestone file, or None when it cannot be read."""
-    text = _read_whole_for_sweep(path)
-    return None if text is None else _synthesized_part(text)
-
-
-def _read_whole_for_sweep(path: Path) -> str | None:
-    """Return a whole milestone file, or None, with a warning, when it cannot be read."""
-    try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, ValueError) as exc:
-        logger.warning("Could not read %s for the warning sweep: %s", path, exc)
-        return None
-
-
-# Step 9e: a phrase the directive states only negated.
-_NEGATION_MARK_RE = re.compile(r"(?:\bNOT\b|\bNEVER\b|\(not\b)[ \t]+")
-_PHRASE_END_RE = re.compile(r"[.,;:()\[\]" "\N{EM DASH}\N{EN DASH}" r"!?]|\s-\s|$")
-_NEGATED_BEFORE_RE = re.compile(r"(?i)(?:\bnot\b|\bnever\b|\bno\b|n't\b|\bwithout\b|\brather than\b|\binstead of\b|\bnor\b)[^.;:!?]*$")
-_NEGATED_PHRASE_WORDS = 3
-
-
 def _negated_phrases(text: str) -> List[str]:
     """Return the first words of each run that follows a negation mark."""
     phrases: Dict[str, str] = {}
-    for line in text.splitlines():
+    for line in text.split("\n"):
         for mark in _NEGATION_MARK_RE.finditer(line):
-            end = _PHRASE_END_RE.search(line, mark.end())
-            words = line[mark.end() : end.start()].split()
-            if len(words) >= _NEGATED_PHRASE_WORDS:
-                phrase = " ".join(words[:_NEGATED_PHRASE_WORDS])
-                phrases.setdefault(phrase.casefold(), phrase)
+            rest = line[mark.end() :]
+            words = rest[: _PHRASE_END_RE.search(rest).start()].split()
+            if len(words) < _NEGATED_PHRASE_WORDS:
+                continue
+            phrase = " ".join(words[:_NEGATED_PHRASE_WORDS])
+            phrases.setdefault(phrase.casefold(), phrase)
     return list(phrases.values())
 
 
 def _phrase_re(phrase: str) -> re.Pattern:
-    """Return the pattern that finds `phrase` as whole words outside a code span edge."""
+    """Return the pattern that finds ``phrase`` outside a word or a code span."""
     words = r"\s+".join(re.escape(word) for word in phrase.split())
     return re.compile(rf"(?i)(?<![\w`]){words}(?![\w`])")
 
 
 def _unnegated_lines(text: str, pattern: re.Pattern) -> List[int]:
-    """Return the numbers of the lines that state `pattern` with no negation before it."""
+    """Return the numbers of the lines that hold a match with no negation before it."""
     return [
         number
-        for number, line in enumerate(text.splitlines(), start=1)
+        for number, line in enumerate(text.split("\n"), start=1)
         if any(
             not _NEGATED_BEFORE_RE.search(line[: match.start()])
             for match in pattern.finditer(line)
@@ -574,47 +410,35 @@ def _unnegated_lines(text: str, pattern: re.Pattern) -> List[int]:
 
 
 def _unnegated_phrases(text: str, excerpt: str) -> List[Tuple[int, str]]:
-    """Return `(line, phrase)` where the synthesized part drops a carried negation.
+    """Return ``(line, phrase)`` where the plan drops a carried text's negation.
 
-    A phrase the carried part or the contract excerpt also states un-negated is skipped.
+    A phrase that the carried text or ``excerpt`` also states un-negated is
+    skipped. A ``text`` with no carried section has no hits.
     """
-    synthesized, *carried_parts = text.split(f"\n{_CARRY_HEADING}\n", 1)
-    if not carried_parts:
+    synthesized, heading, carried = text.partition(f"\n{_CARRY_HEADING}\n")
+    if not heading:
         return []
-    carried = carried_parts[0]
-
-    hits = []
+    hits: List[Tuple[int, str]] = []
     for phrase in _negated_phrases(carried):
         pattern = _phrase_re(phrase)
         if _unnegated_lines(carried, pattern) or _unnegated_lines(excerpt, pattern):
             continue
-        hits.extend((line, phrase) for line in _unnegated_lines(synthesized, pattern))
+        hits.extend(
+            (line, phrase) for line in _unnegated_lines(synthesized, pattern)
+        )
     return sorted(hits, key=lambda hit: hit[0])
 
 
-# Step 9f: a return type the directive text never states for that name.
-_SIGNATURE_NAME_RE = re.compile(r"(?<![\w.])(?:def\s+)?([A-Za-z_]\w*)\(")
-_ARROW_RE = re.compile(r"\s*->\s*")
-_UNION_BAR_RE = re.compile(r"\s*\|\s*(?=[A-Za-z_])")
-_SIGNATURE_SPAN = 600
-_TYPING_ALIASES = {"Dict": "dict", "List": "list", "Tuple": "tuple", "Set": "set", "FrozenSet": "frozenset", "Type": "type"}
-_BUILTIN_TYPES = frozenset({"dict", "list", "tuple", "set", "frozenset", "str", "int", "float", "bool", "bytes", "None", "object", "type", "complex", "bytearray"})
-_DOTTED_NAME_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
-
-
 def _close_paren(text: str, start: int) -> int:
-    """Return the index of the `)` closing the `(` at `start`, or -1.
-
-    A backtick, or a close beyond the signature span, gives -1.
-    """
+    """Return the index of the ``)`` that closes the ``(`` at ``start``, or -1."""
     depth = 0
     for index in range(start, min(len(text), start + _SIGNATURE_SPAN)):
-        char = text[index]
-        if char == "`":
+        character = text[index]
+        if character == "`":
             return -1
-        if char == "(":
+        if character == "(":
             depth += 1
-        elif char == ")":
+        elif character == ")":
             depth -= 1
             if depth == 0:
                 return index
@@ -622,58 +446,61 @@ def _close_paren(text: str, start: int) -> int:
 
 
 def _return_type(text: str, pos: int) -> str | None:
-    """Return the annotation after the `->` at `pos`, or None when there is no whole one."""
+    """Return the annotation after an arrow at ``pos``, or ``None``."""
     arrow = _ARROW_RE.match(text, pos)
     if arrow is None:
         return None
-
-    end = arrow.end()
-    while True:
-        name = _DOTTED_NAME_RE.match(text, end)
-        if name is None:
-            return None
-        end = name.end()
-        if text.startswith("[", end):
-            depth = 0
-            while end < len(text):
-                char = text[end]
-                if char in "`\n":
-                    return None
-                depth += (char == "[") - (char == "]")
-                end += 1
-                if depth == 0:
-                    break
-            if depth:
+    index = arrow.end()
+    depth = 0
+    while index < len(text):
+        character = text[index]
+        if depth:
+            if character in "`\n":
                 return None
-        bar = _UNION_BAR_RE.match(text, end)
-        if bar is None:
-            return text[arrow.end() : end]
-        end = bar.end()
+            depth += {"[": 1, "]": -1}.get(character, 0)
+            index += 1
+        elif character.isalnum() or character in "_.":
+            index += 1
+        elif character == "[":
+            depth = 1
+            index += 1
+        else:
+            bar = _UNION_BAR_RE.match(text, index)
+            if bar is None:
+                break
+            index = bar.end()
+    if depth:
+        return None
+    return text[arrow.end() : index].rstrip(".") or None
 
 
 def _signatures(text: str) -> List[Tuple[int, str, str]]:
-    """Return `(line, name, return type)` for each `name(...) -> T` in `text`."""
-    found = []
+    """Return ``(line, name, return_type)`` for each signature, in text order."""
+    signatures = []
     for match in _SIGNATURE_NAME_RE.finditer(text):
+        # The match ends just past the opening parenthesis.
         close = _close_paren(text, match.end() - 1)
-        if close < 0:
+        if close == -1:
             continue
-        annotation = _return_type(text, close + 1)
-        if annotation is not None:
-            found.append((text.count("\n", 0, match.start(1)) + 1, match.group(1), annotation))
-    return found
+        returned = _return_type(text, close + 1)
+        if returned is None:
+            continue
+        line = text.count("\n", 0, match.start(1)) + 1
+        signatures.append((line, match.group(1), returned))
+    return signatures
 
 
 def _split_top(text: str, sep: str) -> List[str]:
-    """Split `text` on the character `sep` wherever no bracket or parenthesis is open."""
-    parts = []
-    depth = start = 0
-    for index, char in enumerate(text):
-        if char in "([":
+    """Split ``text`` at each ``sep`` that no bracket or parenthesis encloses."""
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    for index, character in enumerate(text):
+        if character in "[(":
             depth += 1
-        elif char in ")]":
+        elif character in "])":
             depth -= 1
-        elif char == sep and depth == 0:
+        elif character == sep and depth == 0:
             parts.append(text[start:index])
             start = index + 1
     parts.append(text[start:])
@@ -681,251 +508,449 @@ def _split_top(text: str, sep: str) -> List[str]:
 
 
 def _type_origins(annotation: str) -> frozenset | None:
-    """Return the outer types `annotation` allows, or None when it is not a type."""
-    members = _split_top(annotation, "|")
-    if len(members) == 1:
-        head, bracket, rest = annotation.strip().partition("[")
-        name = head.strip().rsplit(".", 1)[-1]
-        name = _TYPING_ALIASES.get(name, name)
-        if name in ("Optional", "Union") and bracket:
-            members = [part for part in _split_top(rest.removesuffix("]"), ",") if part.strip()]
-            if name == "Optional":
-                members.append("None")
-        else:
-            if name in _BUILTIN_TYPES:
-                return frozenset({name})
-            bare = name.lstrip("_")
-            # A typevar or a variable's name is not a type.
-            if len(bare) <= 1 or not bare[0].isupper():
+    """Return the outer types of ``annotation``, or ``None`` if one is no type."""
+    compact = re.sub(r"\s+", "", annotation).replace("typing.", "")
+    origins: set = set()
+    for member in _split_top(compact, "|"):
+        head, bracket, inner = member.partition("[")
+        head = head.rsplit(".", 1)[-1]
+        if bracket and head in ("Optional", "Union"):
+            for argument in _split_top(inner.removesuffix("]"), ","):
+                found = _type_origins(argument)
+                if found is None:
+                    return None
+                origins |= found
+            if head == "Optional":
+                origins.add("None")
+            continue
+        head = _TYPING_ALIASES.get(head, head)
+        if head not in _BUILTIN_TYPES:
+            # A lone letter is a type variable; a lower-case name is a variable.
+            bare = head.lstrip("_")
+            if len(bare) < 2 or not bare[0].isupper():
                 return None
-            return frozenset({name})
-
-    origins = [_type_origins(member) for member in members]
-    if not origins or None in origins:
-        return None
-    return frozenset().union(*origins)
+        origins.add(head)
+    return frozenset(origins)
 
 
-def _contradicted_signatures(text: str, contract_text: str) -> List[Tuple[int, str, str, List[str]]]:
-    """Return `(line, name, annotation, stated)` for synthesized return types in conflict.
+def _contradicted_signatures(
+    text: str, contract_text: str
+) -> List[Tuple[int, str, str, List[str]]]:
+    """Return ``(line, name, annotation, stated)`` for each unstated return type.
 
-    The stated types are those of the whole contract and of the carried part.
+    The contract and the carried text state the types; the part above the
+    carried heading is checked against them.
     """
-    synthesized, *carried_parts = text.split(f"\n{_CARRY_HEADING}\n", 1)
-    if not carried_parts:
+    synthesized, heading, carried = text.partition(f"\n{_CARRY_HEADING}\n")
+    if not heading:
         return []
-
     stated: Dict[str, Dict[frozenset, str]] = {}
-    for source in (contract_text, carried_parts[0]):
+    for source in (contract_text, carried):
         for _, name, annotation in _signatures(source):
             origins = _type_origins(annotation)
             if origins is not None:
                 stated.setdefault(name, {}).setdefault(origins, annotation)
-
     hits = []
     for line, name, annotation in _signatures(synthesized):
         origins = _type_origins(annotation)
-        known = stated.get(name)
-        if origins is not None and known and origins not in known:
-            hits.append((line, name, annotation, sorted(known.values())))
+        if origins is None or name not in stated or origins in stated[name]:
+            continue
+        hits.append((line, name, annotation, sorted(stated[name].values())))
     return hits
 
 
-# Step 1b: the run's warnings record.
-_WARNINGS_FILENAME = "WARNINGS.md"
+def _synthesized_part(text: str) -> str:
+    """Return ``text`` up to the carried section, or all of it if there is none."""
+    return text.split(f"\n{_CARRY_HEADING}\n", 1)[0]
 
 
-class _WarningsRecord(logging.Filter):
-    """Copies the run's warnings to `.ai/synthesis/WARNINGS.md` as they are logged.
+def _read_whole_for_sweep(path: Path) -> str | None:
+    """Return the file's text, or log why it cannot be read and return ``None``."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not read %s for the warning sweep: %s", path, exc)
+        return None
 
-    A filter rather than a handler, so that a handler-less logger keeps its
-    last-resort terminal output.
+
+def _read_for_sweep(path: Path) -> str | None:
+    """As ``_read_whole_for_sweep``, without the carried section."""
+    text = _read_whole_for_sweep(path)
+    return None if text is None else _synthesized_part(text)
+
+
+def _golden_bullets(golden_text: str) -> Dict[int, str]:
+    """Return each numbered bullet of the golden path, keyed by its ordinal."""
+    bullets: Dict[int, List[str]] = {}
+    current: List[str] | None = None
+    # Masking keeps line breaks, so the two line lists align.
+    lines = zip(golden_text.split("\n"), _mask_code(golden_text).split("\n"))
+    for raw, masked in lines:
+        opening = _GOLDEN_BULLET_RE.match(masked)
+        if opening:
+            current = bullets[int(opening.group(1))] = [raw]
+        elif raw.startswith(("#", "**[")):
+            current = None
+        elif current is not None:
+            current.append(raw)
+    for body in bullets.values():
+        while not body[-1].strip():
+            body.pop()
+    return {ordinal: "\n".join(body) for ordinal, body in bullets.items()}
+
+
+def _contract_section(contract_text: str, section: str) -> str | None:
+    """Return the body of the numbered section ``section``, or ``None``."""
+    headings = list(_CONTRACT_HEADING_RE.finditer(_mask_code(contract_text)))
+    for position, heading in enumerate(headings):
+        if heading.group(2) != section:
+            continue
+        level = len(heading.group(1))
+        end = next(
+            (
+                later.start()
+                for later in headings[position + 1 :]
+                if len(later.group(1)) <= level
+            ),
+            len(contract_text),
+        )
+        newline = contract_text.find("\n", heading.end())
+        start = len(contract_text) if newline == -1 else newline + 1
+        return contract_text[start:end]
+    return None
+
+
+def _contract_group(section_text: str, label: str) -> List[str]:
+    """Return the lines of the one group whose bold lead starts with ``label``."""
+    label_re = re.compile(rf"{re.escape(label)}(?![\w-])")
+    lines = section_text.split("\n")
+    starts = [
+        index
+        for index, line in enumerate(lines)
+        if (lead := _GROUP_LEAD_RE.match(line)) and label_re.match(lead.group(1))
+    ]
+    if len(starts) != 1:
+        raise ValueError(f"{len(starts)} groups led by [{label}], not one")
+    group = [lines[starts[0]]]
+    for line in lines[starts[0] + 1 :]:
+        if line.strip() and not line.startswith((" ", "\t")):
+            break
+        group.append(line)
+    return group
+
+
+def _parse_carry_items(spec: str) -> Tuple[List[int], bool]:
+    """Return the item numbers of ``spec`` as written, and whether they are ``(n)``."""
+    numbers: List[int] = []
+    styles: set = set()
+    for part in spec.split(","):
+        part = part.strip()
+        bounds = [
+            _CARRY_ITEM_RE.fullmatch(bound.strip())
+            for bound in _RANGE_DASH_RE.split(part)
+        ]
+        if len(bounds) > 2 or not all(bounds):
+            raise ValueError(f"{part!r} is not an item number or range")
+        styles.update(bound.group(1) is not None for bound in bounds)
+        first, last = int(bounds[0].group(2)), int(bounds[-1].group(2))
+        if last < first:
+            raise ValueError(f"{part!r} runs backwards")
+        numbers.extend(range(first, last + 1))
+    if len(styles) > 1:
+        raise ValueError("it mixes (n) and n items")
+    return numbers, True in styles
+
+
+def _carry_items(
+    block: str, parenthesized: bool
+) -> Tuple[List[str], Dict[int, str], set[int]]:
+    """Return ``(lead_lines, items, lazy_numbers)`` for the items of ``block``.
+
+    An item is lazy when an unindented continuation line may have been cut
+    from it.
     """
-
-    def __init__(self, project_context: str | Path, directive_name: str) -> None:
-        super().__init__()
-        self._path = Path(project_context) / ".ai" / "synthesis" / _WARNINGS_FILENAME
-        self._count = 0
-        self._write(f"## {directive_name}\n\n")
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if record.levelno >= logging.WARNING:
-            try:
-                message = record.getMessage()
-            except Exception:
-                message = f"{record.msg}"
-            self._count += 1
-            indented = message.replace("\n", "\n  ")
-            self._write(f"- {indented}\n")
-        return True
-
-    def close(self, exc: BaseException | None = None) -> None:
-        """Write the closing line: the count, and what stopped the run if anything did."""
-        separator = "\n" if self._count else ""
-        if exc is None:
-            closing = f"{self._count} warning(s)."
-        else:
-            closing = f"Stopped by {type(exc).__name__} after {self._count} warning(s)."
-        self._write(f"{separator}{closing}\n\n")
-
-    def _write(self, text: str) -> None:
-        # The record is a diagnostic: it must never change the run's outcome.
-        with contextlib.suppress(OSError, ValueError):
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            with self._path.open("a", encoding="utf-8") as handle:
-                handle.write(text)
+    lines = block.split("\n")
+    style = 3 if parenthesized else 2
+    markers = {
+        index: marker
+        for index, line in enumerate(lines)
+        if (marker := _ITEM_MARKER_RE.match(line)) and marker.group(style)
+    }
+    if not markers:
+        return lines, {}, set()
+    depth = min(len(marker.group(1)) for marker in markers.values())
+    starts = [index for index, m in markers.items() if len(m.group(1)) == depth]
+    items: Dict[int, str] = {}
+    lazy: set[int] = set()
+    for start in starts:
+        end = start + 1
+        while end < len(lines) and (
+            not lines[end].strip()
+            or len(lines[end]) - len(lines[end].lstrip(" \t")) > depth
+        ):
+            end += 1
+        number = int(markers[start].group(style))
+        if number in items:
+            continue
+        items[number] = "\n".join(lines[start:end]).rstrip()
+        if (
+            end < len(lines)
+            and lines[end - 1].strip()
+            and not _LIST_BREAK_RE.match(lines[end])
+        ):
+            lazy.add(number)
+    return lines[: starts[0]], items, lazy
 
 
-# Step 4: two entries with one ordinal would be handed the same excerpt.
+def _resolve_carry_ref(
+    ref: str, contract_text: str
+) -> Tuple[str, List[Tuple[int, int, bool]]]:
+    """Return one reference's contract text and ``(number, line_count, lazy)`` list.
+
+    Raises ``ValueError`` when the reference does not resolve in full.
+    """
+    parsed = _CARRY_REF_RE.fullmatch(ref)
+    if parsed is None:
+        raise ValueError(
+            "it is not of the form \N{SECTION SIGN}<section> [<group>] <items>"
+        )
+    section, label, spec = parsed.groups()
+    numbers, parenthesized = _parse_carry_items(spec)
+    body = _contract_section(contract_text, section)
+    if body is None:
+        raise ValueError(f"the contract has no \N{SECTION SIGN}{section}")
+    block = body if label is None else "\n".join(_contract_group(body, label))
+    lead, items, lazy = _carry_items(block, parenthesized)
+    wanted = list(dict.fromkeys(numbers))
+    missing = [str(number) for number in wanted if number not in items]
+    if missing:
+        raise ValueError(f"no item {', '.join(missing)} there")
+    parts = [f"{_CARRIED_FROM_PREFIX}{ref}*"]
+    group_lead = "\n".join(lead).rstrip()
+    if label is not None and group_lead:
+        parts.append(group_lead)
+    parts.append("\n".join(items[number] for number in wanted))
+    triples = [
+        (number, items[number].count("\n") + 1, number in lazy) for number in wanted
+    ]
+    return "\n\n".join(parts), triples
+
+
+def _carry_resolutions(
+    golden_text: str, contract_text: str
+) -> Dict[int, List[Tuple[str, str, List[Tuple[int, int, bool]]]]]:
+    """Return each bullet's ``(ref, text, items)`` list, empty if it routes nothing.
+
+    An unresolvable reference raises ``RuntimeError``.
+    """
+    resolutions: Dict[int, List[Tuple[str, str, List[Tuple[int, int, bool]]]]] = {}
+    for ordinal, bullet in _golden_bullets(golden_text).items():
+        resolved = resolutions[ordinal] = []
+        for line in bullet.split("\n"):
+            carry = _CARRY_LINE_RE.match(line)
+            if carry is None:
+                continue
+            for ref in carry.group(1).split(";"):
+                ref = ref.strip()
+                if not ref:
+                    continue
+                try:
+                    text, items = _resolve_carry_ref(ref, contract_text)
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"Golden bullet {ordinal} carries an unresolvable reference "
+                        f"{ref!r}: {exc}."
+                    ) from exc
+                resolved.append((ref, text, items))
+    return resolutions
+
+
+def _carry_appendices(golden_text: str, contract_text: str) -> Dict[int, str]:
+    """Return each bullet with its routed contract text, cleaned of annotations."""
+    bullets = _golden_bullets(golden_text)
+    appendices = {}
+    for ordinal, resolved in _carry_resolutions(golden_text, contract_text).items():
+        joined = "\n\n".join([bullets[ordinal], *(text for _, text, _ in resolved)])
+        appendices[ordinal] = _HISTORY_LABEL_RE.sub("", _strip_produces_tags(joined))
+    return appendices
+
+
 def _assert_unique_ordinals(plan_entries: List[Tuple[int, str, str]]) -> None:
-    """Raise RuntimeError at the first ordinal that two plan entries share."""
-    seen: set[int] = set()
+    """Raise ``RuntimeError`` on the first ordinal that two entries share.
+
+    Only meaningful before the plan is renumbered, which makes every ordinal
+    unique.
+    """
+    seen: set = set()
     for entry in plan_entries:
         ordinal = entry[0]
         if ordinal in seen:
             raise RuntimeError(
                 f"Duplicate milestone ordinal {ordinal} in the parsed plan. "
-                "Each golden bullet needs its own number."
+                "Give every plan entry its own number."
             )
         seen.add(ordinal)
 
 
-# Step 6c: contract sections that no slice and no gate accounts for.
-_GATE_SECTIONS_RE = re.compile(r"^\*\*Gate sections:\*\*[ \t]*(\S.*)$", re.MULTILINE)
-
-
-def _dark_sections(
+def _warn_dark_sections(
     scope_map: Dict[int, List[str]], contract_text: str, golden_text: str
-) -> List[str]:
-    """Return the sorted ids of the contract headings that are in no slice and no gate.
+) -> None:
+    """Warn of the contract sections that no milestone slice holds.
 
-    A listed section covers its ancestors and descendants. A gate covers itself and
-    its descendants only.
+    A heading is covered when a scoped id is the heading itself, an ancestor or
+    a descendant of it. A gate section and its descendants are not reported.
+    An empty scope map means no scoping, so nothing is reported.
     """
-    listed = {_normalize_section_id(token) for tokens in scope_map.values() for token in tokens}
+    if not scope_map:
+        return
+    covered = {
+        _normalize_section_id(token)
+        for tokens in scope_map.values()
+        for token in tokens
+    }
     gate_line = _GATE_SECTIONS_RE.search(_mask_code(golden_text))
-    gates = _parse_section_list(gate_line.group(1)) if gate_line else []
-    headings = {match.group(2) for match in _CONTRACT_HEADING_RE.finditer(_mask_code(contract_text))}
-
-    def accounted(heading: str) -> bool:
-        return any(
-            heading == section
-            or heading.startswith(f"{section}.")
-            or section.startswith(f"{heading}.")
-            for section in listed
-        ) or any(heading == gate or heading.startswith(f"{gate}.") for gate in gates)
-
-    return sorted(heading for heading in headings if not accounted(heading))
-
-
-# Phase 2: the synthesis index and the milestone heading.
-_INDEX_HEADER = (
-    "| N | title | model | prompt bytes | excerpt bytes | sections in slice |\n"
-    "|---|---|---|---|---|---|"
-)
-_INDEX_ROW_RE = re.compile(r"^\| (\d+) \|")
-# Keeps a letter suffix, which `_CONTRACT_HEADING_RE` drops.
-_MANIFEST_HEADING_RE = re.compile(r"^#{2,4}\s+(\d+(?:\.\d+)*[a-z]?)", re.MULTILINE)
-_GENERATED_HEADING_RE = re.compile(r"^###\s+Milestone\b[^\n:]*:?", re.MULTILINE)
-# A directive-local label (`M1 - ` or `(M6)`) that would contradict the file's number.
-_LOCAL_LABEL_LEAD_RE = re.compile(
-    r"^[ \t]*M\d+(?:[ \t]+" "[-\N{EN DASH}\N{EM DASH}]" r"|:)[ \t]+(?=\S)"
-)
-_LOCAL_LABEL_TAIL_RE = re.compile(r"(?<=\S)[ \t]*\(M\d+\)[ \t]*$")
+    gates = (
+        [
+            _normalize_section_id(token)
+            for token in _tokenize_section_list(gate_line.group(1))
+        ]
+        if gate_line
+        else []
+    )
+    dark_sections: set = set()
+    for heading in _CONTRACT_HEADING_RE.finditer(_mask_code(contract_text)):
+        section = heading.group(2)
+        if any(
+            section == scoped
+            or section.startswith(f"{scoped}.")
+            or scoped.startswith(f"{section}.")
+            for scoped in covered
+        ):
+            continue
+        if any(section == gate or section.startswith(f"{gate}.") for gate in gates):
+            continue
+        dark_sections.add(section)
+    if dark_sections:
+        logger.warning(
+            "contract sections in no milestone slice: %s \N{EM DASH} prescription "
+            "the LSE will never see",
+            sorted(dark_sections),
+        )
 
 
 def _strip_local_label(content: str) -> str:
-    """Return `content` with no local label in the title of its first milestone heading.
+    """Return ``content`` without the plan-local label in its first heading title.
 
-    The content is returned unchanged when no title would be left.
+    Only the rest of the first milestone heading's line changes. A title that
+    would be left blank keeps the content as it is.
     """
     heading = _GENERATED_HEADING_RE.search(content)
     if heading is None:
         return content
-    start = heading.end()
-    newline = content.find("\n", start)
-    end = len(content) if newline < 0 else newline
-    title = _LOCAL_LABEL_LEAD_RE.sub(" ", content[start:end], count=1)
+    end = content.find("\n", heading.end())
+    if end == -1:
+        end = len(content)
+    title = _LOCAL_LABEL_LEAD_RE.sub(" ", content[heading.end() : end], count=1)
     title = _LOCAL_LABEL_TAIL_RE.sub("", title, count=1)
     if not title.strip():
         return content
-    return content[:start] + title + content[end:]
+    return content[: heading.end()] + title + content[end:]
+
+
+def _remove_files(paths: List[Path]) -> None:
+    """Remove each path that exists; a failed removal never stops the others."""
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+class _WarningsRecord(logging.Filter):
+    """Copies one run's warnings into ``.ai/synthesis/WARNINGS.md``.
+
+    A filter, not a handler: a handler on this logger would end Python's
+    last-resort output, which is the terminal's only copy. A failed write is
+    passed over, so the record never changes a run's outcome.
+    """
+
+    def __init__(self, project_context: str, directive_name: str):
+        super().__init__()
+        self._path = Path(project_context) / ".ai" / "synthesis" / _WARNINGS_FILENAME
+        self._count = 0
+        self._append(f"## {directive_name}\n\n")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Record a warning or worse, and let every record through."""
+        if record.levelno >= logging.WARNING:
+            try:
+                message = record.getMessage()
+            except Exception:
+                message = str(record.msg)
+            message = message.replace("\n", "\n  ")
+            self._append(f"- {message}\n")
+            self._count += 1
+        return True
+
+    def close(self, error: BaseException | None) -> None:
+        """Write the run's closing line; ``error`` is what stopped the run."""
+        closing = f"{self._count} warning(s)."
+        if error is not None:
+            closing = f"Stopped by {type(error).__name__} after {closing}"
+        gap = "\n" if self._count else ""
+        self._append(f"{gap}{closing}\n\n")
+
+    def _append(self, text: str) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            with self._path.open("a", encoding="utf-8") as handle:
+                handle.write(text)
+        # ValueError covers text that UTF-8 cannot encode.
+        except (OSError, ValueError):
+            pass
 
 
 class _NoRetryError(RuntimeError):
-    """A deterministic capacity failure that another attempt cannot cure."""
+    """A generation failure that another attempt would only repeat."""
 
 
 class LSEAgent:
-    """The Lead Systems Engineer: the one LLM agent the framework runs."""
+    """Plans the milestones of one directive with a single LLM client."""
 
-    def __init__(self, llm_config: Dict[str, Any] | None = None) -> None:
-        # `llm_config` is reserved and currently unused (amendment #100).
+    def __init__(self, llm_config: Dict[str, Any] | None = None):
+        """Resolve the model, build the client and load the persona, or raise.
+
+        ``llm_config`` is reserved for a future override and is not used.
+        """
         self._model = get_default_gemini_model()
         self._llm = llm_factory.create_llm_client(
-            provider=_PROVIDER, model=self._model, max_output_tokens=_MAX_OUTPUT_TOKENS
+            provider=_PROVIDER,
+            model=self._model,
+            max_output_tokens=_MAX_OUTPUT_TOKENS,
         )
         self._persona = _load_lse_persona()
 
     def _directive_path(self, state: GraphState) -> Path:
+        """Return the directive file's path from the state metadata."""
         return Path(state["metadata"]["directive_path"])
 
     def _sidecar(self, directive_path: Path, suffix: str) -> Path:
+        """Return the file beside the directive named by its stem plus ``suffix``."""
         return directive_path.parent / (directive_path.stem + suffix)
 
     async def _generate_plan(self, state: GraphState) -> str:
-        """Ask the model for a brief numbered milestone list for the directive."""
+        """Return the model's numbered milestone list for the directive, unchanged."""
         human_content = (
-            f"# Directive Content\n\n{state['directive']}\n\n"
-            f"# Supplementary Context\n\n{_PLANNING_FORMAT_OVERRIDE}\n\n"
+            "# Directive Content\n\n"
+            f"{state['directive']}\n\n"
+            "# Supplementary Context\n\n"
+            f"{_PLANNING_FORMAT_OVERRIDE}\n\n"
             "# Output Instructions\n\n"
             "List each milestone as: N. **MN - Title**: Brief description of scope."
         )
         logger.info("Generating milestone plan in planning mode.")
         result = await self._llm.generate(self._persona, human_content)
         return result.text
-
-    async def _derive_stage65_sidecars(self, state: GraphState) -> Tuple[str, str, str]:
-        """Return `(contract_text, golden_text, plan_text)` for the directive.
-
-        The plan comes from the first tier that applies: (3) the golden sidecar,
-        (4) the Golden Path embedded in the directive, (5) the model.
-        """
-        # The directive is markdown content, never a path.
-        directive = state["directive"]
-        directive_path = Path(state.get("metadata", {}).get("directive_path", ""))
-        # An empty path has no name, so `with_suffix` raises ValueError here.
-        contract_path = directive_path.with_suffix(".contract.md")
-        golden_path_file = directive_path.with_suffix(".golden.md")
-
-        contract_text = ""
-        if contract_path.exists():
-            contract_text = contract_path.read_text(encoding="utf-8")
-            logger.info("Stage 6.5: loaded contract sidecar %s.", contract_path)
-
-        if _SD_CLASS_RE.match(directive_path.stem) and not golden_path_file.exists():
-            raise RuntimeError(
-                f"SD-class directive has no golden sidecar {directive_path.stem}.golden.md; "
-                "it is written at the Framework Architect close packet."
-            )
-
-        if golden_path_file.exists():
-            golden_text = golden_path_file.read_text(encoding="utf-8")
-            logger.info("Stage 6.5 Tier 3: routing on golden path sidecar %s.", golden_path_file)
-            return contract_text, golden_text, golden_text
-
-        plan_text = _extract_golden_path(directive)
-        if plan_text:
-            logger.info(
-                "Stage 6.5 Tier 4: routing on the embedded Golden Path in %s.", directive_path.name
-            )
-            return contract_text, "", plan_text
-
-        logger.info(
-            "Stage 6.5 Tier 5: no golden path for %s; generating a plan.", directive_path.name
-        )
-        plan_text = await self._generate_plan(state)
-        return contract_text, "", plan_text
 
     def _render_milestone_prompt(
         self,
@@ -935,28 +960,27 @@ class LSEAgent:
         plan_text: str,
         contract_excerpt: str = "",
     ) -> Tuple[str, str]:
-        """Return `(system, human_content)` for one milestone; no I/O, no model call."""
-        clean_plan = _strip_produces_tags(plan_text)
-        clean_contract = _strip_produces_tags(contract_excerpt)
-
+        """Return ``(system, human_content)`` for one milestone, with no I/O."""
+        plan_text = _strip_produces_tags(plan_text)
+        contract_excerpt = _strip_produces_tags(contract_excerpt)
         context = (
             f"Milestone Number: {milestone_num}\n"
             f"Milestone Title: {title}\n"
             f"Milestone Description: {description}\n"
         )
-        if clean_contract:
+        if contract_excerpt:
             context += (
                 "\n## Contract\n\n"
-                "In-scope Contract Excerpt \N{EM DASH} the authoritative source for every "
-                "prescription below:\n\n"
+                "In-scope Contract Excerpt \N{EM DASH} the authoritative source for "
+                "every prescription below:\n\n"
                 "```markdown\n"
-                f"{clean_contract}\n"
+                f"{contract_excerpt}\n"
                 "```\n\n"
                 f"{_PRECEDENCE_RULE}\n"
             )
         human_content = (
             "# Directive Content\n\n"
-            f"{clean_plan}\n\n"
+            f"{plan_text}\n\n"
             "# Supplementary Context\n\n"
             f"{context}\n"
             "# Output Instructions\n\n"
@@ -966,30 +990,82 @@ class LSEAgent:
         )
         return self._persona, human_content
 
+    async def _derive_stage65_sidecars(
+        self, state: GraphState
+    ) -> Tuple[str, str, str]:
+        """Return ``(contract_text, golden_text, plan_text)`` for the directive.
+
+        The plan comes from the first tier that applies: the golden path sidecar
+        (3), the Golden Path embedded in the directive (4), or the model (5).
+        ``golden_text`` is empty on tiers 4 and 5. An SD-class directive with no
+        golden path sidecar raises ``RuntimeError``.
+        """
+        # Read before anything else, so that a missing key raises on every tier.
+        directive = state["directive"]
+        # An absent or empty path has no name, so ``with_suffix`` raises ValueError.
+        directive_path = Path(state.get("metadata", {}).get("directive_path", ""))
+        golden_path_file = directive_path.with_suffix(".golden.md")
+        contract_path = directive_path.with_suffix(".contract.md")
+
+        contract_text = ""
+        if contract_path.exists():
+            contract_text = contract_path.read_text(encoding="utf-8")
+            logger.info("Stage 6.5: loaded contract sidecar %s.", contract_path)
+
+        if _SD_CLASS_RE.match(directive_path.stem) and not golden_path_file.exists():
+            raise RuntimeError(
+                f"SD-class directive {directive_path.name} has no "
+                f"{golden_path_file.name}. Add it through a Framework Architect "
+                "close packet."
+            )
+
+        if golden_path_file.exists():
+            golden_text = golden_path_file.read_text(encoding="utf-8")
+            logger.info(
+                "Stage 6.5 Tier 3: routing on golden path sidecar %s.",
+                golden_path_file,
+            )
+            return contract_text, golden_text, golden_text
+
+        embedded = _extract_golden_path(directive)
+        if embedded is not None:
+            logger.info(
+                "Stage 6.5 Tier 4: routing on the embedded Golden Path in %s.",
+                directive_path.name,
+            )
+            return contract_text, "", embedded
+
+        logger.info(
+            "Stage 6.5 Tier 5: no golden path for %s; generating a plan.",
+            directive_path.name,
+        )
+        return contract_text, "", await self._generate_plan(state)
+
     def _compute_scope_map(
         self,
         plan_entries: List[Tuple[int, str, str]] | None,
         contract_text: str,
         golden_text: str,
     ) -> Dict[int, List[str]]:
-        """Return the in-scope contract section ids of each mapped golden bullet.
+        """Return the in-scope section ids of each mapped golden bullet.
 
-        Keys are the golden's own bullet ordinals. Each list holds the global
-        sections, then the bullet's covered sections. Raises RuntimeError when the
-        golden has coverage maps but no global-sections header.
+        Keys are the golden path's own bullet ordinals. Each list holds the
+        global sections, then the bullet's own, without repeats. The map is
+        empty when there is no contract or no coverage map. Coverage maps
+        without a ``**Global sections:**`` header raise ``RuntimeError``.
+        ``plan_entries`` only feeds the log of uncovered ordinals.
         """
         if not contract_text.strip():
             return {}
-
-        # A map, header or numbered line inside code is an example, not structure.
+        # Anything inside code is an example, not structure.
         golden = _mask_code(golden_text)
         if _COVERAGE_MAP_RE.search(golden) is None:
             logger.warning(
                 "Stage 6.5: a contract is present but the golden path carries no "
-                "'(Covers Contract ...)' coverage maps; falling back to the pre-Stage-6.5 "
-                "shape and injecting no contract excerpt. An unscoped whole-contract blob "
-                "is not a substitute for a scoped one \N{EM DASH} add coverage maps to the "
-                "golden path to enable scoping."
+                "'(Covers Contract ...)' coverage maps; falling back to the "
+                "pre-Stage-6.5 shape and injecting no contract excerpt. An unscoped "
+                "whole-contract blob is not a substitute for a scoped one "
+                "\N{EM DASH} add coverage maps to the golden path to enable scoping."
             )
             return {}
 
@@ -997,97 +1073,90 @@ class LSEAgent:
         if header is None:
             raise RuntimeError(
                 "Stage 6.5: the golden path carries coverage maps but no "
-                "'**Global sections:**' header with its payload on the same line, "
-                "outside code."
+                "'**Global sections:**' header. Add the header, with its section "
+                "list on the same line and outside code."
             )
-        global_sections = list(dict.fromkeys(_parse_section_list(header.group(1))))
+        global_sections = _tokenize_section_list(header.group(1))
 
         covered: Dict[int, List[str]] = {}
         ordinal = None
-        for line in golden.split("\n"):
+        # Line by line, so that a map wrapped across lines contributes nothing.
+        for line in golden.splitlines():
             bullet = _GOLDEN_BULLET_RE.match(line)
-            if bullet is not None:
+            if bullet:
                 ordinal = int(bullet.group(1))
             if ordinal is None:
                 continue
             for coverage in _COVERAGE_MAP_RE.finditer(line):
-                sections = _parse_section_list(coverage.group(1))
-                covered.setdefault(ordinal, []).extend(sections)
-
+                covered.setdefault(ordinal, []).extend(
+                    _tokenize_section_list(coverage.group(1))
+                )
         scope_map = {
-            number: list(dict.fromkeys(global_sections + sections))
-            for number, sections in covered.items()
+            number: list(dict.fromkeys(global_sections + section_ids))
+            for number, section_ids in covered.items()
         }
+        logger.info(
+            "Stage 6.5: computed a scope map for %d milestone(s) over %d global "
+            "section(s).",
+            len(scope_map),
+            len(global_sections),
+        )
 
         uncovered = [
             entry[0]
             for entry in plan_entries or []
-            if isinstance(entry, (list, tuple))
+            if isinstance(entry, Sequence)
             and entry
             and isinstance(entry[0], int)
             and entry[0] not in scope_map
         ]
         if uncovered:
             logger.debug(
-                "Stage 6.5: plan entries %s carry no coverage map and are generated from "
-                "plan context alone.",
+                "Stage 6.5: plan entries %s carry no coverage map and are generated "
+                "from plan context alone.",
                 uncovered,
             )
-        logger.info(
-            "Stage 6.5: computed a scope map for %d milestone(s) over %d global section(s).",
-            len(scope_map),
-            len(global_sections),
-        )
         return scope_map
 
     def _slice_to_excerpts(
         self, scope_map: Dict[int, List[str]], contract_text: str
     ) -> Dict[int, str]:
-        """Return each mapped ordinal's excerpt of `contract_text`.
+        """Return each ordinal's excerpt: its sections of the contract and no others.
 
-        An excerpt holds the listed sections with their sub-sections, plus the intro of
-        each ancestor section; all other text is left out. Raises RuntimeError when a
-        listed token matches no contract heading.
+        A listed section keeps its deeper headings. Each unlisted ancestor adds
+        only its intro, up to the next numbered heading. A token that names no
+        contract heading raises ``RuntimeError``.
         """
-        # Masking keeps offsets, so these matches index into the original text.
+        # Masking keeps offsets, so spans found here cut the original text.
         headings = list(_CONTRACT_HEADING_RE.finditer(_mask_code(contract_text)))
-        heading_index: Dict[str, List[re.Match[str]]] = {}
-        for match in headings:
-            heading_index.setdefault(match.group(2), []).append(match)
-
-        def span_from(heading: re.Match[str], boundary_level: int) -> Tuple[int, int]:
-            """Span to the next numbered heading of `boundary_level` or shallower."""
-            end = next(
-                (
-                    other.start()
-                    for other in headings
-                    if other.start() > heading.start() and len(other.group(1)) <= boundary_level
-                ),
+        # Per section id, one (full span, intro span) pair for each of its headings.
+        index: Dict[str, List[Tuple[Tuple[int, int], Tuple[int, int]]]] = {}
+        for position, heading in enumerate(headings):
+            later = headings[position + 1 :]
+            level = len(heading.group(1))
+            full_end = next(
+                (m.start() for m in later if len(m.group(1)) <= level),
                 len(contract_text),
             )
-            return heading.start(), end
+            intro_end = later[0].start() if later else len(contract_text)
+            run = ((heading.start(), full_end), (heading.start(), intro_end))
+            index.setdefault(heading.group(2), []).append(run)
 
         excerpts: Dict[int, str] = {}
         for ordinal, tokens in scope_map.items():
-            spans = []
+            spans: List[Tuple[int, int]] = []
             for token in tokens:
                 section_id = _normalize_section_id(token)
-                if section_id not in heading_index:
+                if section_id not in index:
                     raise RuntimeError(
-                        f"Stage 6.5: milestone {ordinal} lists section {token!r}, "
-                        "which matches no contract heading."
+                        f"Stage 6.5: scope-map token {token!r} of milestone {ordinal} "
+                        "resolves to no contract heading."
                     )
-                spans.extend(
-                    span_from(heading, len(heading.group(1)))
-                    for heading in heading_index[section_id]
-                )
+                spans.extend(full for full, _ in index[section_id])
                 parts = section_id.split(".")
                 for depth in range(1, len(parts)):
-                    spans.extend(
-                        span_from(heading, _DEEPEST_HEADING_LEVEL)
-                        for heading in heading_index.get(".".join(parts[:depth]), [])
-                    )
-
+                    ancestor = ".".join(parts[:depth])
+                    spans.extend(intro for _, intro in index.get(ancestor, []))
             merged: List[Tuple[int, int]] = []
             for start, end in sorted(spans):
                 if merged and start <= merged[-1][1]:
@@ -1097,9 +1166,9 @@ class LSEAgent:
             excerpts[ordinal] = "\n\n".join(
                 contract_text[start:end].strip("\n") for start, end in merged
             )
-
         logger.info(
-            "Stage 6.5: sliced %d scoped contract excerpt(s) from a %d-heading contract.",
+            "Stage 6.5: sliced %d scoped contract excerpt(s) from a %d-heading "
+            "contract.",
             len(excerpts),
             len(headings),
         )
@@ -1109,30 +1178,31 @@ class LSEAgent:
         self,
         plan_entries: List[Tuple[int, str, str]],
         plan_text: str,
-        project_context: str,
+        project_context: str | Path,
         directive_path: str | Path,
     ) -> int:
-        """Renumber `plan_entries` in place, save the plan and return the starting number.
+        """Renumber ``plan_entries`` in place, write the plan file, return the start.
 
-        The plan file holds `plan_text` as given, with its original numbering. Raises
-        RuntimeError, before touching the filesystem, when there are no entries.
+        Numbering continues after the highest ``MILESTONE_{N}.md`` in
+        ``<project_context>/.ai/milestones/``. The plan file keeps ``plan_text``
+        as given. An empty plan raises ``RuntimeError`` and writes nothing.
         """
         if not plan_entries:
             raise RuntimeError(
-                "Milestone plan parsing produced zero entries. Plan text may not match "
-                f"expected format. Raw plan text: {plan_text[:500]}"
+                "Milestone plan parsing produced zero entries. Plan text may not "
+                f"match expected format. Raw plan text: {plan_text[:500]}"
             )
-
         milestones_dir = Path(project_context) / ".ai" / "milestones"
         milestones_dir.mkdir(parents=True, exist_ok=True)
-        # Names only: a directory or a dangling symlink still takes its number.
-        matches = (_MILESTONE_FILENAME_RE.fullmatch(entry.name) for entry in milestones_dir.iterdir())
-        existing_nums = [int(match.group(1)) for match in matches if match]
-        starting_number = max(existing_nums) + 1 if existing_nums else 1
-
-        for index in range(len(plan_entries)):
-            plan_entries[index] = (starting_number + index, *tuple(plan_entries[index])[1:])
-
+        # By name alone: a directory or a dangling symlink also takes its number.
+        existing_nums = [
+            int(match.group(1))
+            for path in milestones_dir.glob("MILESTONE_*.md")
+            if (match := _MILESTONE_FILE_RE.fullmatch(path.name))
+        ]
+        starting_number = max(existing_nums, default=0) + 1
+        for index, entry in enumerate(plan_entries):
+            plan_entries[index] = (starting_number + index, *tuple(entry)[1:])
         plan_file = milestones_dir / f"MILESTONE_PLAN_{Path(directive_path).stem}.md"
         plan_file.write_text(plan_text, encoding="utf-8")
         logger.info(
@@ -1143,55 +1213,61 @@ class LSEAgent:
         )
         return starting_number
 
-    def _raise_if_output_budget_exhausted(
-        self, milestone_num: int, result: llm_factory.LLMResult
-    ) -> None:
-        """Raise _NoRetryError when the model stopped at the output token ceiling."""
-        if result.finish_reason is None:
-            return None
-        finish_reason = result.finish_reason.upper()
-        if finish_reason not in ("MAX_TOKENS", "LENGTH"):
-            return None
-
-        out = result.output_tokens
-        reasoning = result.reasoning_tokens
-        raise _NoRetryError(
-            f"Milestone {milestone_num} generation exhausted the output budget "
-            f"(finish_reason={finish_reason}): {out} output tokens = {reasoning} reasoning + "
-            f"{out - reasoning} content, against max_output_tokens={_MAX_OUTPUT_TOKENS}"
-        )
-
     def _raise_if_milestone_incomplete(self, milestone_num: int, content: str) -> None:
-        """Raise RuntimeError naming every sign that `content` is not a whole milestone."""
-        problems = []
+        """Raise ``RuntimeError`` naming every structural problem of ``content``."""
+        problems: List[str] = []
+        # Loose on heading form, exact on case.
         if "Acceptance Criteria" not in content:
             problems.append("no 'Acceptance Criteria' section")
         if "Verification" not in content:
             problems.append("no 'Verification' section")
         lines = [line.rstrip() for line in content.splitlines() if line.strip()]
         last_line = lines[-1] if lines else ""
-        if not last_line.endswith(_COMPLETE_LINE_ENDINGS):
+        if not last_line or not last_line.endswith(_COMPLETE_LINE_ENDINGS):
             problems.append(f"last line ends mid-line: {last_line[-60:]!r}")
+        # A container's repr can pass all three checks above.
         if len(lines) == 1:
             problems.append("entire body is a single line (a container repr?)")
-
         if problems:
             raise RuntimeError(
                 f"Milestone {milestone_num} generation is structurally incomplete "
                 f"({'; '.join(problems)}). Remedy: {_MILESTONE_TRUNCATION_REMEDY}."
             )
 
-    async def _generate_with_retry(self, prompt: Tuple[str, str], milestone_num: int) -> str:
-        """Return one validated milestone body for `(system, human_content)`.
+    def _raise_if_output_budget_exhausted(
+        self, milestone_num: int, result: llm_factory.LLMResult
+    ) -> None:
+        """Raise ``_NoRetryError`` if the response stopped at the output ceiling."""
+        if result.finish_reason is None:
+            return
+        finish_reason = result.finish_reason.upper()
+        if finish_reason not in ("MAX_TOKENS", "LENGTH"):
+            return
+        out = result.output_tokens
+        reasoning = result.reasoning_tokens
+        raise _NoRetryError(
+            f"Milestone {milestone_num} generation exhausted the output budget "
+            f"(finish_reason={finish_reason}): {out} output tokens = {reasoning} "
+            f"reasoning + {out - reasoning} content, against "
+            f"max_output_tokens={_MAX_OUTPUT_TOKENS}"
+        )
 
-        Incomplete content and transport failures are retried; an exhausted output
-        budget raises _NoRetryError at once. Writes no files.
+    async def _generate_with_retry(
+        self, prompt: Tuple[str, str], milestone_num: int
+    ) -> str:
+        """Return one milestone's validated text for ``(system, human_content)``.
+
+        An incomplete response, a provider ``RuntimeError`` or ``ValueError``
+        and a transport failure are retried. Hitting the output ceiling raises
+        ``_NoRetryError`` at once, and any other exception propagates. When
+        every attempt fails, ``RuntimeError`` names the last error.
         """
-        last_error: Optional[BaseException] = None
+        last_error: Exception | None = None
         for attempt in range(1, _MILESTONE_GEN_ATTEMPTS + 1):
             try:
                 result = await self._llm.generate(*prompt)
                 content = strip_markdown_fences(result.text)
+                # Before the structural check, so that the real cause is named.
                 self._raise_if_output_budget_exhausted(milestone_num, result)
                 self._raise_if_milestone_incomplete(milestone_num, content)
                 return content
@@ -1206,103 +1282,200 @@ class LSEAgent:
                     _MILESTONE_GEN_ATTEMPTS,
                     exc,
                 )
-
         raise RuntimeError(
-            f"Milestone {milestone_num} generation failed on all {_MILESTONE_GEN_ATTEMPTS} "
-            f"attempts. Last error: {last_error}"
+            f"Milestone {milestone_num} generation failed on all "
+            f"{_MILESTONE_GEN_ATTEMPTS} attempts. Last error: {last_error}"
         )
 
     def _run_milestone_paths(
-        self, plan_entries: list, starting_number: int, project_context: str
+        self,
+        plan_entries: list,
+        starting_number: int,
+        project_context: str,
     ) -> List[Path]:
-        """Return the unresolved file paths of this run's milestone window."""
+        """Return the paths of this run's milestone window, existing or not."""
+        milestones_dir = Path(project_context) / ".ai" / "milestones"
         return [
-            Path(project_context) / ".ai" / "milestones" / f"MILESTONE_{starting_number + i}.md"
+            milestones_dir / f"MILESTONE_{starting_number + i}.md"
             for i in range(len(plan_entries))
         ]
 
     def _warn_strip_casualties(self, plan_text: str, contract_text: str) -> None:
-        """Warn once per regex literal and code-span line that the tag strip alters."""
-        seen_literals: set[str] = set()
-        seen_lines: set[str] = set()
+        """Warn of each literal or code span that the produces strip would alter."""
+        seen_literals: set = set()
+        seen_lines: set = set()
         for text in (plan_text, contract_text):
             for literal in _strip_casualties(text):
                 if literal not in seen_literals:
                     seen_literals.add(literal)
                     logger.warning(
-                        "The @produces strip alters a regex literal before the planner sees it "
-                        "(write it as two adjacent literals): %s",
+                        "The @produces strip alters a regex literal before the "
+                        "planner sees it (write it as two adjacent literals): %s",
                         literal,
                     )
             for line in _span_casualties(text):
                 if line not in seen_lines:
                     seen_lines.add(line)
                     logger.warning(
-                        "The @produces strip alters a code span before the planner sees it "
-                        "(keep the tag outside the span, or split the marker into two adjacent "
-                        "literals): %s",
+                        "The @produces strip alters a code span before the planner "
+                        "sees it (keep the tag outside the span, or split the marker "
+                        "into two adjacent literals): %s",
                         line,
                     )
 
     def _warn_absence_prescriptions(
         self, plan_entries: list, starting_number: int, project_context: str
     ) -> None:
-        """Warn on each synthesized line that could leave a later milestone's tests red."""
-        paths = self._run_milestone_paths(plan_entries, starting_number, project_context)
-        for number, path in enumerate(paths, start=starting_number):
-            if not path.exists():
+        """Warn of each line that prescribes a test a later milestone would break."""
+        paths = self._run_milestone_paths(
+            plan_entries, starting_number, project_context
+        )
+        for i, path in enumerate(paths):
+            # Unlike Path.exists, this never raises.
+            if not os.path.exists(path):
                 continue
             text = _read_for_sweep(path)
             if text is None:
                 continue
+            number = starting_number + i
             for line in _scan_placeholder_pins(text):
                 logger.warning(
-                    "Milestone %d pins a placeholder body to NotImplementedError (the milestone "
-                    "that fills it in will break the test): %s",
+                    "Milestone %d pins a placeholder body to NotImplementedError "
+                    "(the milestone that fills it in will break the test): %s",
                     number,
                     line,
                 )
             for line in _scan_absence_prescriptions(text):
                 logger.warning(
-                    "Milestone %d prescribes an absence without the inspection-only marker (a "
-                    "test may assert a later method is absent): %s",
+                    "Milestone %d prescribes an absence without the inspection-only "
+                    "marker (a test may assert a later method is absent): %s",
                     number,
                     line,
                 )
             for line in _scan_scoped_absences(text):
                 logger.warning(
-                    "Milestone %d verifies a scoped absence (test it behaviourally; a source "
-                    "grep breaks when a later milestone uses the name for another purpose): %s",
+                    "Milestone %d verifies a scoped absence (test it behaviourally; "
+                    "a source grep breaks when a later milestone uses the name for "
+                    "another purpose): %s",
                     number,
                     line,
                 )
 
-    def _append_carries(
-        self, carried: dict, plan_entries: list, starting_number: int, project_context: str
-    ) -> int:
-        """Append the carried section to each milestone file and return how many got it.
+    def _warn_negated_phrases(
+        self,
+        plan_entries: list,
+        starting_number: int,
+        project_context: str,
+        excerpts: Dict[int, str],
+    ) -> Dict[int, List[int]]:
+        """Warn of dropped negations; return each flagged position's line numbers."""
+        flagged: Dict[int, List[int]] = {}
+        paths = self._run_milestone_paths(
+            plan_entries, starting_number, project_context
+        )
+        for i, path in enumerate(paths):
+            if not os.path.exists(path):
+                continue
+            text = _read_whole_for_sweep(path)
+            if text is None:
+                continue
+            for line, phrase in _unnegated_phrases(text, excerpts.get(i, "")):
+                logger.warning(
+                    "Milestone %d states un-negated a phrase its directive text "
+                    "states only after NOT, NEVER or (not (check the line keeps the "
+                    "directive's polarity): line %d: %s",
+                    starting_number + i,
+                    line,
+                    phrase,
+                )
+                flagged.setdefault(i, []).append(line)
+        return flagged
 
-        `carried` is keyed by plan position. Any failure removes the whole window of
-        files before it is re-raised.
+    def _warn_contradicted_signatures(
+        self,
+        plan_entries: list,
+        starting_number: int,
+        project_context: str,
+        contract_text: str,
+    ) -> Dict[int, List[int]]:
+        """Warn of unstated return types; return each flagged position's lines."""
+        flagged: Dict[int, List[int]] = {}
+        paths = self._run_milestone_paths(
+            plan_entries, starting_number, project_context
+        )
+        for i, path in enumerate(paths):
+            if not os.path.exists(path):
+                continue
+            text = _read_whole_for_sweep(path)
+            if text is None:
+                continue
+            hits = _contradicted_signatures(text, contract_text)
+            for line, name, annotation, stated in hits:
+                logger.warning(
+                    "Milestone %d gives %s a return type the directive text never "
+                    "states for it (it states %s): line %d: -> %s",
+                    starting_number + i,
+                    name,
+                    " or ".join(stated),
+                    line,
+                    annotation,
+                )
+                flagged.setdefault(i, []).append(line)
+        return flagged
+
+    def _append_carries(
+        self,
+        carried: Dict[int, str],
+        plan_entries: list,
+        starting_number: int,
+        project_context: str,
+    ) -> int:
+        """Append each position's directive text to its file; return the count.
+
+        A carried heading that the planner wrote is cut first, with all that
+        follows it. Any failure removes the whole window and re-raises.
         """
-        paths = self._run_milestone_paths(plan_entries, starting_number, project_context)
+        paths = self._run_milestone_paths(
+            plan_entries, starting_number, project_context
+        )
         appended = 0
         try:
-            for index, path in enumerate(paths):
-                if not carried.get(index) or not path.exists():
+            for i, path in enumerate(paths):
+                if not path.exists():
                     continue
                 content = path.read_text(encoding="utf-8").rstrip("\n")
-                path.write_text(
-                    f"{content}\n\n{_CARRY_HEADING}\n\n{_CARRY_PREAMBLE}\n\n{carried[index]}\n",
-                    encoding="utf-8",
-                )
-                appended += 1
+                # A heading quoted in code is masked, so it does not match.
+                masked = _mask_code(content).split("\n")
+                cut = _CARRY_HEADING in masked
+                if cut:
+                    index = masked.index(_CARRY_HEADING)
+                    lines = content.split("\n")
+                    logger.warning(
+                        "Milestone %d: the planner's output holds the heading '%s' "
+                        "at line %d; the %d line(s) from there on were dropped (only "
+                        "the engine writes that heading).",
+                        starting_number + i,
+                        _CARRY_HEADING,
+                        index + 1,
+                        len(lines) - index,
+                    )
+                    content = "\n".join(lines[:index]).rstrip("\n")
+                if carried.get(i):
+                    path.write_text(
+                        f"{content}\n\n{_CARRY_HEADING}\n\n{_CARRY_PREAMBLE}\n\n"
+                        f"{carried[i]}\n",
+                        encoding="utf-8",
+                    )
+                    appended += 1
+                elif cut:
+                    path.write_text(f"{content}\n", encoding="utf-8")
         except BaseException:
             for path in paths:
-                with contextlib.suppress(OSError):
-                    path.unlink()
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise
-
         if appended:
             logger.info(
                 "Appended the directive's own text to %d milestone file(s) under '%s'.",
@@ -1310,33 +1483,6 @@ class LSEAgent:
                 _CARRY_HEADING,
             )
         return appended
-
-    def _warn_negated_phrases(
-        self, plan_entries: list, starting_number: int, project_context: str, excerpts: dict
-    ) -> Dict[int, List[int]]:
-        """Warn where a milestone states a negated directive phrase without its negation.
-
-        Returns the flagged line numbers by plan position.
-        """
-        flagged: Dict[int, List[int]] = {}
-        paths = self._run_milestone_paths(plan_entries, starting_number, project_context)
-        for index, path in enumerate(paths):
-            if not path.exists():
-                continue
-            text = _read_whole_for_sweep(path)
-            if text is None:
-                continue
-            for line, phrase in _unnegated_phrases(text, excerpts.get(index, "")):
-                logger.warning(
-                    "Milestone %d states un-negated a phrase its directive text states only "
-                    "after NOT, NEVER or (not (check the line keeps the directive's polarity): "
-                    "line %d: %s",
-                    starting_number + index,
-                    line,
-                    phrase,
-                )
-                flagged.setdefault(index, []).append(line)
-        return flagged
 
     async def _generate_milestone(
         self,
@@ -1346,25 +1492,28 @@ class LSEAgent:
         plan_text: str,
         contract_excerpt: str = "",
     ) -> Tuple[int, str]:
-        """Render one milestone's prompt and return `(milestone_num, content)`."""
+        """Return ``(milestone_num, content)`` for one milestone."""
         prompt = self._render_milestone_prompt(
-            milestone_num, title, description, plan_text, contract_excerpt=contract_excerpt
+            milestone_num,
+            title,
+            description,
+            plan_text,
+            contract_excerpt=contract_excerpt,
         )
         content = await self._generate_with_retry(prompt, milestone_num)
         return (milestone_num, content)
 
     def _archive_lse_inputs(
         self,
-        plan_entries: list,
+        plan_entries: List[Tuple[int, str, str]],
         plan_text: str,
-        excerpts: dict,
+        excerpts: Dict[int, str],
         starting_number: int,
-        project_context: str | Path,
+        project_context: str,
     ) -> None:
-        """Save what the model is about to receive under `.ai/synthesis/`.
+        """Write what the model is about to receive under ``.ai/synthesis/``.
 
-        `excerpts` is keyed by plan position. `INDEX.md` accumulates over plan runs:
-        a row replaces an earlier one with the same milestone number.
+        ``INDEX.md`` accumulates across runs; a replanned number replaces its row.
         """
         archive_dir = Path(project_context) / ".ai" / "synthesis"
         archive_dir.mkdir(parents=True, exist_ok=True)
@@ -1373,82 +1522,63 @@ class LSEAgent:
         index_path = archive_dir / "INDEX.md"
         rows: Dict[int, str] = {}
         if index_path.exists():
-            for line in index_path.read_text(encoding="utf-8").split("\n"):
+            for line in index_path.read_text(encoding="utf-8").splitlines():
                 row = _INDEX_ROW_RE.match(line)
-                if row is not None:
+                if row:
                     rows[int(row.group(1))] = line
 
-        for index, entry in enumerate(plan_entries):
+        for index, (_, title, description) in enumerate(plan_entries):
             number = starting_number + index
-            title, description = entry[1], entry[2]
             excerpt = excerpts.get(index, "")
-            _, human_content = self._render_milestone_prompt(
+            _, human = self._render_milestone_prompt(
                 number, title, description, plan_text, contract_excerpt=excerpt
             )
             prompt_path = archive_dir / f"MILESTONE_{number}.prompt.md"
-            prompt_path.write_text(human_content, encoding="utf-8")
-
-            sections = dict.fromkeys(_MANIFEST_HEADING_RE.findall(_mask_code(excerpt)))
-            manifest = ", ".join(sections) or "\N{EM DASH}"
+            prompt_path.write_text(human, encoding="utf-8")
+            section_ids = _MANIFEST_HEADING_RE.findall(_mask_code(excerpt))
+            sections = ", ".join(dict.fromkeys(section_ids)) or "\N{EM DASH}"
             rows[number] = (
-                f"| {number} | {title} | {self._model} | "
-                f"{len(human_content.encode('utf-8')):,} | {len(excerpt.encode('utf-8')):,} | "
-                f"{manifest} |"
+                f"| {number} | {title} | {self._model} "
+                f"| {len(human.encode('utf-8')):,} "
+                f"| {len(excerpt.encode('utf-8')):,} | {sections} |"
             )
 
-        table = "\n".join([_INDEX_HEADER, *(rows[number] for number in sorted(rows))])
-        index_path.write_text(f"{table}\n", encoding="utf-8")
+        table = [_INDEX_HEADER, _INDEX_SEPARATOR, *(rows[n] for n in sorted(rows))]
+        index_path.write_text("\n".join(table) + "\n", encoding="utf-8")
         logger.info(
             "LSE synthesis inputs archived: %d prompts \N{RIGHTWARDS ARROW} %s",
             len(plan_entries),
-            str(archive_dir),
+            archive_dir,
         )
-
-    def _write_milestone(self, num: int, content: str, project_context: str | Path) -> Path:
-        """Stamp `num` on the milestone's heading, write the file and return its path."""
-        stamped, count = _GENERATED_HEADING_RE.subn(f"### Milestone {num}:", content, count=1)
-        if count:
-            content = _strip_local_label(stamped)
-        else:
-            logger.warning("No '### Milestone' heading found to normalize in milestone %d", num)
-
-        milestones_dir = Path(project_context) / ".ai" / "milestones"
-        milestones_dir.mkdir(parents=True, exist_ok=True)
-        path = milestones_dir / f"MILESTONE_{num}.md"
-        path.write_text(content, encoding="utf-8")
-        return path
 
     async def _run_phase2_generation(
         self,
-        plan_entries: list,
+        plan_entries: List[Tuple[int, str, str]],
         plan_text: str,
-        excerpts: dict,
+        excerpts: Dict[int, str],
         starting_number: int,
-        project_context: str | Path,
-    ) -> list:
-        """Generate every milestone in parallel, then write them all or none.
-
-        The inputs are archived first and are kept when the run fails.
-        """
+        project_context: str,
+    ) -> List[Tuple[int, str]]:
+        """Generate every milestone in parallel and write them, all or none."""
         self._archive_lse_inputs(
             plan_entries, plan_text, excerpts, starting_number, project_context
         )
+        tasks = [
+            self._generate_milestone(
+                starting_number + index,
+                title,
+                description,
+                plan_text,
+                contract_excerpt=excerpts.get(index, ""),
+            )
+            for index, (_, title, description) in enumerate(plan_entries)
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            tasks = [
-                self._generate_milestone(
-                    starting_number + index,
-                    entry[1],
-                    entry[2],
-                    plan_text,
-                    contract_excerpt=excerpts.get(index, ""),
-                )
-                for index, entry in enumerate(plan_entries)
-            ]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-
-            missing_list = []
-            errors = []
+            missing_list: List[int] = []
+            errors: List[str] = []
             for index, result in enumerate(results):
+                # A cancelled task is a BaseException, not an Exception.
                 if isinstance(result, tuple) and len(result) == 2:
                     continue
                 missing_list.append(starting_number + index)
@@ -1456,101 +1586,124 @@ class LSEAgent:
                     errors.append(f"{type(result).__name__}: {result}")
                 else:
                     errors.append(f"invalid result shape: {result!r}")
-            if missing_list:
+            if errors:
+                succeeded = len(plan_entries) - len(errors)
                 raise RuntimeError(
-                    f"Incomplete milestone generation: "
-                    f"{len(plan_entries) - len(missing_list)}/{len(plan_entries)} succeeded. "
-                    f"Missing milestones: {missing_list}. Errors: {errors}"
+                    f"Incomplete milestone generation: {succeeded}/"
+                    f"{len(plan_entries)} succeeded. Missing milestones: "
+                    f"{missing_list}. Errors: {errors}"
                 )
-
-            # The file number comes from the plan position, never from the result.
             for index, (_, content) in enumerate(results):
                 self._write_milestone(starting_number + index, content, project_context)
         except BaseException:
-            for path in self._run_milestone_paths(plan_entries, starting_number, project_context):
-                with contextlib.suppress(OSError):
-                    path.unlink()
+            _remove_files(
+                self._run_milestone_paths(
+                    plan_entries, starting_number, project_context
+                )
+            )
             raise
         return results
 
+    def _write_milestone(self, num: int, content: str, project_context: str) -> Path:
+        """Write ``MILESTONE_{num}.md`` with its heading stamped; return the path."""
+        milestones_dir = Path(project_context) / ".ai" / "milestones"
+        milestones_dir.mkdir(parents=True, exist_ok=True)
+        path = milestones_dir / f"MILESTONE_{num}.md"
+        stamped, count = _GENERATED_HEADING_RE.subn(
+            f"### Milestone {num}:", content, count=1
+        )
+        if count == 0:
+            logger.warning(
+                "No '### Milestone' heading found to normalize in milestone %d", num
+            )
+        else:
+            stamped = _strip_local_label(stamped)
+        path.write_text(stamped, encoding="utf-8")
+        return path
+
     def _check_phase2_results(
         self,
-        results: list,
-        plan_entries: list,
+        results: List[Tuple[int, str]],
+        plan_entries: List[Tuple[int, str, str]],
         starting_number: int,
-        project_context: str | Path,
+        project_context: str,
     ) -> None:
-        """Check on disk that every planned milestone file exists.
+        """Raise, and remove the window, if a planned file is not on disk.
 
-        When one is missing, remove the run's files and raise RuntimeError naming it.
+        ``results`` was already validated by the gather and is not read.
         """
+        expected_numbers = {starting_number + i for i in range(len(plan_entries))}
         milestones_dir = Path(project_context) / ".ai" / "milestones"
-        matches = (
-            _MILESTONE_FILENAME_RE.fullmatch(path.name)
+        realized_numbers = {
+            int(match.group(1))
             for path in milestones_dir.glob("MILESTONE_*.md")
-        )
-        expected = {starting_number + index for index in range(len(plan_entries))}
-        realized = {int(match.group(1)) for match in matches if match} & expected
-        if realized != expected:
-            for path in self._run_milestone_paths(plan_entries, starting_number, project_context):
-                with contextlib.suppress(OSError):
-                    path.unlink()
-            raise RuntimeError(f"Missing expected milestone files: {expected - realized}")
+            if (match := _MILESTONE_FILE_RE.fullmatch(path.name))
+        } & expected_numbers
+        missing = expected_numbers - realized_numbers
+        if missing:
+            _remove_files(
+                self._run_milestone_paths(
+                    plan_entries, starting_number, project_context
+                )
+            )
+            raise RuntimeError(f"Missing expected milestone files: {missing}")
 
     async def execute(self, state: GraphState) -> Dict[str, Any]:
-        """Plan the directive and write its milestone files, all of them or none.
+        """Plan the directive's milestones and write them; return their paths.
 
-        Returns the agent's name and the absolute paths of the files; `state` is
-        not changed.
+        ``state`` needs ``directive``, ``project_context`` and
+        ``metadata["directive_path"]``, and is not changed. The run's warnings
+        are also recorded in ``.ai/synthesis/WARNINGS.md``.
         """
         for key in ("directive", "project_context"):
             if not state.get(key):
                 raise ValueError(
-                    f"LSEAgent.execute requires state['{key}'] to be present and non-empty."
+                    f"LSEAgent.execute requires state['{key}'] to be non-empty."
                 )
-        project_context = state["project_context"]
         directive_path = self._directive_path(state)
+        project_context = state["project_context"]
 
         record = _WarningsRecord(project_context, directive_path.name)
         logger.addFilter(record)
         try:
-            contract_text, golden_text, plan_text = await self._derive_stage65_sidecars(state)
-
+            contract_text, golden_text, plan_text = (
+                await self._derive_stage65_sidecars(state)
+            )
             plan_entries = _parse_plan(plan_text)
-            # Must stay ahead of `_finalize_plan`, which makes every ordinal unique.
             _assert_unique_ordinals(plan_entries)
-
-            scope_map = self._compute_scope_map(plan_entries, contract_text, golden_text)
+            scope_map = self._compute_scope_map(
+                plan_entries, contract_text, golden_text
+            )
             excerpts = self._slice_to_excerpts(scope_map, contract_text)
-            # Golden ordinal to plan position, while the entries still hold the ordinals.
+            # From golden ordinal to plan position, while both are still known.
             excerpts = {
-                index: excerpts.get(entry[0], "") for index, entry in enumerate(plan_entries)
+                index: excerpts.get(entry[0], "")
+                for index, entry in enumerate(plan_entries)
             }
-
-            if scope_map:
-                dark_sections = _dark_sections(scope_map, contract_text, golden_text)
-                if dark_sections:
-                    logger.warning(
-                        "contract sections in no milestone slice: %s \N{EM DASH} prescription "
-                        "the LSE will never see",
-                        dark_sections,
-                    )
+            _warn_dark_sections(scope_map, contract_text, golden_text)
             self._warn_strip_casualties(plan_text, contract_text)
-
             appendices = _carry_appendices(golden_text, contract_text)
-            carried = {i: appendices.get(entry[0], "") for i, entry in enumerate(plan_entries)}
-
+            carried = {
+                i: appendices.get(entry[0], "") for i, entry in enumerate(plan_entries)
+            }
             starting_number = self._finalize_plan(
                 plan_entries, plan_text, project_context, str(directive_path)
             )
             results = await self._run_phase2_generation(
                 plan_entries, plan_text, excerpts, starting_number, project_context
             )
-            self._check_phase2_results(results, plan_entries, starting_number, project_context)
-
-            self._append_carries(carried, plan_entries, starting_number, project_context)
-            self._warn_absence_prescriptions(plan_entries, starting_number, project_context)
-            self._warn_negated_phrases(plan_entries, starting_number, project_context, excerpts)
+            self._check_phase2_results(
+                results, plan_entries, starting_number, project_context
+            )
+            self._append_carries(
+                carried, plan_entries, starting_number, project_context
+            )
+            self._warn_absence_prescriptions(
+                plan_entries, starting_number, project_context
+            )
+            self._warn_negated_phrases(
+                plan_entries, starting_number, project_context, excerpts
+            )
             self._warn_contradicted_signatures(
                 plan_entries, starting_number, project_context, contract_text
             )
@@ -1566,36 +1719,12 @@ class LSEAgent:
             logger.removeFilter(record)
         record.close(None)
 
-        paths = self._run_milestone_paths(plan_entries, starting_number, project_context)
         return {
             "agent_name": "lead_systems_engineer",
-            "milestones_content": [str(path.resolve()) for path in paths],
-        }
-
-    def _warn_contradicted_signatures(
-        self, plan_entries: list, starting_number: int, project_context: str, contract_text: str
-    ) -> Dict[int, List[int]]:
-        """Warn where a milestone gives a name a return type the directive text never does.
-
-        Returns the flagged line numbers by plan position.
-        """
-        flagged: Dict[int, List[int]] = {}
-        paths = self._run_milestone_paths(plan_entries, starting_number, project_context)
-        for index, path in enumerate(paths):
-            if not path.exists():
-                continue
-            text = _read_whole_for_sweep(path)
-            if text is None:
-                continue
-            for line, name, annotation, stated in _contradicted_signatures(text, contract_text):
-                logger.warning(
-                    "Milestone %d gives %s a return type the directive text never states for it "
-                    "(it states %s): line %d: -> %s",
-                    starting_number + index,
-                    name,
-                    " or ".join(stated),
-                    line,
-                    annotation,
+            "milestones_content": [
+                str(path.resolve())
+                for path in self._run_milestone_paths(
+                    plan_entries, starting_number, project_context
                 )
-                flagged.setdefault(index, []).append(line)
-        return flagged
+            ],
+        }

@@ -337,31 +337,23 @@ be wrong, and sample the rest.
      b. ten of the guards the previous review proved, from its pool record, where a same-named
         build test may have replaced a stronger body. With no record, part 3 is (a) alone.
 
-  Do NOT re-mutate every test of a pool. A sampled guard that survives is a finding, and it widens
-  that directive's sample of that pool:
-  - **When the survivor's property has a reader** (kind 1 or 2), widen in full.
-  - **Otherwise widen by ten.** A second survivor in those ten widens in full. With none, the
-    widening stops: record the undrawn entries as `not sampled` in the pool record.
+  Do NOT re-mutate every test of a pool.
 
-  **A full widening is capped by its cost.** When one triggers, project its cost: the pool's
-  undrawn entries times the mean suite time per entry measured so far in this review.
-  - **Projected at 2 h of suite time or less:** widen to the whole pool.
-  - **Over 2 h:** widen in batches of 30. Stop after a batch that yields no differential whose
-    property has a reader.
-
-  A stop records, in the pool record and in `## Yield and cost`:
-  - the undrawn entries, as `not sampled`;
-  - the differential rate observed in the pool, and the lost guards it implies for the undrawn
-    entries;
-  - a finish plan that names its owner, or a decline with its reason. The review does not run the
-    finish itself.
+  **Each pool draws its ten and stops.** Ten clean draws do not show a pool clean, so the rest of
+  each pool is finished after the release, by reading, not by this review.
+  - A sampled guard that survives is a finding, but it widens nothing.
+  - Record in the pool record and in `## Yield and cost`: the undrawn entries, as `not sampled`; the
+    differential rate the pool showed; and the lost guards that rate implies for the undrawn entries.
+  - Name the finish's owner: the directives' architect (the Framework Architect for a framework
+    build; for a satellite's, the project's architect), after the release and before the next plan
+    of those directives. The review does not run the finish itself.
 
   Give each property one mutant: a pool test whose property an earlier mutant already covers is
   recorded as covered, not re-mutated.
 
   The brief may narrow parts 1 and 2 to the build's purpose. It never removes part 3.
 
-  **Record the pool.** Write every sampled and widened entry (test, property, mutant, the build's
+  **Record the pool.** Write every sampled entry (test, property, mutant, the build's
   and the oracle's verdict, or covered/skipped with the reason) to
   `.ai/reports/AR_MODE2_POOL_<build>.json` beside the report, never only in a scratchpad. The
   entries the oracle's suite kills are the next review's pool (b).
@@ -413,7 +405,7 @@ be wrong, and sample the rest.
   of its clean results (§Probes).
 - **End a Mode-2 report with `## Yield and cost`,** in this form, so that reviews compare across
   builds. The framework's register reads it.
-  - **The mutation set by part:** 1, 2, 3 drawn, 3 widened and follow-ups. Give each part's
+  - **The mutation set by part:** 1, 2, 3 and follow-ups. Give each part's
     mutants, suite runs and wall-clock time, and the findings it produced.
   - **Each finding's evidence,** meaning what first showed it:
     - `read`: the code read against the contract or the oracle. A diff review could have found it.
@@ -421,8 +413,8 @@ be wrong, and sample the rest.
     - `mutant`: a guard the build's suite does not kill.
     - `differential`: the oracle's suite kills the mutant and the build's suite does not.
     - `given`: a gate report, a retrospective, the event log or an anchors record.
-  - **Each widening:** its trigger, its steps, where it stopped, and the findings only the widening
-    produced.
+  - **Each pool's stop:** its drawn and `not sampled` entries, its differential rate, the lost guards
+    that rate implies, and the finish's owner.
   - **The slices,** and any step of this method the review skipped or added, with the reason.
 
   Model time and token cost are not yours to report. The Framework Architect measures them from the

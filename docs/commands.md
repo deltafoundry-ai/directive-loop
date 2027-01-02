@@ -42,7 +42,7 @@ poetry run python3 modules/orchestrator/scripts/plan.py --directive data/my-dire
 
 The planner can't tell whether a milestone is correct, but it can detect some common problems, and it logs a warning for each one it finds.
 
-Two checks run in every plan. Before any milestone is written, the planner warns when removing the `@produces:` tags (see [Its directives](../README.md#its-directives)) would change a regex literal or a code span in the text it reads. After the milestones are written, it looks for tests that a later milestone is likely to break:
+Three checks run in every plan. Before any milestone is written, the planner warns when removing the `@produces:` tags (see [Its directives](../README.md#its-directives)) would change a regex literal or a code span in the text it reads. After the milestones are written, it looks for two things. The first is the heading `## Carried from the directive` in the planner's own text. Only the framework writes that heading, so the planner's copy is dropped with everything after it, and the warning gives the line and how many lines were dropped. The second is tests that a later milestone is likely to break:
 
 - a test that expects a placeholder method to raise `NotImplementedError`, which breaks once a later milestone implements the method;
 - a test that asserts a name doesn't exist, which breaks once a later milestone adds it;
@@ -80,7 +80,7 @@ Runs the milestones in order, starting after the last one recorded in the target
 | Exit code | Meaning |
 |---|---|
 | `0` | All milestones are complete, or none were left to run. |
-| `1` | A phase failed, the commit check failed, or an invocation timed out. The checkpoint stays on the last good milestone. An invalid thread UUID, a build directory that does not exist, an invalid build name or a bad `--phase1-model-map` also exits `1`, before anything runs. |
+| `1` | A phase failed, the commit check failed, or an invocation timed out. The checkpoint stays on the last good milestone. An invalid thread UUID, a build directory that does not exist, an invalid build name or a bad `--phase1-model-map` also exits `1`, before anything runs. A second Foreman started on a build that one is already running also exits `1`, and leaves the running one alone. |
 | `2` | Paused, not failed: a usage limit, or an operator review the agent requested. Re-run the same command to resume. An option the parser rejects, such as `--project` or a missing `--build`, also exits `2`, before anything runs. |
 
 ```bash

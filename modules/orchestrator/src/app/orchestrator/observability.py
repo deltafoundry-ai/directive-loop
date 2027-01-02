@@ -1,4 +1,4 @@
-"""JSONL observability events, one log file per thread."""
+"""Foreman event log: one JSONL file per thread under ``{project}/.claude``."""
 
 import json
 import logging
@@ -7,6 +7,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# The event types the framework emits; each value equals its name.
 MILESTONE_START = "MILESTONE_START"
 MILESTONE_END = "MILESTONE_END"
 
@@ -16,8 +17,9 @@ async def log_event(
 ) -> None:
     """Append one event to ``{project_path}/.claude/{thread_id}.jsonl``.
 
-    Payload keys are spread into the top level of the entry. A disk fault drops
-    the event with a warning; a payload that cannot be serialized raises.
+    The payload keys are written at the top level of the entry. An I/O failure
+    drops the event with a warning. A payload that JSON cannot serialize raises
+    ``TypeError`` before anything touches the disk.
     """
     timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     entry = {
@@ -26,18 +28,15 @@ async def log_event(
         "event_type": event_type,
         **payload,
     }
-    # Serialized before any disk access, so a bad payload leaves nothing behind.
     line = json.dumps(entry) + "\n"
-
     log_dir = Path(project_path) / ".claude"
-    log_file = log_dir / f"{thread_id}.jsonl"
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
-        with open(log_file, "a", encoding="utf-8") as handle:
+        with open(log_dir / f"{thread_id}.jsonl", "a", encoding="utf-8") as handle:
             handle.write(line)
     except (IOError, OSError) as exc:
         logger.warning(
-            "observability: could not append %s to %s (%s) — event dropped",
+            "observability: could not append %s to %s (%s) \N{EM DASH} event dropped",
             event_type,
             log_dir,
             exc,

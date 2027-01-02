@@ -15,7 +15,7 @@ defaults:
   # claude_effort is optional: low | medium | high | xhigh | max. `foreman.py --effort` and
   # `--phase1-effort` override it. Unset passes no `--effort`, so the Claude CLI uses its own
   # default for the model.
-  gemini_model: "gemini-3.8-flash"
+  gemini_model: "gemini-helium"
   foreman_timeout: 2700  # seconds allowed for each Claude Code invocation; a liveness guard
 
   # Build recovery. Transient API errors (5xx, overloaded, connection) are retried with
